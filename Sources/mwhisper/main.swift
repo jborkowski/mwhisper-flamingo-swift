@@ -1,5 +1,6 @@
 import Foundation
 import MWhisperFlamingo
+import os
 
 private func usage() -> Never {
     fputs(
@@ -213,14 +214,14 @@ do {
         }
 
         let isTTY = isatty(STDOUT_FILENO) != 0
-        var lastLinePrintTime: CFAbsoluteTime = 0
+        let lastLinePrintTime = OSAllocatedUnfairLock(initialState: CFAbsoluteTime(0))
         for entry in entriesToFetch {
             _ = try ModelDownloader.download(
                 entry,
                 to: targetDir,
                 convertToFP16: convertToFP16,
                 removeSourcePt: removeSourcePt
-            ) { event in
+            ) { @Sendable event in
                 switch event {
                 case .alreadyInstalled(let e, let url):
                     print("[\(e.id)] Already installed: \(url.path)")
@@ -233,10 +234,12 @@ do {
                         print("\r\(line)   ", terminator: "")
                     } else {
                         let now = CFAbsoluteTimeGetCurrent()
-                        if now - lastLinePrintTime >= 2.0 || (total > 0 && got >= total) {
-                            lastLinePrintTime = now
-                            print(line)
+                        let due = lastLinePrintTime.withLock { last in
+                            guard now - last >= 2 || (total > 0 && got >= total) else { return false }
+                            last = now
+                            return true
                         }
+                        if due { print(line) }
                     }
                 case .converting(let e, let inputURL, let outputURL):
                     if isTTY { print("") }

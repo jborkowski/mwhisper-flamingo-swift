@@ -239,7 +239,7 @@ final class LivePipelineTests: XCTestCase {
         return buffer
     }
 
-    func testLiveBufferPipelineDecodesRealDemoClipInEngine() throws {
+    func testLiveBufferPipelineDecodesRealDemoClipInEngine() async throws {
         let weightsURL = Self.repoRoot.appendingPathComponent("models/mwhisper-flamingo-small-fp16.safetensors")
         let wavURL = Self.repoRoot.appendingPathComponent("models/demo/muavic_en_aoGJP02CtPA_00002.wav")
         let mp4URL = Self.repoRoot.appendingPathComponent("models/demo/muavic_en_aoGJP02CtPA_00002.mp4")
@@ -269,13 +269,7 @@ final class LivePipelineTests: XCTestCase {
         // Crop demo MP4 frames through MouthCropper.crop(pixelBuffer:roi:) into [[Float]] 88x88 frames.
         let targetFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: resampledAudio.count)
         let asset = AVURLAsset(url: mp4URL)
-        let sem = DispatchSemaphore(value: 0)
-        var tracks: [AVAssetTrack] = []
-        Task {
-            tracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
-            sem.signal()
-        }
-        sem.wait()
+        let tracks = try await asset.loadTracks(withMediaType: .video)
         let track = try XCTUnwrap(tracks.first)
         let reader = try AVAssetReader(asset: asset)
         let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
@@ -400,7 +394,7 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertTrue(ok)
     }
 
-    private func makeVisionProcessor(detector: FaceLandmarkDetecting) -> D435VisionGraphProcessor {
+    private static func makeVisionProcessor(detector: FaceLandmarkDetecting) -> D435VisionGraphProcessor {
         var config = AvsrPipelineConfig()
         config.targetOutputFps = 25.0
         config.poseGatePolicy = .annotateOnly
@@ -421,29 +415,35 @@ final class LivePipelineTests: XCTestCase {
         )
     }
 
-    private func checkHDFrameOnWorker(
+    private static func processHDFrame(
         _ processor: D435VisionGraphProcessor, gray: UInt8, timeMs: UInt64, baseNs: UInt64
-    ) {
+    ) throws {
         let intrinsics = CameraIntrinsics(fx: 900, fy: 900, ppx: 640, ppy: 360, width: 1280, height: 720)
         let pixels = intrinsics.width * intrinsics.height
         let rgb = [UInt8](repeating: gray, count: pixels * 3)
         let z16 = [UInt16](repeating: 450, count: pixels)
+        _ = try processFrame(processor, rgb: rgb, z16: z16, intrinsics: intrinsics, timeMs: timeMs, baseNs: baseNs)
+    }
+
+    private func checkOnVisionWorker(_ check: @escaping @Sendable () throws -> Void) {
         let done = expectation(description: "Process 1280×720 RGB-D frame")
         // A synchronous dispatch could run on the caller's larger stack and hide a worker stack overflow.
         DispatchQueue(label: "mwhisper.test.gcd.512k").async {
             do {
-                _ = try Self.processFrame(
-                    processor, rgb: rgb, z16: z16, intrinsics: intrinsics, timeMs: timeMs, baseNs: baseNs
-                )
+                try check()
             } catch {
-                XCTFail("HD frame processing failed with \(error)")
+                XCTFail("Vision worker failed with \(error)")
             }
             done.fulfill()
         }
         wait(for: [done], timeout: 30)
     }
 
-    func testD435VisionGraphNodes1To4SyntheticRgbdAndLazyMounts() throws {
+    func testD435VisionGraphNodes1To4SyntheticRgbdAndLazyMounts() {
+        checkOnVisionWorker { try Self.checkSyntheticVisionGraph() }
+    }
+
+    private static func checkSyntheticVisionGraph() throws {
         final class FakeDetector: FaceLandmarkDetecting {
             var nextLandmarks: [LandmarkPoint] = []
             func detect(rgbaData: [UInt8], width: Int, height: Int, timestampMs: Int) throws -> FaceDetectionOutput {
@@ -510,7 +510,7 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertTrue(heldOut.heldFromPreviousQuad)
         XCTAssertTrue(heldOut.hasEmittedMouthRoi88)
 
-        checkHDFrameOnWorker(processor, gray: 120, timeMs: 100, baseNs: 1_000_000_000)
+        try processHDFrame(processor, gray: 120, timeMs: 100, baseNs: 1_000_000_000)
     }
 
     func testNeuralEngineBlendshapesKeepMediaPipeOrder() throws {
@@ -533,14 +533,15 @@ final class LivePipelineTests: XCTestCase {
             throw XCTSkip("models/face_landmarker_ane.task not present")
         }
 
-        let detector = try AcceleratedFaceLandmarkDetector(modelPath: modelURL.path)
-        XCTAssertEqual(detector.activeDelegate, .npu)
-
-        let processor = makeVisionProcessor(detector: detector)
-        checkHDFrameOnWorker(processor, gray: 110, timeMs: 0, baseNs: 2_000_000_000)
-        let timings = try XCTUnwrap(processor.trackerTimings)
-        XCTAssertGreaterThan(try XCTUnwrap(timings.takeMeanMilliseconds()), 0)
-        XCTAssertNil(timings.takeMeanMilliseconds())
+        checkOnVisionWorker {
+            let detector = try AcceleratedFaceLandmarkDetector(modelPath: modelURL.path)
+            XCTAssertEqual(detector.activeDelegate, .npu)
+            let processor = Self.makeVisionProcessor(detector: detector)
+            try Self.processHDFrame(processor, gray: 110, timeMs: 0, baseNs: 2_000_000_000)
+            let timings = try XCTUnwrap(processor.trackerTimings)
+            XCTAssertGreaterThan(try XCTUnwrap(timings.takeMeanMilliseconds()), 0)
+            XCTAssertNil(timings.takeMeanMilliseconds())
+        }
     }
 
     func testAudioResamplerFlushAndConditionerClickSuppressionAndWhisperRegime() throws {
@@ -622,15 +623,31 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertEqual(aligned.frames[7][0], 8.0, accuracy: 1e-6)
     }
 
-    func testEngineBeamSearchZeroVideoCancellationAnd30sCap() throws {
+    private func makeTinyEngine() throws -> MWhisperFlamingoEngine {
         let tinyConfig = WhisperFlamingoConfig(
             nMels: 80, nAudioCtx: 100, nAudioState: 64, nAudioHead: 1, nAudioLayer: 1,
             nVocab: 51865, nTextCtx: 64, nTextState: 64, nTextHead: 1, nTextLayer: 1,
             nVideoState: 64, nVideoHead: 1, nVideoLayer: 1
         )
         let model = MWhisperFlamingoModel(config: tinyConfig)
-        let tokenizer = try WhisperTokenizer()
-        let engine = MWhisperFlamingoEngine(model: model, tokenizer: tokenizer)
+        return try MWhisperFlamingoEngine(model: model, tokenizer: WhisperTokenizer())
+    }
+
+    func testSessionCallbackCanReadStateAndUnsubscribe() throws {
+        let config = LiveSessionConfig(weightsURL: Self.repoRoot, mode: .asr, includePreviewImage: false)
+        let session = try LiveSessionController(engine: makeTinyEngine(), config: config)
+        session.onStateChange = { [weak session] state in
+            XCTAssertEqual(session?.state, state)
+            session?.onStateChange = nil
+        }
+        XCTAssertTrue(session.toggleRecording())
+        XCTAssertNil(session.onStateChange)
+        XCTAssertFalse(session.toggleRecording())
+        XCTAssertEqual(session.state, .idle)
+    }
+
+    func testEngineBeamSearchZeroVideoCancellationAnd30sCap() throws {
+        let engine = try makeTinyEngine()
 
         // 2.5 s audio exceeds nAudioCtx=100 (2.0 s -> max 50 video frames).
         let audio = [Float](repeating: 0.01, count: 40_000)

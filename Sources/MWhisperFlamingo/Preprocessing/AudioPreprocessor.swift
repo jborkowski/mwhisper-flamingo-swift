@@ -3,7 +3,7 @@ import Foundation
 import MLX
 
 /// OpenAI Whisper 80-bin log-mel spectrogram extractor backed by Accelerate.
-public final class AudioPreprocessor {
+public final class AudioPreprocessor: Sendable {
     public static let sampleRate: Int = 16_000
     public static let nFFT: Int = 400
     public static let hopLength: Int = 160
@@ -107,18 +107,15 @@ public final class AudioPreprocessor {
     /// Computes unpadded log-mel spectrogram matching OpenAI Whisper with `max_length=None`.
     /// Returns `[nMels, nFrames]` row-major Float32 array.
     public func logMelSpectrogramArray(audio: [Float]) -> (values: [Float], nFrames: Int) {
-        let pad = Self.nFFT / 2 // 200
-        guard !audio.isEmpty else { return ([], 0) }
+        // Whisper drops the last frame of the centered STFT.
+        let nFrames = audio.count / Self.hopLength
+        guard nFrames > 0 else { return ([], 0) }
 
         // Reflect padding matching torch.stft(..., center=True, pad_mode='reflect').
+        let pad = Self.nFFT / 2
         let padded = (0..<pad).map { audio[min(pad - $0, audio.count - 1)] }
             + audio
             + (0..<pad).map { audio[max(0, audio.count - 2 - $0)] }
-        let paddedLen = padded.count
-
-        // torch.stft gives (paddedLen - nFFT) / hop + 1 frames; Whisper drops the last frame (stft[..., :-1]).
-        let nFrames = max(0, (paddedLen - Self.nFFT) / Self.hopLength)
-        guard nFrames > 0 else { return ([], 0) }
 
         var frames = [Float](repeating: 0, count: nFrames * Self.nFFT)
         padded.withUnsafeBufferPointer { padBuf in
@@ -133,40 +130,24 @@ public final class AudioPreprocessor {
             }
         }
 
-        // DFT via BLAS: real = frames * cosMatrix, imag = frames * sinMatrix.
-        var real = [Float](repeating: 0, count: nFrames * Self.nFreqs)
-        var imag = [Float](repeating: 0, count: nFrames * Self.nFreqs)
-        cblas_sgemm(
-            CblasRowMajor, CblasNoTrans, CblasNoTrans,
-            Int32(nFrames), Int32(Self.nFreqs), Int32(Self.nFFT),
-            1.0, frames, Int32(Self.nFFT),
-            cosMatrix, Int32(Self.nFreqs),
-            0.0, &real, Int32(Self.nFreqs)
-        )
-        cblas_sgemm(
-            CblasRowMajor, CblasNoTrans, CblasNoTrans,
-            Int32(nFrames), Int32(Self.nFreqs), Int32(Self.nFFT),
-            1.0, frames, Int32(Self.nFFT),
-            sinMatrix, Int32(Self.nFreqs),
-            0.0, &imag, Int32(Self.nFreqs)
-        )
-
+        let frameCount = vDSP_Length(nFrames)
+        let frequencyCount = vDSP_Length(Self.nFreqs)
+        let fftSize = vDSP_Length(Self.nFFT)
         let count = nFrames * Self.nFreqs
-        var mag = [Float](repeating: 0, count: count)
-        var imagSq = [Float](repeating: 0, count: count)
-        vDSP_vsq(real, 1, &mag, 1, vDSP_Length(count))
-        vDSP_vsq(imag, 1, &imagSq, 1, vDSP_Length(count))
-        vDSP_vadd(mag, 1, imagSq, 1, &mag, 1, vDSP_Length(count))
+        var real = [Float](repeating: 0, count: count)
+        var imag = [Float](repeating: 0, count: count)
+        vDSP_mmul(frames, 1, cosMatrix, 1, &real, 1, frameCount, frequencyCount, fftSize)
+        vDSP_mmul(frames, 1, sinMatrix, 1, &imag, 1, frameCount, frequencyCount, fftSize)
 
-        // Project: melSpec [nMels, nFrames] = melFilters [nMels, nFreqs] * mag^T [nFreqs, nFrames].
+        var power = [Float](repeating: 0, count: count)
+        vDSP_vsq(real, 1, &power, 1, vDSP_Length(count))
+        vDSP_vsq(imag, 1, &imag, 1, vDSP_Length(count))
+        vDSP_vadd(power, 1, imag, 1, &power, 1, vDSP_Length(count))
+
         var melSpec = [Float](repeating: 0, count: Self.nMels * nFrames)
-        cblas_sgemm(
-            CblasRowMajor, CblasNoTrans, CblasTrans,
-            Int32(Self.nMels), Int32(nFrames), Int32(Self.nFreqs),
-            1.0, melFilters, Int32(Self.nFreqs),
-            mag, Int32(Self.nFreqs),
-            0.0, &melSpec, Int32(nFrames)
-        )
+        // Reuse the real buffer for the frequency-major projection input.
+        vDSP_mtrans(power, 1, &real, 1, frequencyCount, frameCount)
+        vDSP_mmul(melFilters, 1, real, 1, &melSpec, 1, vDSP_Length(Self.nMels), frameCount, frequencyCount)
 
         let melCount = melSpec.count
         var minVal: Float = 1e-10

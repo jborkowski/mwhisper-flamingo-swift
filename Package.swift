@@ -56,9 +56,6 @@ let package = Package(
                 .copy("Resources/whisper"),
                 .copy("Resources/usr2-units.txt"),
                 .copy("Resources/usr2-LICENSE.txt")
-            ],
-            swiftSettings: [
-                .swiftLanguageMode(.v5)
             ]
         ),
         .executableTarget(
@@ -66,9 +63,6 @@ let package = Package(
             dependencies: [
                 "MWhisperFlamingo",
                 .product(name: "MLX", package: "mlx-swift")
-            ],
-            swiftSettings: [
-                .swiftLanguageMode(.v5)
             ]
         ),
         .testTarget(
@@ -79,9 +73,6 @@ let package = Package(
                 .product(name: "AvsrMouthPipeline", package: "d435-avsr-spike"),
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift")
-            ],
-            swiftSettings: [
-                .swiftLanguageMode(.v5)
             ]
         )
     ],

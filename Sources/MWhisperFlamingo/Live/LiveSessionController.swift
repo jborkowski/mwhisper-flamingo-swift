@@ -1,5 +1,19 @@
 import Foundation
 import MLX
+import os
+
+// Copy the handler under lock so it can replace itself during a callback.
+@propertyWrapper
+public struct LockedCallback<Handler: Sendable>: Sendable {
+    private let handler = OSAllocatedUnfairLock(initialState: Handler?.none)
+
+    public init() {}
+
+    public var wrappedValue: Handler? {
+        get { handler.withLock { $0 } }
+        nonmutating set { handler.withLock { $0 = newValue } }
+    }
+}
 
 public enum LiveSessionState: Sendable, Equatable {
     case idle
@@ -57,22 +71,26 @@ public struct LiveSessionConfig: Sendable {
     }
 }
 
-public final class LiveSessionController {
+// The state lock protects session snapshots. Only decodeQueue runs inference or replaces devices and models.
+public final class LiveSessionController: @unchecked Sendable {
     public static let minimumAudioSamples: Int = 3_200 // 0.2 s at 16 kHz
     public static let minimumStreamingSamples: Int = 8_000 // 0.5 s at 16 kHz
     public static let streamingIntervalSec: Double = 0.8
 
-    public private(set) var config: LiveSessionConfig
-    public private(set) var engine: LiveRecognizer
+    private var currentConfig: LiveSessionConfig
+    private var currentEngine: LiveRecognizer
+    public var config: LiveSessionConfig { stateLock.withLock { currentConfig } }
+    public var engine: LiveRecognizer { stateLock.withLock { currentEngine } }
     private var flamingoSettings: (language: String, mode: DecodeMode) = ("en", .avsr)
     private var recordingStartNs: UInt64 = 0
     public let audioCapture: LiveAudioCapture
-    public private(set) var videoSource: (any LiveVideoCaptureSource)?
+    private var currentSource: (any LiveVideoCaptureSource)?
+    public var videoSource: (any LiveVideoCaptureSource)? { stateLock.withLock { currentSource } }
     private var persistentD435Source: LiveD435Capture?
     public var cameraCapture: LiveCameraCapture? { videoSource as? LiveCameraCapture }
 
-    public var selectedCameraID: String? { locked { videoSource?.selectedCameraID } }
-    public var selectedCameraName: String? { locked { videoSource?.selectedCameraName } }
+    public var selectedCameraID: String? { videoSource?.selectedCameraID }
+    public var selectedCameraName: String? { videoSource?.selectedCameraName }
 
     private let stateLock = NSLock()
     private let decodeQueue = DispatchQueue(label: "mwhisper.live.decode", qos: .userInitiated)
@@ -82,17 +100,18 @@ public final class LiveSessionController {
     private var partialInFlight: Bool = false
     private var streamingTimer: DispatchSourceTimer?
 
-    public var onStateChange: ((LiveSessionState) -> Void)?
-    public var onVideoFrame: ((LiveVideoFrame) -> Void)?
-    public var onAudioLevel: ((Float) -> Void)?
-    public var onAudioStats: ((_ level: Float, _ rmsDb: Float) -> Void)?
-    public var onPartialResult: ((DecodeResult) -> Void)?
-    public var onDecodeResult: ((DecodeResult) -> Void)?
-    public var onUtteranceResult: ((_ result: DecodeResult, _ audioRmsDb: Float) -> Void)?
-    public var onUtteranceDiagnostics: ((_ result: DecodeResult, _ audio: AudioDiagnostics?, _ sync: AVSyncDiagnostics) -> Void)?
-    public var onStatusMessage: ((String) -> Void)?
+    @LockedCallback public var onStateChange: (@Sendable (LiveSessionState) -> Void)?
+    @LockedCallback public var onVideoFrame: (@Sendable (LiveVideoFrame) -> Void)?
+    @LockedCallback public var onAudioLevel: (@Sendable (Float) -> Void)?
+    @LockedCallback public var onAudioStats: (@Sendable (_ level: Float, _ rmsDb: Float) -> Void)?
+    @LockedCallback public var onPartialResult: (@Sendable (DecodeResult) -> Void)?
+    @LockedCallback public var onDecodeResult: (@Sendable (DecodeResult) -> Void)?
+    @LockedCallback public var onUtteranceResult: (@Sendable (_ result: DecodeResult, _ audioRmsDb: Float) -> Void)?
+    @LockedCallback public var onUtteranceDiagnostics:
+        (@Sendable (DecodeResult, AudioDiagnostics?, AVSyncDiagnostics) -> Void)?
+    @LockedCallback public var onStatusMessage: (@Sendable (String) -> Void)?
 
-    public var state: LiveSessionState { locked { _state } }
+    public var state: LiveSessionState { stateLock.withLock { _state } }
 
     public convenience init(engine: MWhisperFlamingoEngine, config: LiveSessionConfig) throws {
         try self.init(engine: .flamingo(engine), config: config)
@@ -101,8 +120,8 @@ public final class LiveSessionController {
     public init(engine: LiveRecognizer, config: LiveSessionConfig) throws {
         guard engine.visualOnly == (config.mode == .vsr) else { throw RecognitionError.requiresUSR }
         if engine.visualOnly && config.language != "en" { throw RecognitionError.englishOnly }
-        self.engine = engine
-        self.config = config
+        currentEngine = engine
+        currentConfig = config
         self.audioCapture = LiveAudioCapture()
         if config.mode != .asr || config.includePreviewImage {
             let makeCamera = {
@@ -114,21 +133,21 @@ public final class LiveSessionController {
             if let sockPath = config.d435ControlSocketPath?.trimmingCharacters(in: .whitespacesAndNewlines), !sockPath.isEmpty {
                 let d435 = try LiveD435Capture(controlSocketPath: sockPath, includePreviewImage: config.includePreviewImage)
                 self.persistentD435Source = d435
-                self.videoSource = d435
+                currentSource = d435
             } else {
                 let query = config.cameraQuery?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
                 let wantsD435 = query.contains("d435") || query.contains("realsense")
                 if query.isEmpty || wantsD435 {
                     do {
-                        self.videoSource = try LiveD435Capture(includePreviewImage: config.includePreviewImage)
+                        currentSource = try LiveD435Capture(includePreviewImage: config.includePreviewImage)
                     } catch {
                         if wantsD435 { throw error }
                         fputs("D435i unavailable (\(error)); falling back to system camera.\n", stderr)
                         fflush(stderr)
-                        self.videoSource = try makeCamera()
+                        currentSource = try makeCamera()
                     }
                 } else {
-                    self.videoSource = try makeCamera()
+                    currentSource = try makeCamera()
                 }
             }
         }
@@ -155,7 +174,7 @@ public final class LiveSessionController {
 
     public func stopCapture() {
         stopStreamingTimer()
-        let (current, parked) = locked { (videoSource, persistentD435Source) }
+        let (current, parked) = stateLock.withLock { (currentSource, persistentD435Source) }
         current?.stop()
         if let parked, parked !== current {
             parked.stop()
@@ -164,15 +183,15 @@ public final class LiveSessionController {
     }
 
     public func takeTrackerMeanMilliseconds() -> Double? {
-        locked { (videoSource as? LiveD435Capture)?.trackerTimings }?.takeMeanMilliseconds()
+        (videoSource as? LiveD435Capture)?.trackerTimings?.takeMeanMilliseconds()
     }
 
     public func listVideoDevices() -> [VideoInputDevice] {
-        let (parkedD435, currentSource) = locked { (persistentD435Source, videoSource) }
+        let (parkedD435, source) = stateLock.withLock { (persistentD435Source, currentSource) }
 
         var devices: [VideoInputDevice] = []
         if parkedD435?.isStreamAlive == true
-            || (currentSource is LiveD435Capture)
+            || (source is LiveD435Capture)
             || LiveD435Capture.isRealSenseConnectedOnUSB() {
             devices.append(VideoInputDevice(
                 id: LiveD435Capture.deviceID,
@@ -192,7 +211,7 @@ public final class LiveSessionController {
 
     public func switchVideoDevice(
         _ device: VideoInputDevice,
-        completion: @escaping (Result<String, Error>) -> Void
+        completion: @escaping @Sendable (Result<String, Error>) -> Void
     ) {
         stateLock.lock()
         guard _state == .idle else {
@@ -200,22 +219,23 @@ public final class LiveSessionController {
             completion(.failure(Self.liveError(code: 2, "Stop recording before switching cameras.")))
             return
         }
-        if videoSource?.selectedCameraID == device.id {
-            let activeName = videoSource?.selectedCameraName ?? device.name
+        if currentSource?.selectedCameraID == device.id {
+            let activeName = currentSource?.selectedCameraName ?? device.name
             stateLock.unlock()
             completion(.success(activeName))
             return
         }
         _state = .loading(device.name)
         recordingGeneration += 1
-        let previousSource = videoSource
-        let parkedD435 = persistentD435Source
-        let includePreview = config.includePreviewImage
+        let includePreview = currentConfig.includePreviewImage
         stateLock.unlock()
         onStateChange?(.loading(device.name))
 
         decodeQueue.async { [weak self] in
             guard let self else { return }
+            let (previousSource, parkedD435) = stateLock.withLock {
+                (currentSource, persistentD435Source)
+            }
             previousSource?.onFrame = nil
             (previousSource as? RecordingCaptureSource)?.recorder.onFiveFrameWindow = nil
             if let parkedD435, previousSource === parkedD435 {
@@ -244,7 +264,7 @@ public final class LiveSessionController {
                     try cam.start()
                     newSource = cam
                 }
-                self.locked { self.videoSource = newSource }
+                stateLock.withLock { self.currentSource = newSource }
                 self.attachANEPrecomputer(to: newSource)
                 self.setState(.idle)
                 completion(.success(newSource.selectedCameraName))
@@ -257,7 +277,6 @@ public final class LiveSessionController {
                         try? prev.start()
                     }
                 }
-                self.locked { self.videoSource = previousSource }
                 self.attachANEPrecomputer(to: previousSource)
                 self.setState(.idle)
                 completion(.failure(error))
@@ -268,21 +287,25 @@ public final class LiveSessionController {
     public func setLanguage(_ language: String) {
         let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return }
-        locked { if !engine.visualOnly { config = config.replacing(language: trimmed) } }
+        stateLock.withLock {
+            if !currentEngine.visualOnly { currentConfig = currentConfig.replacing(language: trimmed) }
+        }
     }
 
     public func setMode(_ mode: DecodeMode) {
-        locked { if !engine.visualOnly && mode != .vsr { config = config.replacing(mode: mode) } }
+        stateLock.withLock {
+            if !currentEngine.visualOnly, mode != .vsr { currentConfig = currentConfig.replacing(mode: mode) }
+        }
     }
 
     public func setModelsDir(_ dir: URL?) {
-        locked { config = config.replacing(modelsDir: .some(dir?.standardizedFileURL)) }
+        stateLock.withLock { currentConfig = currentConfig.replacing(modelsDir: .some(dir?.standardizedFileURL)) }
     }
 
     public func switchModel(
         weightsURL: URL,
         mode: DecodeMode? = nil,
-        completion: @escaping (Result<(engine: LiveRecognizer, loadSec: Double), Error>) -> Void
+        completion: @escaping @Sendable (Result<(engine: LiveRecognizer, loadSec: Double), Error>) -> Void
     ) {
         stateLock.lock()
         guard _state == .idle else {
@@ -313,12 +336,12 @@ public final class LiveSessionController {
                     }
                 }
                 let loadSec = CFAbsoluteTimeGetCurrent() - t0
-                self.locked {
-                    if !self.engine.visualOnly {
-                        self.flamingoSettings = (self.config.language, self.config.mode)
+                stateLock.withLock {
+                    if !self.currentEngine.visualOnly {
+                        self.flamingoSettings = (self.currentConfig.language, self.currentConfig.mode)
                     }
-                    self.engine = newEngine
-                    self.config = self.config.replacing(
+                    self.currentEngine = newEngine
+                    self.currentConfig = self.currentConfig.replacing(
                         weightsURL: weightsURL,
                         language: newEngine.visualOnly ? "en" : self.flamingoSettings.language,
                         mode: newEngine.visualOnly ? .vsr : (mode ?? self.flamingoSettings.mode)
@@ -347,9 +370,9 @@ public final class LiveSessionController {
             recordingGeneration += 1
             let gen = recordingGeneration
             partialInFlight = false
-            videoSource?.beginUtterance(atNs: fenceNs)
+            currentSource?.beginUtterance(atNs: fenceNs)
             recordingStartNs = fenceNs
-            if !engine.visualOnly { audioCapture.beginUtterance(atNs: fenceNs) }
+            if !currentEngine.visualOnly { audioCapture.beginUtterance(atNs: fenceNs) }
             startStreamingTimerLocked(generation: gen)
             stateLock.unlock()
             onStateChange?(.recording(startedAt: started))
@@ -360,10 +383,10 @@ public final class LiveSessionController {
             recordingGeneration += 1
             cancelStreamingTimerLocked()
             let endFenceNs = MonotonicClock.nowNs()
-            let audio = engine.visualOnly ? nil : audioCapture.endUtterance(atNs: endFenceNs)
+            let audio = currentEngine.visualOnly ? nil : audioCapture.endUtterance(atNs: endFenceNs)
             let targetFrames = audio.map { VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: $0.samples.count) }
                 ?? Self.videoFrameCount(from: recordingStartNs, to: endFenceNs)
-            let videoAligned = videoSource?.endUtterance(
+            let videoAligned = currentSource?.endUtterance(
                 audioStartNs: audio?.startNs ?? recordingStartNs,
                 audioEndNs: audio?.endNs ?? endFenceNs,
                 targetFrameCount: targetFrames
@@ -374,13 +397,11 @@ public final class LiveSessionController {
                     maxInterFrameGapMs: 0, poseOkRatio: 0, warp3DRatio: 0, blurOkRatio: 0
                 )
             )
-            let language = config.language
-            let mode = config.mode
-            let beamSize = config.beamSize
-            let activeEngine = engine
+            let config = currentConfig
+            let visualOnly = currentEngine.visualOnly
             stateLock.unlock()
 
-            if activeEngine.visualOnly && videoAligned.frames.isEmpty {
+            if visualOnly, videoAligned.frames.isEmpty {
                 setState(.idle)
                 onStatusMessage?(RecognitionError.noVideo.localizedDescription)
                 return false
@@ -403,8 +424,8 @@ public final class LiveSessionController {
                 guard let self else { return }
                 do {
                     let result = try Self.decode(
-                        activeEngine, audio: audio?.samples ?? [], video: videoAligned.frames,
-                        language: language, mode: mode, beamSize: beamSize,
+                        engine, audio: audio?.samples ?? [], video: videoAligned.frames,
+                        language: config.language, mode: config.mode, beamSize: config.beamSize,
                         aneResCache: self.aneWindowCache
                     )
                     self.setState(.idle)
@@ -441,14 +462,14 @@ public final class LiveSessionController {
     }
 
     private func stopStreamingTimer() {
-        locked {
+        stateLock.withLock {
             cancelStreamingTimerLocked()
             recordingGeneration += 1
         }
     }
 
     private func isRecording(generation: Int) -> Bool {
-        locked {
+        stateLock.withLock {
             if case .recording = _state { return recordingGeneration == generation }
             return false
         }
@@ -467,38 +488,37 @@ public final class LiveSessionController {
             stateLock.unlock()
             return
         }
-        let audioSnapshot = engine.visualOnly ? [] : audioCapture.currentSamplesSnapshot()
-        let bounds = engine.visualOnly
+        let visualOnly = currentEngine.visualOnly
+        let audioSnapshot = visualOnly ? [] : audioCapture.currentSamplesSnapshot()
+        let bounds = visualOnly
             ? (startNs: recordingStartNs, endNs: MonotonicClock.nowNs())
             : audioCapture.currentUtteranceBoundsNs()
-        let targetFrames = engine.visualOnly
+        let targetFrames = visualOnly
             ? Self.videoFrameCount(from: bounds.startNs, to: bounds.endNs)
             : VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audioSnapshot.count)
-        guard engine.visualOnly ? targetFrames >= 13 : audioSnapshot.count >= Self.minimumStreamingSamples else {
+        guard visualOnly ? targetFrames >= 13 : audioSnapshot.count >= Self.minimumStreamingSamples else {
             stateLock.unlock()
             return
         }
-        let videoSnapshot = videoSource?.currentRecordedFramesSnapshot(
+        let videoSnapshot = currentSource?.currentRecordedFramesSnapshot(
             audioStartNs: bounds.startNs,
             audioEndNs: bounds.endNs,
             targetFrameCount: targetFrames
         ) ?? []
-        let language = config.language
-        let mode = config.mode
-        let activeEngine = engine
+        let config = currentConfig
         partialInFlight = true
         stateLock.unlock()
 
         decodeQueue.async { [weak self] in
             guard let self else { return }
-            defer { self.locked { self.partialInFlight = false } }
+            defer { self.stateLock.withLock { self.partialInFlight = false } }
             // Cancel immediately when PTT stops so final utterance decode never stalls behind a partial.
             let shouldCancel: @Sendable () -> Bool = { [weak self] in
                 !(self?.isRecording(generation: generation) ?? false)
             }
             guard let result = try? Self.decode(
-                activeEngine, audio: audioSnapshot, video: videoSnapshot,
-                language: language, mode: mode, beamSize: 1,
+                engine, audio: audioSnapshot, video: videoSnapshot,
+                language: config.language, mode: config.mode, beamSize: 1,
                 shouldCancel: shouldCancel, aneResCache: self.aneWindowCache
             ), self.isRecording(generation: generation) else { return }
             self.onPartialResult?(result)
@@ -508,7 +528,7 @@ public final class LiveSessionController {
     private func attachANEPrecomputer(to source: (any LiveVideoCaptureSource)?) {
         guard let recording = source as? RecordingCaptureSource else { return }
         recording.recorder.onFiveFrameWindow = { [weak self] fiveFrames in
-            guard let self, let ane = self.locked({ self.engine.aneResEncoder }) else { return }
+            guard let self, let ane = engine.aneResEncoder else { return }
             self.aneWindowCache.enqueueLiveWindow(fiveFrames, encoder: ane)
         }
     }
@@ -544,18 +564,12 @@ public final class LiveSessionController {
         )
     }
 
-    private var forwardFrame: (LiveVideoFrame) -> Void {
+    private var forwardFrame: @Sendable (LiveVideoFrame) -> Void {
         { [weak self] frame in self?.onVideoFrame?(frame) }
     }
 
-    private func locked<T>(_ body: () -> T) -> T {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return body()
-    }
-
     private func setState(_ newState: LiveSessionState) {
-        locked { _state = newState }
+        stateLock.withLock { _state = newState }
         onStateChange?(newState)
     }
 }

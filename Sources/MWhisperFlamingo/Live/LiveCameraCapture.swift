@@ -80,7 +80,7 @@ public struct AVSyncDiagnostics: Sendable, Codable, Equatable {
 public protocol LiveVideoCaptureSource: AnyObject {
     var selectedCameraID: String { get }
     var selectedCameraName: String { get }
-    var onFrame: ((LiveVideoFrame) -> Void)? { get set }
+    var onFrame: (@Sendable (LiveVideoFrame) -> Void)? { get set }
     func start() throws
     func stop()
     func beginUtterance()
@@ -240,7 +240,7 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
     private var frames: [TimedMouthFrame] = []
     private var isRecording = false
     /// Invoked outside the lock whenever 5 consecutive live frames are available during recording.
-    public var onFiveFrameWindow: (([[Float]]) -> Void)?
+    @LockedCallback public var onFiveFrameWindow: (@Sendable ([[Float]]) -> Void)?
 
     public func begin(atNs fenceNs: UInt64 = MonotonicClock.nowNs()) {
         lock.lock()
@@ -449,23 +449,14 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
     }
 }
 
-/// Blocks until the user answers a pending permission prompt; returns whether capture access is granted.
 func isCaptureAccessGranted(for mediaType: AVMediaType) -> Bool {
-    switch AVCaptureDevice.authorizationStatus(for: mediaType) {
-    case .authorized:
-        return true
-    case .notDetermined:
-        let sem = DispatchSemaphore(value: 0)
-        var granted = false
-        AVCaptureDevice.requestAccess(for: mediaType) { ok in
-            granted = ok
-            sem.signal()
-        }
-        sem.wait()
-        return granted
-    default:
-        return false
-    }
+    let status = AVCaptureDevice.authorizationStatus(for: mediaType)
+    guard status == .notDetermined else { return status == .authorized }
+
+    let answered = DispatchSemaphore(value: 0)
+    AVCaptureDevice.requestAccess(for: mediaType) { _ in answered.signal() }
+    answered.wait()
+    return AVCaptureDevice.authorizationStatus(for: mediaType) == .authorized
 }
 
 /// Frames-per-second over a rolling half-second window.
@@ -511,7 +502,7 @@ public final class LiveCameraCapture: NSObject, RecordingCaptureSource, AVCaptur
     public private(set) var selectedCameraID: String
     public private(set) var selectedCameraName: String
     public let includePreviewImage: Bool
-    public var onFrame: ((LiveVideoFrame) -> Void)?
+    @LockedCallback public var onFrame: (@Sendable (LiveVideoFrame) -> Void)?
 
     private var device: AVCaptureDevice
     private let candidateDevices: [AVCaptureDevice]

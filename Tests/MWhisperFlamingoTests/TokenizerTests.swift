@@ -2,10 +2,8 @@ import XCTest
 @testable import MWhisperFlamingo
 
 final class TokenizerTests: XCTestCase {
-    private static let tokenizer = Result { try WhisperTokenizer() }
-
     func testSpecialTokenIDs() throws {
-        let tokenizer = try Self.tokenizer.get()
+        let tokenizer = try WhisperTokenizer()
         XCTAssertEqual(WhisperTokenizer.numLanguages, 99)
         XCTAssertEqual(WhisperTokenizer.languages.count, 99)
         XCTAssertEqual(Set(WhisperTokenizer.languages).count, 99)
@@ -25,7 +23,7 @@ final class TokenizerTests: XCTestCase {
     }
 
     func testPromptsAndLanguageAliases() throws {
-        let tokenizer = try Self.tokenizer.get()
+        let tokenizer = try WhisperTokenizer()
         XCTAssertEqual(try tokenizer.sotPrompt(language: "pl"), [50258, 50269, 50359, 50363])
         XCTAssertEqual(try tokenizer.sotPrompt(language: "en"), [50258, 50259, 50359, 50363])
         XCTAssertEqual(
@@ -39,7 +37,7 @@ final class TokenizerTests: XCTestCase {
     }
 
     func testEnglishAndPolishEncoding() throws {
-        let tokenizer = try Self.tokenizer.get()
+        let tokenizer = try WhisperTokenizer()
         let english = "I'm testing 123, isn't it working?"
         let polish = "Zażółć gęślą jaźń — ą ć ę ł ń ó ś ź ż Ą Ć Ę Ł Ń Ó Ś Ź Ż."
         XCTAssertEqual(tokenizer.encode(english), [40, 478, 4997, 34466, 11, 1943, 380, 309, 1364, 30])
@@ -53,7 +51,7 @@ final class TokenizerTests: XCTestCase {
     }
 
     func testWhitespaceAndUnicodeEncodingWithoutSpecialTokens() throws {
-        let tokenizer = try Self.tokenizer.get()
+        let tokenizer = try WhisperTokenizer()
         XCTAssertEqual(tokenizer.encode(""), [])
         XCTAssertEqual(tokenizer.encode(" "), [220])
         XCTAssertEqual(tokenizer.encode(" a  b\n\n"), [257, 220, 272, 198, 198])
@@ -64,7 +62,7 @@ final class TokenizerTests: XCTestCase {
     }
 
     func testDecodeDropsSpecialTokensAndReassemblesUTF8() throws {
-        let tokenizer = try Self.tokenizer.get()
+        let tokenizer = try WhisperTokenizer()
         let tokens = [50258, 50269, 50359, 50363, 50364, 28864, 51864, 97, 50257]
         XCTAssertEqual(tokenizer.decode(tokens), "🎤")
         XCTAssertEqual(tokenizer.decode([28864]), "\u{FFFD}")
@@ -85,18 +83,18 @@ final class TokenizerTests: XCTestCase {
         XCTAssertEqual(custom.encode(" "), [32])
         XCTAssertEqual(custom.encode("abc"), [256 + 97 * 256 + 98, 99])
         XCTAssertEqual(custom.decode(custom.encode("🎤 abc")), "🎤 abc")
-        XCTAssertEqual(try Self.tokenizer.get().encode(" "), [220])
+        XCTAssertEqual(try WhisperTokenizer().encode(" "), [220])
         try "QQ== 0\nQQ== 1".write(to: url, atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try WhisperTokenizer(tiktokenURL: url))
     }
 
     func testEqualRankMergesStartOnTheLeft() throws {
-        let tokenizer = try Self.tokenizer.get()
+        let tokenizer = try WhisperTokenizer()
         XCTAssertEqual(tokenizer.encode("11111"), [5348, 5348, 16])
     }
 
     func testNonSpeechTokens() throws {
-        let tokenizer = try Self.tokenizer.get()
+        let tokenizer = try WhisperTokenizer()
         let suppressed = Set(tokenizer.nonSpeechTokens)
         XCTAssertEqual(tokenizer.nonSpeechTokens, suppressed.sorted())
         for symbol in ["\"", "♪", "[", "(", " -", " '", "♯"] {
@@ -109,7 +107,7 @@ final class TokenizerTests: XCTestCase {
     }
 
     func testSuppressionWithAndWithoutTimestamps() throws {
-        let tokenizer = try Self.tokenizer.get()
+        let tokenizer = try WhisperTokenizer()
         var expected = Set(tokenizer.nonSpeechTokens)
         expected.formUnion([50359, 50358, 50258, 50361, 50360, 50362])
         XCTAssertEqual(tokenizer.suppressTokens(withoutTimestamps: false), expected.sorted())

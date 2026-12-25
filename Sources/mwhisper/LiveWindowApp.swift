@@ -297,6 +297,7 @@ private final class LevelBarView: NSView {
     }
 }
 
+@MainActor
 private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let controller: LiveSessionController
     private var window: NSWindow!
@@ -686,22 +687,25 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         let current = controller.config
         guard targetURL.standardizedFileURL != current.weightsURL.standardizedFileURL else { return }
         controller.switchModel(weightsURL: targetURL, mode: mode) { [weak self] result in
+            let loaded = result.map { engine, loadSec in
+                let report = engine.loadReport
+                let summary = String(
+                    format: "Loaded %d tensors (%d params) in %.2fs | Config: %@ | Compute: %@",
+                    report.tensorCount, report.totalParams, loadSec, engine.summary, engine.acceleratorSummary
+                )
+                return (engine.name, engine.visualOnly, loadSec, summary)
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
-                switch result {
-                case .success(let payload):
-                    let r = payload.engine.loadReport
-                    let name = payload.engine.name
-                    if payload.engine.visualOnly != (current.mode == .vsr) {
+                switch loaded {
+                case .success(let (name, visualOnly, loadSec, summary)):
+                    if visualOnly != (current.mode == .vsr) {
                         self.previousModelURL = current.weightsURL.standardizedFileURL
                     }
                     self.refreshRecognizerControls()
-                    logLine(String(
-                        format: "Loaded %d tensors (%d params) in %.2fs | Config: %@ | Compute: %@",
-                        r.tensorCount, r.totalParams, payload.loadSec, payload.engine.summary, payload.engine.acceleratorSummary
-                    ))
+                    logLine(summary)
                     self.window.title = "mwhisper live · \(name)"
-                    self.statusLabel.stringValue = String(format: "Loaded %@ in %.2fs", name, payload.loadSec)
+                    self.statusLabel.stringValue = String(format: "Loaded %@ in %.2fs", name, loadSec)
                 case .failure(let error):
                     self.modePopup.selectItem(withTitle: current.mode.rawValue)
                     let msg = "Model switch failed: \(error.localizedDescription)"
@@ -864,7 +868,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
 
     private func startResourceMonitor() {
         resourceTimer.schedule(deadline: .now(), repeating: .seconds(1), leeway: .milliseconds(100))
-        resourceTimer.setEventHandler { [weak self] in
+        resourceTimer.setEventHandler { @Sendable [weak self] in
             let sample = LiveResources()
             DispatchQueue.main.async {
                 guard let self, !self.shuttingDown else { return }
@@ -916,14 +920,12 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             }
         }
         controller.onUtteranceDiagnostics = { [weak self] result, audio, sync in
-            guard let self else { return }
-            self.utteranceIndex += 1
-            let idx = self.utteranceIndex
-            let peakMB = Double(result.peakMemoryBytes) / (1024.0 * 1024.0)
-            let summary = result.summary(index: idx, audio: audio, sync: sync)
-            print(summary)
-            fflush(stdout)
             DispatchQueue.main.async {
+                guard let self else { return }
+                self.utteranceIndex += 1
+                let peakMB = Double(result.peakMemoryBytes) / (1024.0 * 1024.0)
+                let summary = result.summary(index: self.utteranceIndex, audio: audio, sync: sync)
+                logLine(summary)
                 self.liveCaptionLabel.isHidden = true
                 self.liveCaptionLabel.stringValue = ""
                 self.lastDecodeSummary = String(
@@ -1018,9 +1020,8 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     }
 }
 
+@MainActor
 enum LiveWindowApp {
-    private static var activeDelegate: LiveAppDelegate?
-
     static func run(controller: LiveSessionController) {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
@@ -1038,7 +1039,6 @@ enum LiveWindowApp {
         app.mainMenu = mainMenu
 
         let delegate = LiveAppDelegate(controller: controller)
-        activeDelegate = delegate
         app.delegate = delegate
         withExtendedLifetime(delegate) {
             app.run()

@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Foundation
 
+@MainActor
 private final class PermissionsHelperDelegate: NSObject, NSApplicationDelegate {
     private let flags: Set<String>
 
@@ -12,21 +13,12 @@ private final class PermissionsHelperDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.activate(ignoringOtherApps: true)
-        requestAccess(for: .video) { [weak self] in
-            self?.requestAccess(for: .audio) { [weak self] in
-                self?.finish()
+        Task {
+            for media in [AVMediaType.video, .audio] {
+                guard AVCaptureDevice.authorizationStatus(for: media) == .notDetermined else { continue }
+                _ = await AVCaptureDevice.requestAccess(for: media)
             }
-        }
-    }
-
-    private func requestAccess(for mediaType: AVMediaType, completion: @escaping () -> Void) {
-        let status = AVCaptureDevice.authorizationStatus(for: mediaType)
-        guard status == .notDetermined else {
-            completion()
-            return
-        }
-        AVCaptureDevice.requestAccess(for: mediaType) { _ in
-            DispatchQueue.main.async(execute: completion)
+            finish()
         }
     }
 
@@ -53,9 +45,8 @@ private final class PermissionsHelperDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+@MainActor
 enum LivePermissions {
-    private static var activeDelegate: PermissionsHelperDelegate?
-
     static func statusName(_ status: AVAuthorizationStatus) -> String {
         switch status {
         case .authorized: return "authorized"
@@ -79,9 +70,9 @@ enum LivePermissions {
     static func runPermissionsHelper(flags: Set<String>) {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
-        activeDelegate = PermissionsHelperDelegate(flags: flags)
-        app.delegate = activeDelegate
-        app.run()
+        let delegate = PermissionsHelperDelegate(flags: flags)
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
     }
 
     private static func activateAsRegularApp() {

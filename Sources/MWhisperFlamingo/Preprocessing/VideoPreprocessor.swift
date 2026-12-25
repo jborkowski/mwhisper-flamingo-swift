@@ -117,23 +117,15 @@ public enum VideoPreprocessor {
     /// Reads a 25 fps MP4 mouth clip via AVFoundation, converts to grayscale, center-crops `88x88`,
     /// normalizes `(gray / 255.0 - 0.421) / 0.165`, trims to `targetFrameCount`, and returns `[1, T_v, 88, 88, 1]`.
     public static func loadVideoMP4(url: URL, targetFrameCount: Int? = nil) throws -> MLXArray? {
-        let asset = AVURLAsset(url: url)
-        let semaphore = DispatchSemaphore(value: 0)
-        var loadedTracks: [AVAssetTrack] = []
-        var loadError: Error?
-
-        Task {
-            do {
-                loadedTracks = try await asset.loadTracks(withMediaType: .video)
-            } catch {
-                loadError = error
-            }
-            semaphore.signal()
+        let frames = try waitForResult {
+            try await readFrames(url: url, targetFrameCount: targetFrameCount)
         }
-        semaphore.wait()
+        return makeVideoTensor(fromNormalizedFrames88x88: frames)
+    }
 
-        if let loadError { throw loadError }
-        guard let track = loadedTracks.first else {
+    private static func readFrames(url: URL, targetFrameCount: Int?) async throws -> [[Float]] {
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw VideoPreprocessorError.noVideoTrack(url)
         }
 
@@ -151,8 +143,7 @@ public enum VideoPreprocessor {
 
         var frames: [[Float]] = []
 
-        while reader.status == .reading {
-            if let target = targetFrameCount, frames.count >= target { break }
+        while reader.status == .reading, frames.count < (targetFrameCount ?? .max) {
             guard let sampleBuffer = trackOutput.copyNextSampleBuffer() else { break }
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { continue }
 
@@ -191,6 +182,6 @@ public enum VideoPreprocessor {
             throw VideoPreprocessorError.readerFailed(reader.error?.localizedDescription ?? "Unknown read error")
         }
 
-        return makeVideoTensor(fromNormalizedFrames88x88: frames, targetFrameCount: targetFrameCount)
+        return frames
     }
 }

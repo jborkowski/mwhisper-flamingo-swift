@@ -61,6 +61,23 @@ final class AudioPreprocessorTests: XCTestCase {
         XCTAssertLessThanOrEqual(abs(peak - expected), 2)
     }
 
+    func testImpulseProjectsToTheCenterFrameOfEachMelBand() {
+        let processor = AudioPreprocessor.shared
+        let hop = AudioPreprocessor.hopLength
+        var audio = [Float](repeating: 0, count: 5 * hop)
+        audio[2 * hop] = 1
+        let (values, frames) = processor.logMelSpectrogramArray(audio: audio)
+        XCTAssertEqual(frames, 5)
+        for band in 0..<AudioPreprocessor.nMels {
+            let start = band * AudioPreprocessor.nFreqs
+            let weights = processor.melFilters[start..<(start + AudioPreprocessor.nFreqs)]
+            // A centered unit impulse has unit power at every frequency.
+            let expected = 1 + log10f(weights.reduce(0, +)) / 4
+            XCTAssertEqual(values[band * frames + 2], expected, accuracy: 1e-6)
+            XCTAssertLessThan(values[band * frames + 1], expected)
+        }
+    }
+
     func testNoiseMixerSNRAndLooping() {
         let signal = sineWave()
         var state: UInt32 = 42

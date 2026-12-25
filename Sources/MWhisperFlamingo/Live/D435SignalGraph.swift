@@ -82,7 +82,7 @@ struct FaceExpressions {
     ]
 
     init(url: URL) throws {
-        function = try Self.waitForInference {
+        function = try waitForResult {
             let options = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
             let model = try await AIModel(contentsOf: url, options: options)
             guard let function = try model.loadFunction(named: "serving_default") else {
@@ -97,7 +97,7 @@ struct FaceExpressions {
             throw LiveD435CaptureError.pipelineInitFailed("Expected 478 face landmarks")
         }
         let coordinates = Self.indices.flatMap { [points[$0].x * Float(width), points[$0].y * Float(height)] }
-        return try Self.waitForInference {
+        return try waitForResult {
             let input = NDArray(scalars: coordinates, shape: [1, 146, 2])
             var outputs = try await function.run(inputs: ["input_points": input])
             guard let name = function.descriptor.outputNames.first,
@@ -111,22 +111,6 @@ struct FaceExpressions {
             }
             return scores
         }
-    }
-
-    // FaceLandmarkDetecting is synchronous on the capture queue.
-    private static func waitForInference<T>(_ run: @escaping () async throws -> T) throws -> T {
-        let done = DispatchSemaphore(value: 0)
-        var result: Result<T, Error>!
-        Task.detached {
-            do {
-                result = .success(try await run())
-            } catch {
-                result = .failure(error)
-            }
-            done.signal()
-        }
-        done.wait()
-        return try result.get()
     }
 }
 

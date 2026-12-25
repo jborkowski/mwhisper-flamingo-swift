@@ -1,22 +1,7 @@
 import Darwin
 import Foundation
 import MWhisperFlamingo
-
-private var savedTermios = termios()
-private var rawModeActive = false
-
-private func restoreTerminalMode() {
-    if rawModeActive {
-        var copy = savedTermios
-        tcsetattr(STDIN_FILENO, TCSANOW, &copy)
-        rawModeActive = false
-    }
-}
-
-private func handleSigInt(_ signal: Int32) {
-    restoreTerminalMode()
-    Darwin._exit(130)
-}
+import os
 
 func parseDecodeMode(_ options: [String: String]) -> DecodeMode {
     let modeStr = options["mode"] ?? "avsr"
@@ -33,6 +18,7 @@ func directoryURL(_ raw: String?) -> URL? {
 }
 
 enum LiveCLI {
+    @MainActor
     static func run(flags: Set<String>, options: [String: String]) throws {
         let lang = options["lang"] ?? "en"
         var mode = parseDecodeMode(options)
@@ -110,8 +96,35 @@ enum LiveCLI {
         fflush(stdout)
     }
 
+    private static func enterRawMode() -> (() -> Void)? {
+        var saved = termios()
+        guard tcgetattr(STDIN_FILENO, &saved) == 0 else { return nil }
+        var raw = saved
+        raw.c_lflag &= ~tcflag_t(ICANON | ECHO)
+        raw.c_cc.16 = 1 // VMIN
+        raw.c_cc.17 = 0 // VTIME
+        guard tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0 else { return nil }
+
+        let restore: @Sendable () -> Void = { [saved] in
+            var copy = saved
+            tcsetattr(STDIN_FILENO, TCSANOW, &copy)
+        }
+        let previous = signal(SIGINT, SIG_IGN)
+        let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        interrupt.setEventHandler {
+            restore()
+            Darwin._exit(130)
+        }
+        interrupt.resume()
+        return {
+            restore()
+            interrupt.cancel()
+            signal(SIGINT, previous)
+        }
+    }
+
     private static func runHeadless(controller: LiveSessionController) {
-        var utteranceIndex = 0
+        let utteranceIndex = OSAllocatedUnfairLock(initialState: 0)
         controller.onStateChange = { state in
             switch state {
             case .recording:
@@ -136,29 +149,21 @@ enum LiveCLI {
             fflush(stdout)
         }
         controller.onUtteranceDiagnostics = { result, audio, sync in
-            utteranceIndex += 1
-            print(result.summary(index: utteranceIndex, audio: audio, sync: sync))
+            let index = utteranceIndex.withLock { count in
+                count += 1
+                return count
+            }
+            print(result.summary(index: index, audio: audio, sync: sync))
             printReadyPrompt()
         }
 
         printReadyPrompt()
 
-        defer {
-            restoreTerminalMode()
-            controller.stopCapture()
-        }
+        defer { controller.stopCapture() }
 
         if isatty(STDIN_FILENO) != 0 {
-            if tcgetattr(STDIN_FILENO, &savedTermios) == 0 {
-                var raw = savedTermios
-                raw.c_lflag &= ~tcflag_t(ICANON | ECHO)
-                raw.c_cc.16 = 1 // VMIN
-                raw.c_cc.17 = 0 // VTIME
-                if tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0 {
-                    rawModeActive = true
-                    signal(SIGINT, handleSigInt)
-                }
-            }
+            let restoreTerminal = enterRawMode()
+            defer { restoreTerminal?() }
 
             var byte: UInt8 = 0
             while read(STDIN_FILENO, &byte, 1) == 1 {

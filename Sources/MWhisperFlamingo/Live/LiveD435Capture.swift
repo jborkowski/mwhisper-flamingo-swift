@@ -28,7 +28,7 @@ public final class LiveD435Capture: RecordingCaptureSource {
     public static let deviceID = "realsense-d435i"
     public let selectedCameraID: String = LiveD435Capture.deviceID
     public let selectedCameraName = "Intel RealSense D435i (RGB-D 3D, 25 fps)"
-    public var onFrame: ((LiveVideoFrame) -> Void)?
+    @LockedCallback public var onFrame: (@Sendable (LiveVideoFrame) -> Void)?
 
     private enum Transport {
         case direct(source: RealSenseFrameSource)
@@ -48,7 +48,6 @@ public final class LiveD435Capture: RecordingCaptureSource {
     var trackerTimings: TrackerTimings? { graph.trackerTimings }
     private let mounts = D435MountRegistry()
     private let transport: Transport
-    private var workerThread: Thread?
     private let loopGroup = DispatchGroup()
     private let lock = NSLock()
 
@@ -255,23 +254,25 @@ public final class LiveD435Capture: RecordingCaptureSource {
         sendSubscribe(mask: mounts.activeMask)
 
         loopGroup.enter()
-        let thread = Thread { [weak self] in
-            defer { self?.loopGroup.leave() }
-            guard let self else { return }
-            defer { self.lock.withLock { self.streamEnded = true } }
-            switch self.transport {
-            case .direct(let source):
-                self.runDirectLoop(source: source)
-            case .shmClient(_, _, let arena, _, let layout, _, _):
-                self.runShmClientLoop(arena: arena, layout: layout)
-            }
-        }
+        let thread = Thread(target: self, selector: #selector(captureLoop), object: nil)
         thread.name = "mwhisper.live.d435"
         thread.qualityOfService = .userInitiated
         // Dedicated 8 MB stack avoids macOS GCD's 544 KB worker stack limit during MediaPipe/Metal calls.
         thread.stackSize = 8 * 1024 * 1024
-        lock.withLock { workerThread = thread }
         thread.start()
+    }
+
+    @objc private func captureLoop() {
+        defer {
+            lock.withLock { streamEnded = true }
+            loopGroup.leave()
+        }
+        switch transport {
+        case .direct(let source):
+            runDirectLoop(source: source)
+        case .shmClient(_, _, let arena, _, let layout, _, _):
+            runShmClientLoop(arena: arena, layout: layout)
+        }
     }
 
     public func stop() {
@@ -290,7 +291,6 @@ public final class LiveD435Capture: RecordingCaptureSource {
             _ = d435_send_ctrl(ctrlFd, &shutdown)
         }
         if wasRunning { loopGroup.wait() }
-        lock.withLock { workerThread = nil }
 
         if case .shmClient(let ctrlFd, let shmFd, let arena, let mappedBytes, _, let proc, let tempDir) = transport {
             d435_shm_unmap(arena, mappedBytes)

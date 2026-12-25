@@ -68,8 +68,8 @@ public final class LiveAudioCapture {
     public private(set) var selectedDeviceID: AudioDeviceID = 0
     public private(set) var selectedDeviceName: String = ""
     public private(set) var inputDescription: String = ""
-    public var onLevel: ((Float) -> Void)?
-    public var onAudioStats: ((_ level: Float, _ rmsDb: Float) -> Void)?
+    @LockedCallback public var onLevel: (@Sendable (Float) -> Void)?
+    @LockedCallback public var onAudioStats: (@Sendable (_ level: Float, _ rmsDb: Float) -> Void)?
 
     public init() {}
 
@@ -374,10 +374,10 @@ public final class LiveAudioCapture {
             lastBufferEndNs = hostStartNs &+ bufferDurationNs
             samples.append(contentsOf: converted.prefix(max(0, Self.maxSamples - samples.count)))
         }
-        let levelCallback = onLevel
-        let statsCallback = onAudioStats
         lock.unlock()
 
+        let levelCallback = onLevel
+        let statsCallback = onAudioStats
         if levelCallback != nil || statsCallback != nil, !converted.isEmpty {
             let sumSq = converted.reduce(0.0) { $0 + Double($1) * Double($1) }
             let rms = Float((sumSq / Double(converted.count)).squareRoot())

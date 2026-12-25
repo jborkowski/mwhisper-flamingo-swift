@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import os
 
 #if canImport(CoreAI)
 import CoreAI
@@ -241,19 +242,19 @@ enum ANECompilerBridge {
     }
 }
 
-#if canImport(CoreAI)
-@available(macOS 27, *)
-private func waitForCoreAI<T>(_ body: @escaping () async throws -> T) throws -> T {
+// Capture and inference have synchronous callers, including the main thread.
+func waitForResult<T: Sendable>(_ body: @escaping @Sendable () async throws -> T) throws -> T {
     let done = DispatchSemaphore(value: 0)
-    var outcome: Result<T, Error>!
+    let outcome = OSAllocatedUnfairLock(initialState: Result<T, Error>?.none)
     Task.detached {
-        do { outcome = .success(try await body()) } catch { outcome = .failure(error) }
+        let result: Result<T, Error>
+        do { result = .success(try await body()) } catch { result = .failure(error) }
+        outcome.withLock { $0 = result }
         done.signal()
     }
     done.wait()
-    return try outcome.get()
+    return try outcome.withLock { try $0!.get() }
 }
-#endif
 
 /// Static 2D-folded `ResEncoder` (`[1, 5, 88, 88] -> [1, 512]` FP16) executed on Apple Neural Engine (`CoreAI`).
 public final class ANEResEncoder: @unchecked Sendable {
@@ -282,7 +283,7 @@ public final class ANEResEncoder: @unchecked Sendable {
                 userInfo: [NSLocalizedDescriptionKey: "ANEResEncoder requires macOS 27+"]
             )
         }
-        let function = try waitForCoreAI {
+        let function = try waitForResult {
             let options = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
             let model = try await AIModel(contentsOf: aimodelURL, options: options)
             guard let fn = try model.loadFunction(named: "serving_default") else {
@@ -295,7 +296,7 @@ public final class ANEResEncoder: @unchecked Sendable {
             return fn
         }
         self.runner = { stacked in
-            try waitForCoreAI {
+            try waitForResult {
                 let input = NDArray(scalars: stacked, shape: [1, 5, VideoPreprocessor.cropSize, VideoPreprocessor.cropSize])
                 var outputs = try await function.run(inputs: ["frames": input])
                 guard let nd = outputs.remove("embedding")?.ndArray else {
@@ -437,7 +438,7 @@ public final class ANEAudioEncoder: @unchecked Sendable {
                 userInfo: [NSLocalizedDescriptionKey: "ANEAudioEncoder requires macOS 27+"]
             )
         }
-        let loaded = try waitForCoreAI { () -> [(Int, InferenceFunction)] in
+        let loaded = try waitForResult { () -> [(Int, InferenceFunction)] in
             let options = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
             let model = try await AIModel(contentsOf: aimodelURL, options: options)
             var found: [(Int, InferenceFunction)] = []
@@ -466,7 +467,7 @@ public final class ANEAudioEncoder: @unchecked Sendable {
                     userInfo: [NSLocalizedDescriptionKey: "Missing ANE audio bucket \(bucket)"]
                 )
             }
-            return try waitForCoreAI {
+            return try waitForResult {
                 let melArr = NDArray(scalars: mel, shape: [1, 1, bucket * 2, nMels])
                 let mmArr = NDArray(scalars: melMask, shape: [1, 1, bucket * 2, 1])
                 let amArr = NDArray(scalars: attnMask, shape: [1, 1, 1, bucket])
