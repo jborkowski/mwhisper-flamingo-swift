@@ -1,0 +1,34 @@
+@testable import mwhisper
+import XCTest
+
+final class CLIParserTests: XCTestCase {
+    func testFlagsDoNotConsumeDownloadTargets() throws {
+        let command = try XCTUnwrap(MWhisper.parseAsRoot(["download", "--remove-pt", "small"]) as? Download)
+        XCTAssertTrue(command.removePt)
+        XCTAssertEqual(command.models, ["small"])
+        let multiple = try Download.parse(["small", "--no-convert", "medium", "--dir", "models"])
+        XCTAssertTrue(multiple.noConvert)
+        XCTAssertEqual(multiple.models, ["small", "medium"])
+        XCTAssertEqual(multiple.dir?.lastPathComponent, "models")
+    }
+
+    func testDecodeAcceptsNegativeSNRAndValidatesOptions() throws {
+        let command = try Decode.parse(["--snr", "-5", "--mode", "asr", "--audio", "clip.wav", "--weights", "model"])
+        XCTAssertEqual(command.snr, -5)
+        XCTAssertEqual(command.mode.rawValue, "asr")
+        XCTAssertThrowsError(try Decode.parse(["--mode", "vsr"]))
+        XCTAssertThrowsError(try Decode.parse(["--mode", "invalid", "--video", "clip.mp4"]))
+        XCTAssertThrowsError(try Live.parse(["--beam", "many"]))
+    }
+
+    func testLiveHelperArguments() throws {
+        let live = try Live.parse(["--headless", "--d435-sock", "ring", "--models-dir", "models"])
+        XCTAssertTrue(live.headless)
+        XCTAssertEqual(live.d435Sock, "ring")
+        XCTAssertEqual(live.options.modelsDir?.lastPathComponent, "models")
+        let args = ["d435-stream", "--ctrl-sock", "ring", "--ready", "ready"]
+        let helper = try XCTUnwrap(MWhisper.parseAsRoot(args) as? D435Stream)
+        XCTAssertEqual(helper.ctrlSock, "ring")
+        XCTAssertEqual(helper.ready, "ready")
+    }
+}

@@ -1,6 +1,6 @@
-import Compression
 import Foundation
 import MLX
+import MLXNN
 
 public enum DecodeMode: String, Sendable, CaseIterable {
     case asr
@@ -60,9 +60,9 @@ public struct TensorStats: Sendable {
         let finiteValues = values.filter(\.isFinite)
         let sum = finiteValues.reduce(0.0) { $0 + Double($1) }
         let sumSq = finiteValues.reduce(0.0) { $0 + Double($1) * Double($1) }
-        let n = Double(max(values.count, 1))
-        let mean = sum / n
-        let variance = max(0.0, sumSq / n - mean * mean)
+        let count = Double(max(values.count, 1))
+        let mean = sum / count
+        let variance = max(0.0, sumSq / count - mean * mean)
         return TensorStats(
             name: name,
             shape: array.shape,
@@ -115,34 +115,43 @@ public final class MWhisperFlamingoEngine {
     public let model: MWhisperFlamingoModel
     public let tokenizer: WhisperTokenizer
     public let loadReport: WeightLoadReport
-    public let aneResEncoder: ANEResEncoder?
-    public let aneAudioEncoder: ANEAudioEncoder?
+    private let encoders: ANEEncoders
+    public var aneResEncoder: ANEResEncoder? { encoders.visual }
+    public var aneAudioEncoder: ANEAudioEncoder? { encoders.audio }
 
-    public init(
+    public convenience init(
         weightsURL: URL,
         config: WhisperFlamingoConfig? = nil,
         tokenizer: WhisperTokenizer? = nil
     ) throws {
-        let loaded = try WeightLoader.loadModel(from: weightsURL, config: config)
+        try self.init(
+            weightsURL: weightsURL, checkpoint: MLX.loadArraysAndMetadata(url: weightsURL),
+            config: config, tokenizer: tokenizer
+        )
+    }
+
+    init(
+        weightsURL: URL, checkpoint: WeightLoader.Checkpoint, live: Bool = false,
+        config: WhisperFlamingoConfig? = nil, tokenizer: WhisperTokenizer? = nil
+    ) throws {
+        let loaded = try WeightLoader.loadModel(checkpoint, config: config)
         self.model = loaded.model
         self.tokenizer = try tokenizer ?? WhisperTokenizer()
         self.loadReport = loaded.report
-        self.aneResEncoder = ANEResEncoder.loadOrCompile(for: weightsURL)
-        self.aneAudioEncoder = ANEAudioEncoder.loadOrCompile(for: weightsURL)
+        encoders = ANEEncoders(for: weightsURL, visualOnly: false, live: live)
     }
 
     public init(
         model: MWhisperFlamingoModel,
         tokenizer: WhisperTokenizer,
-        loadReport: WeightLoadReport = WeightLoadReport(tensorCount: 0, totalParams: 0, dtypeCounts: [:], skippedKeys: []),
+        loadReport: WeightLoadReport = WeightLoadReport(tensorCount: 0, totalParams: 0, dtypeCounts: [:]),
         aneResEncoder: ANEResEncoder? = nil,
         aneAudioEncoder: ANEAudioEncoder? = nil
     ) {
         self.model = model
         self.tokenizer = tokenizer
         self.loadReport = loadReport
-        self.aneResEncoder = aneResEncoder
-        self.aneAudioEncoder = aneAudioEncoder
+        encoders = ANEEncoders(visual: aneResEncoder, audio: aneAudioEncoder)
     }
 
     public func decode(
@@ -151,8 +160,9 @@ public final class MWhisperFlamingoEngine {
         options: DecodeOptions = DecodeOptions(),
         aneResCache: LiveANEResEncoderCache? = nil
     ) throws -> DecodeResult {
-        try runDecode(
-            audioSamples16k: audioSamples16k,
+        guard options.mode != .vsr else { throw RecognitionError.requiresUSR }
+        return try runDecode(
+            audio: encodeAudio(audioSamples16k),
             options: options,
             rawFramesProvider: { targetFrames in
                 guard let frames = normalizedVideoFrames88x88, !frames.isEmpty else { return nil }
@@ -168,71 +178,70 @@ public final class MWhisperFlamingoEngine {
     }
 
     public func decode(
-        audioSamples16k: [Float],
-        flatNormalizedVideo88x88: [Float]?,
-        frameCount: Int,
-        options: DecodeOptions = DecodeOptions()
-    ) throws -> DecodeResult {
-        try runDecode(audioSamples16k: audioSamples16k, options: options) { targetFrames in
-            flatNormalizedVideo88x88.flatMap {
-                VideoPreprocessor.makeVideoTensor(
-                    fromFlatNormalized88x88: $0, frameCount: frameCount, targetFrameCount: targetFrames)
-            }
-        }
-    }
-
-    public func decode(
-        audioSamples16k: [Float],
-        grayscaleVideoFrames96x96: [[UInt8]]?,
-        options: DecodeOptions = DecodeOptions()
-    ) throws -> DecodeResult {
-        try runDecode(audioSamples16k: audioSamples16k, options: options) { targetFrames in
-            grayscaleVideoFrames96x96.flatMap {
-                VideoPreprocessor.makeVideoTensor(fromGrayscale96x96Frames: $0, targetFrameCount: targetFrames)
-            }
-        }
-    }
-
-    public func decode(
         audioURL: URL,
         videoURL: URL?,
         noiseURL: URL? = nil,
         snrDb: Float? = nil,
         options: DecodeOptions = DecodeOptions()
     ) throws -> DecodeResult {
+        guard options.mode != .vsr else { throw RecognitionError.requiresUSR }
         var audio = try WavReader.loadMono16k(url: audioURL)
         if let noiseURL, let snrDb {
             let noise = try WavReader.loadMono16k(url: noiseURL)
             audio = AudioNoiseMixer.mix(signal: audio, noise: noise, snrDb: snrDb)
         }
-        return try runDecode(audioSamples16k: audio, options: options) { targetFrames in
+        return try decode(audio: encodeAudio(audio), videoURL: videoURL, options: options)
+    }
+
+    func decode(audio: EncodedAudio, videoURL: URL? = nil, options: DecodeOptions) throws -> DecodeResult {
+        try runDecode(audio: audio, options: options) { targetFrames in
             try videoURL.flatMap { try VideoPreprocessor.loadVideoMP4(url: $0, targetFrameCount: targetFrames) }
         }
     }
 
+    struct EncodedAudio {
+        let features: MLXArray
+        let sampleCount: Int
+        let melFrames: Int
+        let encodeTime: Double
+    }
+
+    func encodeAudio(_ samples: [Float]) -> EncodedAudio {
+        let start = CFAbsoluteTimeGetCurrent()
+        let mel = AudioPreprocessor.shared.logMelSpectrogram(audio: samples)
+        let encoded = try? aneAudioEncoder?.encode(mel: mel, nAudioCtx: model.config.nAudioCtx)
+        let xa = encoded?.asType(model.encoder.computeDType) ?? model.encodeAudio(mel)
+        return EncodedAudio(
+            features: xa, sampleCount: samples.count, melFrames: mel.dim(2),
+            encodeTime: CFAbsoluteTimeGetCurrent() - start
+        )
+    }
+
     private func runDecode(
-        audioSamples16k: [Float],
+        audio: EncodedAudio,
         options: DecodeOptions,
         rawFramesProvider: ((_ targetFrames: Int) -> [[Float]]?)? = nil,
         aneResCache: LiveANEResEncoderCache? = nil,
         makeVideoTensor: (_ targetFrames: Int) throws -> MLXArray?
     ) throws -> DecodeResult {
-        guard options.mode != .vsr else { throw RecognitionError.requiresUSR }
         // Match AudioEncoder's 30 s nAudioCtx cap so >30 s offline clips never send excess video frames.
         let maxAudioSamples = model.config.nAudioCtx * 2 * AudioPreprocessor.hopLength
-        let cappedAudioSamples = min(audioSamples16k.count, maxAudioSamples)
+        let cappedAudioSamples = min(audio.sampleCount, maxAudioSamples)
         let targetVideoFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: cappedAudioSamples)
 
+        let aneResEncoder = self.aneResEncoder
         var rawFrames: [[Float]]?
         var videoTensor: MLXArray?
         if options.mode == .avsr {
             if options.zeroVideo {
                 let nFrames = max(1, targetVideoFrames)
                 if aneResEncoder != nil {
-                    rawFrames = Array(repeating: [Float](repeating: 0, count: VideoPreprocessor.cropPixels), count: nFrames)
+                    let blank = [Float](repeating: 0, count: VideoPreprocessor.cropPixels)
+                    rawFrames = Array(repeating: blank, count: nFrames)
                 }
                 if aneResEncoder == nil || options.verifyVisualPath {
-                    videoTensor = MLXArray.zeros([1, nFrames, VideoPreprocessor.cropSize, VideoPreprocessor.cropSize, 1])
+                    let side = VideoPreprocessor.cropSize
+                    videoTensor = MLXArray.zeros([1, nFrames, side, side, 1])
                 }
             } else {
                 if aneResEncoder != nil {
@@ -244,21 +253,13 @@ public final class MWhisperFlamingoEngine {
             }
         }
 
-        let tStart = CFAbsoluteTimeGetCurrent()
-        let mel = AudioPreprocessor.shared.logMelSpectrogram(audio: audioSamples16k)
-        let audioDuration = Double(audioSamples16k.count) / Double(AudioPreprocessor.sampleRate)
-
-        let xa: MLXArray
-        if let aneAudio = aneAudioEncoder,
-           let aneXa = try? aneAudio.encode(mel: mel, nAudioCtx: model.config.nAudioCtx) {
-            xa = aneXa.asType(model.encoder.computeDType)
-        } else {
-            xa = model.encodeAudio(mel)
-        }
-
+        let tStart = CFAbsoluteTimeGetCurrent() - audio.encodeTime
+        let audioDuration = Double(audio.sampleCount) / Double(AudioPreprocessor.sampleRate)
+        let xa = audio.features
         var xv: MLXArray?
         let usedVideoFrames: Int
-        if let aneRes = aneResEncoder, let frames = rawFrames ?? videoTensor.map(ANEResEncoder.extractFrames(from:)), !frames.isEmpty {
+        if let aneRes = aneResEncoder,
+           let frames = rawFrames ?? videoTensor.map(ANEResEncoder.extractFrames(from:)), !frames.isEmpty {
             let resnetFeatures = try aneRes.encodeSequence(
                 frames88x88: frames,
                 cache: aneResCache,
@@ -288,30 +289,7 @@ public final class MWhisperFlamingoEngine {
             withoutTimestamps: options.withoutTimestamps
         )
         let promptInput = MLXArray(prompt.map { Int32($0) }, [1, prompt.count])
-        let suppressed = tokenizer.suppressTokens(withoutTimestamps: options.withoutTimestamps)
-        let blankSuppressed = Array(Set(tokenizer.encode(" ") + [tokenizer.eot]))
-        let maxSteps = max(0, min(options.maxNewTokens, model.config.nTextCtx - prompt.count))
-
-        let decoded: (tokens: [Int], sumLogProb: Double, noSpeechProb: Float, step0Logits: MLXArray?)
-        if options.beamSize > 1 {
-            decoded = try decodeBeam(
-                xa: xa, xv: xv, promptInput: promptInput,
-                suppressed: suppressed, blankSuppressed: blankSuppressed,
-                maxSteps: maxSteps, beamSize: options.beamSize,
-                lengthPenalty: options.lengthPenalty,
-                captureStep0Logits: options.verifyVisualPath,
-                shouldCancel: options.shouldCancel
-            )
-        } else {
-            decoded = try decodeGreedy(
-                xa: xa, xv: xv, promptInput: promptInput,
-                suppressed: suppressed, blankSuppressed: blankSuppressed,
-                maxSteps: maxSteps,
-                captureStep0Logits: options.verifyVisualPath,
-                shouldCancel: options.shouldCancel
-            )
-        }
-
+        let decoded = try decodeTokens(xa: xa, xv: xv, promptInput: promptInput, options: options)
         let tDecode = CFAbsoluteTimeGetCurrent()
 
         let diagnostics = decoded.step0Logits.map {
@@ -334,7 +312,7 @@ public final class MWhisperFlamingoEngine {
             requestedMode: options.mode,
             effectiveMode: usedVideoFrames == 0 ? .asr : .avsr,
             audioDurationSec: audioDuration,
-            audioFrames: mel.dim(2),
+            audioFrames: audio.melFrames,
             videoFrames: usedVideoFrames,
             encodeTimeSec: tEncode - tStart,
             decodeTimeSec: tDecode - tEncode,
@@ -350,149 +328,102 @@ public final class MWhisperFlamingoEngine {
         )
     }
 
-    private func decodeGreedy(
-        xa: MLXArray,
-        xv: MLXArray?,
-        promptInput: MLXArray,
-        suppressed: [Int],
-        blankSuppressed: [Int],
-        maxSteps: Int,
-        captureStep0Logits: Bool,
-        shouldCancel: (@Sendable () -> Bool)?
-    ) throws -> (tokens: [Int], sumLogProb: Double, noSpeechProb: Float, step0Logits: MLXArray?) {
-        var cache = model.decoder.emptyCache()
-        var generated: [Int] = []
-        var nextInput = promptInput
+    private struct BeamHypothesis {
+        let tokens: [Int]
+        let sumLogProb: Double
+        let cache: [DecoderBlockCache]
+    }
+
+    static func topTokens(
+        logits: MLXArray, suppress: MLXArray, count: Int, noSpeech: Int?
+    ) -> (tokens: [(id: Int, logProb: Double)], noSpeechProb: Float?) {
+        let logProbs = logSoftmax(logits)
+        // Score against the full vocabulary before suppressing invalid tokens.
+        let silence = noSpeech.flatMap { $0 < logits.size ? logProbs[$0] : nil }
+        logProbs[suppress] = MLXArray(-Float.infinity)
+        let limit = min(count, logits.size)
+        let indices = limit == 1
+            ? argMax(logProbs).reshaped(1)
+            : argPartition(-logProbs, kth: limit - 1)[0..<limit]
+        let scores = logProbs[indices]
+        eval([indices, scores, silence].compactMap { $0 })
+        let tokens = zip(indices.asArray(UInt32.self), scores.asArray(Float.self))
+            .filter { $0.1.isFinite }
+            .map { (id: Int($0.0), logProb: Double($0.1)) }
+        return (tokens, silence.map { expf($0.item(Float.self)) })
+    }
+
+    private struct DecodedTokens {
+        let tokens: [Int]
+        let sumLogProb: Double
+        let noSpeechProb: Float
+        let step0Logits: MLXArray?
+    }
+
+    private func decodeTokens(
+        xa: MLXArray, xv: MLXArray?, promptInput: MLXArray, options: DecodeOptions
+    ) throws -> DecodedTokens {
+        let steps = max(0, min(options.maxNewTokens, model.config.nTextCtx - promptInput.dim(1)))
+        let suppressed = tokenizer.suppressTokens(withoutTimestamps: options.withoutTimestamps)
+        func indices(_ ids: [Int]) -> MLXArray {
+            MLXArray(ids.filter { $0 < model.config.nVocab }.map(Int32.init))
+        }
+        let first = indices(Array(Set(suppressed + tokenizer.encode(" ") + [tokenizer.eot])))
+        let later = indices(suppressed)
+        var active = [BeamHypothesis(tokens: [], sumLogProb: 0, cache: model.decoder.emptyCache())]
+        var completed: [(tokens: [Int], sumLogProb: Double, score: Double)] = []
         var step0Logits: MLXArray?
         var noSpeechProb: Float = 0
-        var sumLogProb: Double = 0
 
-        for step in 0..<maxSteps {
-            if shouldCancel?() == true { throw CancellationError() }
-            let logits = model.decode(tokens: nextInput, xa: xa, xv: xv, cache: &cache)
-            let lastLogits = logits[0, logits.dim(1) - 1, 0...]
-            eval(lastLogits)
-
-            let rawVals = lastLogits.asArray(Float.self)
-            let logProbs = Self.logSoftmax(rawVals)
-            if step == 0 {
-                if captureStep0Logits { step0Logits = lastLogits }
-                if tokenizer.noSpeech < logProbs.count {
-                    noSpeechProb = expf(logProbs[tokenizer.noSpeech])
-                }
-            }
-
-            var masked = logProbs
-            for idx in suppressed where idx < masked.count { masked[idx] = -.infinity }
-            if step == 0 {
-                for idx in blankSuppressed where idx < masked.count { masked[idx] = -.infinity }
-            }
-
-            let bestIdx = masked.indices.max { masked[$0] < masked[$1] } ?? tokenizer.eot
-            if bestIdx == tokenizer.eot { break }
-            sumLogProb += Double(masked[bestIdx])
-            generated.append(bestIdx)
-            if Self.hasRepeated4Gram(generated) { break }
-            nextInput = MLXArray([Int32(bestIdx)], [1, 1])
+        func score(_ tokens: [Int], _ sum: Double) -> Double {
+            sum / pow(Double(max(tokens.count, 1)), Double(max(0, options.lengthPenalty)))
         }
 
-        return (generated, sumLogProb, noSpeechProb, step0Logits)
-    }
-
-    private struct BeamHypothesis {
-        var tokens: [Int]
-        var sumLogProb: Double
-        var cache: [DecoderBlockCache]
-    }
-
-    private func decodeBeam(
-        xa: MLXArray,
-        xv: MLXArray?,
-        promptInput: MLXArray,
-        suppressed: [Int],
-        blankSuppressed: [Int],
-        maxSteps: Int,
-        beamSize: Int,
-        lengthPenalty: Float,
-        captureStep0Logits: Bool,
-        shouldCancel: (@Sendable () -> Bool)?
-    ) throws -> (tokens: [Int], sumLogProb: Double, noSpeechProb: Float, step0Logits: MLXArray?) {
-        guard maxSteps > 0 else { return ([], 0, 0, nil) }
-        if shouldCancel?() == true { throw CancellationError() }
-
-        var rootCache = model.decoder.emptyCache()
-        let firstLogits = model.decode(tokens: promptInput, xa: xa, xv: xv, cache: &rootCache)[
-            0, promptInput.dim(1) - 1, 0...]
-        eval(firstLogits)
-
-        let raw0 = firstLogits.asArray(Float.self)
-        let logProbs0 = Self.logSoftmax(raw0)
-        let noSpeechProb = tokenizer.noSpeech < logProbs0.count ? expf(logProbs0[tokenizer.noSpeech]) : 0
-        var masked0 = logProbs0
-        for idx in suppressed where idx < masked0.count { masked0[idx] = -.infinity }
-        for idx in blankSuppressed where idx < masked0.count { masked0[idx] = -.infinity }
-
-        var active: [BeamHypothesis] = Self.topKIndices(masked0, k: beamSize).map { idx in
-            BeamHypothesis(tokens: [idx], sumLogProb: Double(masked0[idx]), cache: rootCache)
-        }
-        var completed: [(tokens: [Int], sumLogProb: Double, score: Double)] = []
-        let lp = Double(max(0, lengthPenalty))
-
-        func normalizedScore(_ sumLP: Double, count: Int) -> Double {
-            sumLP / pow(Double(max(count, 1)), lp)
-        }
-
-        for _ in 1..<maxSteps {
-            if active.isEmpty { break }
-            if shouldCancel?() == true { throw CancellationError() }
-
+        for step in 0..<steps {
             var candidates: [BeamHypothesis] = []
-            for hyp in active {
-                if shouldCancel?() == true { throw CancellationError() }
-                guard let lastTok = hyp.tokens.last else { continue }
-                var nextCache = hyp.cache
-                let logits = model.decode(tokens: MLXArray([Int32(lastTok)], [1, 1]), xa: xa, xv: xv, cache: &nextCache)[0, 0, 0...]
-                eval(logits)
-
-                var logProbs = Self.logSoftmax(logits.asArray(Float.self))
-                for idx in suppressed where idx < logProbs.count { logProbs[idx] = -.infinity }
-
-                for idx in Self.topKIndices(logProbs, k: beamSize) {
-                    let scoreLP = hyp.sumLogProb + Double(logProbs[idx])
-                    if idx == tokenizer.eot {
-                        completed.append((hyp.tokens, scoreLP, normalizedScore(scoreLP, count: hyp.tokens.count)))
+            for hypothesis in active {
+                if options.shouldCancel?() == true { throw CancellationError() }
+                var cache = hypothesis.cache
+                let input = hypothesis.tokens.last.map { MLXArray([Int32($0)], [1, 1]) } ?? promptInput
+                let logits = model.decode(tokens: input, xa: xa, xv: xv, cache: &cache)[0, input.dim(1) - 1, 0...]
+                if step == 0 && options.verifyVisualPath { step0Logits = logits }
+                let selected = Self.topTokens(
+                    logits: logits, suppress: step == 0 ? first : later,
+                    count: options.beamSize, noSpeech: step == 0 ? tokenizer.noSpeech : nil
+                )
+                if let silence = selected.noSpeechProb { noSpeechProb = silence }
+                for (id, logProb) in selected.tokens {
+                    let end = id == tokenizer.eot
+                    let tokens = end ? hypothesis.tokens : hypothesis.tokens + [id]
+                    let sum = hypothesis.sumLogProb + (end && options.beamSize == 1 ? 0 : logProb)
+                    if end || Self.hasRepeated4Gram(tokens) {
+                        completed.append((tokens, sum, score(tokens, sum)))
                     } else {
-                        var nextTokens = hyp.tokens
-                        nextTokens.append(idx)
-                        if Self.hasRepeated4Gram(nextTokens) {
-                            completed.append((nextTokens, scoreLP, normalizedScore(scoreLP, count: nextTokens.count)))
-                        } else {
-                            candidates.append(BeamHypothesis(tokens: nextTokens, sumLogProb: scoreLP, cache: nextCache))
-                        }
+                        candidates.append(BeamHypothesis(tokens: tokens, sumLogProb: sum, cache: cache))
                     }
                 }
             }
 
-            candidates.sort {
-                normalizedScore($0.sumLogProb, count: $0.tokens.count) > normalizedScore($1.sumLogProb, count: $1.tokens.count)
-            }
-            active = Array(candidates.prefix(beamSize))
-
-            if completed.count >= beamSize,
-               let bestActive = active.first,
+            // Active hypotheses all have the same length at a given step.
+            candidates.sort { $0.sumLogProb > $1.sumLogProb }
+            active = Array(candidates.prefix(options.beamSize))
+            guard let best = active.first else { break }
+            if completed.count >= options.beamSize,
                let bestDone = completed.max(by: { $0.score < $1.score }),
-               bestDone.score >= normalizedScore(bestActive.sumLogProb, count: bestActive.tokens.count) {
+               bestDone.score >= score(best.tokens, best.sumLogProb) {
                 break
             }
         }
 
-        for hyp in active {
-            completed.append((hyp.tokens, hyp.sumLogProb, normalizedScore(hyp.sumLogProb, count: hyp.tokens.count)))
+        for hypothesis in active {
+            let normalized = score(hypothesis.tokens, hypothesis.sumLogProb)
+            completed.append((hypothesis.tokens, hypothesis.sumLogProb, normalized))
         }
-        guard let winner = completed.max(by: { $0.score < $1.score }) else {
-            return ([], 0, noSpeechProb, captureStep0Logits ? firstLogits : nil)
-        }
-        return (winner.tokens, winner.sumLogProb, noSpeechProb, captureStep0Logits ? firstLogits : nil)
+        let winner = completed.max(by: { $0.score < $1.score })
+        return DecodedTokens(
+            tokens: winner?.tokens ?? [], sumLogProb: winner?.sumLogProb ?? 0,
+            noSpeechProb: noSpeechProb, step0Logits: step0Logits
+        )
     }
 
     private func visualPathDiagnostics(
@@ -506,17 +437,14 @@ public final class MWhisperFlamingoEngine {
         var maxDiff: Float?
         var meanDiff: Float?
         if let videoTensor {
-            var zeroXv = model.encodeVideo(MLXArray.zeros(like: videoTensor))
-            if visualGateScale != 1.0 { zeroXv = zeroXv * visualGateScale }
+            let features = model.encodeVideo(MLXArray.zeros(like: videoTensor))
+            let zeroXv = visualGateScale == 1 ? features : features * visualGateScale
             var zeroCache = model.decoder.emptyCache()
             let zeroLogits = model.decode(tokens: promptInput, xa: xa, xv: zeroXv, cache: &zeroCache)[
                 0, promptInput.dim(1) - 1, 0...]
-            eval(zeroXv, zeroLogits)
-
-            let realVals = step0Logits.asArray(Float.self)
-            let diffs = zip(realVals, zeroLogits.asArray(Float.self)).map { abs($0 - $1) }
-            maxDiff = diffs.max() ?? 0
-            meanDiff = Float(diffs.reduce(0.0) { $0 + Double($1) } / Double(max(realVals.count, 1)))
+            let diff = abs(step0Logits - zeroLogits)
+            maxDiff = diff.max().item(Float.self)
+            meanDiff = diff.mean().item(Float.self)
         }
 
         return VisualPathDiagnostics(
@@ -529,59 +457,14 @@ public final class MWhisperFlamingoEngine {
         )
     }
 
-    private static func logSoftmax(_ values: [Float]) -> [Float] {
-        guard let maxVal = values.max(), maxVal.isFinite else { return values }
-        var sumExp = 0.0
-        for v in values {
-            sumExp += exp(Double(v - maxVal))
-        }
-        let logZ = maxVal + Float(log(max(sumExp, 1e-30)))
-        return values.map { $0 - logZ }
-    }
-
-    private static func topKIndices(_ values: [Float], k: Int) -> [Int] {
-        guard k > 0, !values.isEmpty else { return [] }
-        var best: [(idx: Int, val: Float)] = []
-        best.reserveCapacity(k + 1)
-        for (i, v) in values.enumerated() where v.isFinite {
-            if best.count == k && v <= best[k - 1].val { continue }
-            var insertAt = best.count
-            while insertAt > 0 && v > best[insertAt - 1].val { insertAt -= 1 }
-            best.insert((i, v), at: insertAt)
-            if best.count > k { best.removeLast() }
-        }
-        return best.map(\.idx)
-    }
-
     private static func hasRepeated4Gram(_ tokens: [Int]) -> Bool {
-        let n = tokens.count
-        guard n >= 16 else { return false }
-        let start = n - 4
-        for rep in 1...3 {
-            let prev = start - rep * 4
-            for j in 0..<4 where tokens[start + j] != tokens[prev + j] {
-                return false
-            }
-        }
-        return true
+        tokens.count >= 16 && tokens.suffix(16).dropLast(4).elementsEqual(tokens.suffix(12))
     }
 
     public static func compressionRatio(of text: String) -> Float {
-        let utf8 = Array(text.utf8)
-        guard !utf8.isEmpty else { return 0 }
-        let dstCapacity = max(64, utf8.count + 64)
-        var dst = [UInt8](repeating: 0, count: dstCapacity)
-        let compressed = utf8.withUnsafeBufferPointer { src in
-            dst.withUnsafeMutableBufferPointer { out in
-                compression_encode_buffer(
-                    out.baseAddress!, dstCapacity,
-                    src.baseAddress!, utf8.count,
-                    nil,
-                    COMPRESSION_ZLIB
-                )
-            }
-        }
-        guard compressed > 0 else { return 1.0 }
-        return Float(utf8.count) / Float(compressed)
+        guard !text.isEmpty else { return 0 }
+        let data = Data(text.utf8) as NSData
+        guard let compressed = try? data.compressed(using: .zlib), compressed.length > 0 else { return 1 }
+        return Float(data.length) / Float(compressed.length)
     }
 }

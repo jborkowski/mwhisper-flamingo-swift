@@ -18,6 +18,7 @@ let package = Package(
         )
     ],
     dependencies: [
+        .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.5.0"),
         .package(
             url: "https://github.com/ml-explore/mlx-swift.git",
             exact: "0.33.1"
@@ -35,12 +36,7 @@ let package = Package(
         .target(
             name: "CD435SignalBus",
             path: "Sources/CD435SignalBus",
-            publicHeadersPath: "include",
-            linkerSettings: [
-                .linkedFramework("IOSurface"),
-                .linkedFramework("CoreFoundation"),
-                .linkedLibrary("c++")
-            ]
+            publicHeadersPath: "include"
         ),
         .target(
             name: "MWhisperFlamingo",
@@ -54,6 +50,7 @@ let package = Package(
             ],
             resources: [
                 .copy("Resources/whisper"),
+                .copy("Resources/convert.py"),
                 .copy("Resources/usr2-units.txt"),
                 .copy("Resources/usr2-LICENSE.txt")
             ]
@@ -62,12 +59,14 @@ let package = Package(
             name: "mwhisper",
             dependencies: [
                 "MWhisperFlamingo",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "MLX", package: "mlx-swift")
             ]
         ),
         .testTarget(
             name: "MWhisperFlamingoTests",
             dependencies: [
+                "mwhisper",
                 "MWhisperFlamingo",
                 "CD435SignalBus",
                 .product(name: "AvsrMouthPipeline", package: "d435-avsr-spike"),

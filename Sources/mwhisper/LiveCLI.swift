@@ -1,91 +1,85 @@
+import AppKit
+import ArgumentParser
 import Darwin
 import Foundation
 import MWhisperFlamingo
 import os
 
-func parseDecodeMode(_ options: [String: String]) -> DecodeMode {
-    let modeStr = options["mode"] ?? "avsr"
-    guard let mode = DecodeMode(rawValue: modeStr) else {
-        fputs("Invalid --mode '\(modeStr)' (expected avsr, asr or vsr)\n", stderr)
-        exit(1)
-    }
-    return mode
-}
+struct Live: ParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "Transcribe live camera and microphone input.")
+    @OptionGroup var options: InferenceOptions
+    @Option var mode = DecodeMode.avsr
+    @Option var camera: String?
+    @Option(name: [.customLong("d435-sock"), .customLong("d435-pipe")]) var d435Sock: String?
+    @Flag var headless = false
 
-func directoryURL(_ raw: String?) -> URL? {
-    let expanded = ModelPaths.expandTilde(raw ?? "")
-    return expanded.isEmpty ? nil : URL(fileURLWithPath: expanded).standardizedFileURL
-}
-
-enum LiveCLI {
     @MainActor
-    static func run(flags: Set<String>, options: [String: String]) throws {
-        let lang = options["lang"] ?? "en"
-        var mode = parseDecodeMode(options)
-        let cameraQuery = options["camera"]
-        let headless = flags.contains("headless")
-        let modelsDir = directoryURL(options["models-dir"])
-
-        let weightsURL: URL
-        if let explicitWeights = options["weights"] {
-            weightsURL = URL(fileURLWithPath: ModelPaths.expandTilde(explicitWeights)).standardizedFileURL
-        } else {
-            weightsURL = ModelPaths.resolveDefaultWeightsURL(explicitDir: modelsDir, mode: mode)
-        }
+    private func resolveWeights() throws -> URL {
+        let weightsURL = options.weightsURL(for: mode)
         guard FileManager.default.fileExists(atPath: weightsURL.path) else {
             if mode == .vsr { throw RecognitionError.requiresUSR }
-            let searched = ModelPaths.searchDirectories(explicitDir: modelsDir).map(\.path).joined(separator: ", ")
-            let msg = "Weights file not found: \(weightsURL.path)\nSearched model directories: \(searched)\nSet \(ModelPaths.envKey), pass --models-dir <dir>, or place models in ~/mwhisper-models/"
+            let searched = ModelPaths.searchDirectories(explicitDir: options.modelsDir).map(\.path)
+            let msg = """
+            Weights file not found: \(weightsURL.path)
+            Searched model directories: \(searched.joined(separator: ", "))
+            Set \(ModelPaths.envKey), pass --models-dir <dir>, or place models in ~/mwhisper-models/
+            """
             fputs("\(msg)\n", stderr)
             if !headless {
-                LivePermissions.presentErrorAlert(title: "Weights File Not Found", detail: msg)
+                NSApplication.shared.setActivationPolicy(.regular)
+                NSApp.activate()
+                let alert = NSAlert()
+                alert.alertStyle = .critical
+                alert.messageText = "Weights File Not Found"
+                alert.informativeText = msg
+                alert.runModal()
             }
-            exit(1)
+            throw ExitCode.failure
         }
+        return weightsURL
+    }
 
+    @MainActor
+    private func makeController() throws -> LiveSessionController {
+        let weightsURL = try resolveWeights()
         let tLoad0 = CFAbsoluteTimeGetCurrent()
         let engine = try LiveRecognizer(weightsURL: weightsURL)
-        if engine.visualOnly {
-            guard lang == "en" else { throw RecognitionError.englishOnly }
-            mode = .vsr
-        } else if mode == .vsr {
-            throw RecognitionError.requiresUSR
-        }
-        let loadSec = CFAbsoluteTimeGetCurrent() - tLoad0
-        let report = engine.loadReport
-        print(String(
-            format: "Loaded %d tensors (%d params) in %.2fs dtypes=%@",
-            report.tensorCount, report.totalParams, loadSec, "\(report.dtypeCounts)"
-        ))
+        let effectiveMode = engine.visualOnly ? .vsr : mode
+        print(engine.loadReport.summary(seconds: CFAbsoluteTimeGetCurrent() - tLoad0))
         print("Config: \(engine.summary)")
         print("Compute: \(engine.acceleratorSummary)")
         fflush(stdout)
 
-        let beamSize = options["beam"].flatMap(Int.init) ?? 1
         let config = LiveSessionConfig(
             weightsURL: weightsURL,
-            language: lang,
-            mode: mode,
-            cameraQuery: cameraQuery,
-            d435ControlSocketPath: options["d435-sock"] ?? options["d435-pipe"],
-            modelsDir: modelsDir,
+            language: options.lang,
+            mode: effectiveMode,
+            cameraQuery: camera,
+            d435ControlSocketPath: d435Sock,
+            modelsDir: options.modelsDir,
             includePreviewImage: !headless,
-            beamSize: beamSize
+            beamSize: options.beam
         )
-        let controller = try LiveSessionController(engine: engine, config: config)
+        return try LiveSessionController(engine: engine, config: config)
+    }
+
+    @MainActor
+    func launch() throws {
+        let controller = try autoreleasepool(invoking: makeController)
         try controller.startCapture()
 
-        print(mode == .vsr ? "Microphone off (VSR)" : "Audio: \(controller.audioCapture.inputDescription)")
+        let effectiveMode = controller.config.mode
+        print(effectiveMode == .vsr ? "Microphone off (VSR)" : "Audio: \(controller.audioCapture.inputDescription)")
         if let camera = controller.videoSource {
             print("Camera: \(camera.selectedCameraName)")
         } else {
             print("Camera: disabled (asr headless)")
         }
-        print("Mode: \(mode.rawValue) | Language: \(lang)")
+        print("Mode: \(effectiveMode.rawValue) | Language: \(options.lang)")
         fflush(stdout)
 
         if headless {
-            runHeadless(controller: controller)
+            Self.runHeadless(controller: controller)
         } else {
             LiveWindowApp.run(controller: controller)
         }
@@ -131,7 +125,7 @@ enum LiveCLI {
                 print("\n[REC] Recording… press Space or Enter to stop.")
             case .decoding:
                 print("[DEC] Decoding…")
-            case .loading(let name):
+            case let .loading(name):
                 print("[LOAD] Loading \(name)…")
             case .idle:
                 break
@@ -184,10 +178,11 @@ enum LiveCLI {
 extension DecodeResult {
     func summary(index: Int, audio: AudioDiagnostics?, sync: AVSyncDiagnostics) -> String {
         let source = audio.map {
-            String(format: "audio %.0f dB, %@, HNR %.1fdB", $0.rmsDb, $0.regime.rawValue, $0.hnrDb)
+            String(format: "audio %.0f dB", $0.rmsDb)
         } ?? "mic off"
         return String(
-            format: "[#%d] (%@/%@, %.2fs [%@], %df vid [held %df, skew %+.0fms], enc %.2fs + dec %.2fs = %.2fs, RTF %.2f, %.0f MB Metal) %@",
+            format: "[#%d] (%@/%@, %.2fs [%@], %df vid [held %df, skew %+.0fms], "
+                + "enc %.2fs + dec %.2fs = %.2fs, RTF %.2f, %.0f MB Metal) %@",
             index, effectiveMode.rawValue, language, durationSec, source,
             videoFrames, sync.heldFrameCount, sync.startSkewMs, encodeTimeSec, decodeTimeSec, totalTimeSec,
             rtf, Double(peakMemoryBytes) / (1024 * 1024), text

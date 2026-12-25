@@ -1,126 +1,138 @@
+import Accelerate
 import Foundation
 import MLX
 import os
 
 #if canImport(CoreAI)
 import CoreAI
+
+@available(macOS 27, *)
+private extension NDArray {
+    func halfValues(rows: Int) -> [Float16] {
+        let width = shape.last!
+        let view = view(as: Float16.self)
+        if let values = view.contiguousElements {
+            return values.withUnsafeBufferPointer { Array($0.prefix(rows * width)) }
+        }
+        // Core AI can return a padded layout with a non-unit stride.
+        if shape.count == 2 { return (0..<width).map { view[scalarAt: [0, $0]] } }
+        return (0..<rows).flatMap { row in
+            (0..<width).map { view[scalarAt: [0, row, $0]] }
+        }
+    }
+}
 #endif
 
-/// Content hash identifying a single normalized `88x88` mouth frame for lock-free ANE caching.
-@inline(__always)
-func hashMouthFrame(_ frame: [Float]) -> UInt64 {
-    var h: UInt64 = 0xcbf29ce484222325
-    frame.withUnsafeBytes { raw in
-        let words = raw.bindMemory(to: UInt64.self)
-        for w in words {
-            h ^= w
-            h &*= 0x100000001b3
-        }
-        let tailStart = words.count * 8
-        for i in tailStart..<raw.count {
-            h ^= UInt64(raw[i])
-            h &*= 0x100000001b3
-        }
-    }
-    return h
+private func frameHash(_ frame: [Float]) -> Int {
+    var hasher = Hasher()
+    frame.withUnsafeBytes { hasher.combine(bytes: $0) }
+    return hasher.finalize()
 }
 
-@inline(__always)
-func hashFiveFrameWindow(_ h0: UInt64, _ h1: UInt64, _ h2: UInt64, _ h3: UInt64, _ h4: UInt64) -> UInt64 {
-    var h: UInt64 = 0xcbf29ce484222325
-    for v in [h0, h1, h2, h3, h4] {
-        h ^= v
-        h &*= 0x100000001b3
-    }
-    return h
-}
-
-/// Thread-safe bounded cache of ANE-encoded 5-frame `ResEncoder` embeddings (`[512]` floats, ~2 KB/frame).
 public final class LiveANEResEncoderCache: @unchecked Sendable {
     private let lock = NSLock()
-    private let queue = DispatchQueue(label: "mwhisper.live.ane.resencoder", qos: .userInitiated)
+    private let jobs: AsyncStream<@Sendable () async -> Void>.Continuation
+    private let pending = DispatchGroup()
     private let maxEntries: Int
-    private var entries: [UInt64: [Float]] = [:]
-    private var order: [UInt64] = []
-    private var generation: Int = 0
-    private var _hitCount: Int = 0
-    private var _precomputedCount: Int = 0
+    private var entries: [Int: [Float16]] = [:]
+    private var order: [Int] = []
+    private var generation = 0
+    private var hits = 0
+    private var precomputed = 0
 
     public init(maxEntries: Int = 1024) {
         self.maxEntries = max(16, maxEntries)
+        let (stream, continuation) = AsyncStream<@Sendable () async -> Void>.makeStream()
+        jobs = continuation
+        Task(priority: .userInitiated) {
+            for await job in stream { await job() }
+        }
     }
 
-    public var hitCount: Int { lock.withLock { _hitCount } }
-    public var precomputedCount: Int { lock.withLock { _precomputedCount } }
+    deinit { jobs.finish() }
+
+    public var hitCount: Int { lock.withLock { hits } }
+    public var precomputedCount: Int { lock.withLock { precomputed } }
 
     public func reset() {
         lock.withLock {
             generation &+= 1
             entries.removeAll(keepingCapacity: true)
             order.removeAll(keepingCapacity: true)
-            _hitCount = 0
-            _precomputedCount = 0
+            hits = 0
+            precomputed = 0
         }
     }
 
-    public func lookup(_ key: UInt64) -> [Float]? {
+    fileprivate func lookup(_ key: Int) -> [Float16]? {
         lock.withLock {
             guard let value = entries[key] else { return nil }
-            _hitCount += 1
+            hits += 1
             return value
         }
     }
 
-    public func store(_ value: [Float], for key: UInt64, precomputed: Bool = false) {
+    fileprivate func store(_ value: [Float16], for key: Int, liveGeneration: Int? = nil) {
         lock.withLock {
-            if entries[key] == nil {
+            if let liveGeneration {
+                guard liveGeneration == generation else { return }
+                precomputed += 1
+            }
+            if entries.updateValue(value, forKey: key) == nil {
                 order.append(key)
                 if order.count > maxEntries {
-                    let evicted = order.removeFirst()
-                    entries.removeValue(forKey: evicted)
+                    entries.removeValue(forKey: order.removeFirst())
                 }
             }
-            entries[key] = value
-            if precomputed { _precomputedCount += 1 }
         }
     }
 
-    /// Asynchronously precomputes a 5-frame window `[t-2...t+2]` on ANE during live 25 fps capture.
     public func enqueueLiveWindow(_ fiveFrames: [[Float]], encoder: ANEResEncoder) {
         guard fiveFrames.count == 5,
-              fiveFrames.allSatisfy({ $0.count == VideoPreprocessor.cropPixels }) else {
-            return
-        }
-        let key = hashFiveFrameWindow(
-            hashMouthFrame(fiveFrames[0]),
-            hashMouthFrame(fiveFrames[1]),
-            hashMouthFrame(fiveFrames[2]),
-            hashMouthFrame(fiveFrames[3]),
-            hashMouthFrame(fiveFrames[4])
-        )
-        let gen = lock.withLock { () -> Int? in
-            if entries[key] != nil { return nil }
-            return generation
-        }
-        guard let gen else { return }
-
-        queue.async { [weak self] in
+              fiveFrames.allSatisfy({ $0.count == VideoPreprocessor.cropPixels }) else { return }
+        let current = lock.withLock { generation }
+        pending.enter()
+        jobs.yield { [weak self, pending] in
+            defer { pending.leave() }
             guard let self else { return }
-            let stillValid = self.lock.withLock { self.generation == gen && self.entries[key] == nil }
-            guard stillValid else { return }
-            var stacked = [Float16](repeating: 0, count: 5 * VideoPreprocessor.cropPixels)
-            ANEResEncoder.packFiveFrames(fiveFrames, into: &stacked)
-            guard let emb = try? encoder.encodeWindow(stacked) else { return }
-            let commit = self.lock.withLock { self.generation == gen }
-            if commit {
-                self.store(emb, for: key, precomputed: true)
+            let key = fiveFrames.map(frameHash)[...].hashValue
+            guard lock.withLock({ generation == current && entries[key] == nil }) else { return }
+            let frames = fiveFrames.flatMap { vDSP.floatToFloat16($0) }
+            if let embedding = try? await encoder.run(frames[...]) {
+                store(embedding, for: key, liveGeneration: current)
             }
         }
     }
 
-    /// Blocks until all previously enqueued live ANE precomputations finish.
     public func waitForPending() {
-        queue.sync {}
+        pending.wait()
+    }
+}
+
+final class ANEEncoders: Sendable {
+    static let liveQueue = DispatchQueue(label: "mwhisper.live.encoders", qos: .utility)
+    private let state: OSAllocatedUnfairLock<(visual: ANEResEncoder?, audio: ANEAudioEncoder?)>
+
+    var visual: ANEResEncoder? { state.withLock { $0.visual } }
+    var audio: ANEAudioEncoder? { state.withLock { $0.audio } }
+
+    init(visual: ANEResEncoder? = nil, audio: ANEAudioEncoder? = nil) {
+        state = OSAllocatedUnfairLock(initialState: (visual, audio))
+    }
+
+    convenience init(for url: URL, visualOnly: Bool, live: Bool) {
+        self.init()
+        guard ANECompilerBridge.isEnabled else { return }
+        // A cold Core AI specialization can take minutes. Live inference uses MLX until each encoder is ready.
+        let load: @Sendable () -> Void = { [weak self] in
+            guard self != nil else { return }
+            let visual = ANEResEncoder.loadOrCompile(for: url, resEncoderOnly: visualOnly)
+            self?.state.withLock { $0.visual = visual }
+            guard !visualOnly, self != nil else { return }
+            let audio = ANEAudioEncoder.loadOrCompile(for: url)
+            self?.state.withLock { $0.audio = audio }
+        }
+        if live { Self.liveQueue.async(execute: load) } else { load() }
     }
 }
 
@@ -204,7 +216,7 @@ enum ANECompilerBridge {
         return candidates.first { fm.fileExists(atPath: $0.path) }
     }
 
-    private static func findUVExecutable() -> URL? {
+    static func findUVExecutable() -> URL? {
         let fm = FileManager.default
         let candidates = [
             "/opt/homebrew/bin/uv",
@@ -217,9 +229,9 @@ enum ANECompilerBridge {
         }
         let pathEnv = ProcessInfo.processInfo.environment["PATH"] ?? ""
         for entry in pathEnv.split(separator: ":") {
-            let p = "\(entry)/uv"
-            if fm.isExecutableFile(atPath: p) {
-                return URL(fileURLWithPath: p)
+            let path = "\(entry)/uv"
+            if fm.isExecutableFile(atPath: path) {
+                return URL(fileURLWithPath: path)
             }
         }
         return nil
@@ -257,11 +269,10 @@ func waitForResult<T: Sendable>(_ body: @escaping @Sendable () async throws -> T
 }
 
 /// Static 2D-folded `ResEncoder` (`[1, 5, 88, 88] -> [1, 512]` FP16) executed on Apple Neural Engine (`CoreAI`).
-public final class ANEResEncoder: @unchecked Sendable {
+public final class ANEResEncoder: Sendable {
     public static let embeddingDim = 512
 
-    private let lock = NSLock()
-    private let runner: ([Float16]) throws -> [Float]
+    fileprivate let run: @Sendable (ArraySlice<Float16>) async throws -> [Float16]
 
     public static func loadOrCompile(for weightsURL: URL, resEncoderOnly: Bool = false) -> ANEResEncoder? {
         guard let url = ANECompilerBridge.ensureCompiled(
@@ -295,24 +306,17 @@ public final class ANEResEncoder: @unchecked Sendable {
             }
             return fn
         }
-        self.runner = { stacked in
-            try waitForResult {
-                let input = NDArray(scalars: stacked, shape: [1, 5, VideoPreprocessor.cropSize, VideoPreprocessor.cropSize])
-                var outputs = try await function.run(inputs: ["frames": input])
-                guard let nd = outputs.remove("embedding")?.ndArray else {
-                    throw NSError(
-                        domain: "MWhisperFlamingo.ANE",
-                        code: 3,
-                        userInfo: [NSLocalizedDescriptionKey: "Missing embedding output from ANE ResEncoder"]
-                    )
-                }
-                let view = nd.view(as: Float16.self)
-                var out = [Float](repeating: 0, count: Self.embeddingDim)
-                for c in 0..<Self.embeddingDim {
-                    out[c] = Float(view[scalarAt: [0, c]])
-                }
-                return out
+        self.run = { stacked in
+            let input = NDArray(scalars: stacked, shape: [1, 5, VideoPreprocessor.cropSize, VideoPreprocessor.cropSize])
+            var outputs = try await function.run(inputs: ["frames": input])
+            guard let nd = outputs.remove("embedding")?.ndArray, nd.shape == [1, Self.embeddingDim] else {
+                throw NSError(
+                    domain: "MWhisperFlamingo.ANE",
+                    code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "Missing embedding output from ANE ResEncoder"]
+                )
             }
+            return nd.halfValues(rows: 1)
         }
         #else
         throw NSError(
@@ -323,72 +327,45 @@ public final class ANEResEncoder: @unchecked Sendable {
         #endif
     }
 
-    public func encodeWindow(_ stacked5x88x88: [Float16]) throws -> [Float] {
-        try lock.withLock { try runner(stacked5x88x88) }
-    }
-
-    static func packFiveFrames(_ frames: [[Float]], into dst: inout [Float16]) {
-        let plane = VideoPreprocessor.cropPixels
-        for dt in 0..<5 {
-            let src = frames[dt]
-            let offset = dt * plane
-            for i in 0..<plane {
-                dst[offset + i] = Float16(src[i])
-            }
-        }
-    }
-
     public func encodeSequence(
         frames88x88: [[Float]],
         cache: LiveANEResEncoderCache? = nil,
-        shouldCancel: (() -> Bool)? = nil
+        shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> MLXArray {
         let count = frames88x88.count
         guard count > 0 else {
-            return MLXArray.zeros([1, 0, Self.embeddingDim], dtype: .float32)
+            return MLXArray.zeros([1, 0, Self.embeddingDim], dtype: .float16)
         }
-
         let plane = VideoPreprocessor.cropPixels
-        let hashes: [UInt64]? = cache != nil ? frames88x88.map(hashMouthFrame) : nil
-        var stacked = [Float16](repeating: 0, count: 5 * plane)
-        var out = [Float]()
-        out.reserveCapacity(count * Self.embeddingDim)
-
-        for t in 0..<count {
-            if shouldCancel?() == true { throw CancellationError() }
-
-            let isInterior = (t >= 2 && t + 2 < count)
-            let windowKey: UInt64? = (isInterior ? hashes : nil).map { h in
-                hashFiveFrameWindow(h[t - 2], h[t - 1], h[t], h[t + 1], h[t + 2])
-            }
-            if let key = windowKey, let cached = cache?.lookup(key) {
-                out.append(contentsOf: cached)
-                continue
-            }
-
-            for dt in 0..<5 {
-                let tau = t + dt - 2
-                let dstOff = dt * plane
-                if tau >= 0 && tau < count {
-                    let src = frames88x88[tau]
-                    for i in 0..<plane {
-                        stacked[dstOff + i] = Float16(src[i])
-                    }
-                } else {
-                    for i in 0..<plane {
-                        stacked[dstOff + i] = 0
-                    }
-                }
-            }
-
-            let emb = try encodeWindow(stacked)
-            if let key = windowKey {
-                cache?.store(emb, for: key, precomputed: false)
-            }
-            out.append(contentsOf: emb)
+        guard frames88x88.allSatisfy({ $0.count == plane }) else {
+            throw CocoaError(.coderInvalidValue)
         }
 
-        return MLXArray(out, [1, count, Self.embeddingDim])
+        let values = try waitForResult { [run] in
+            let hashes = cache == nil ? nil : frames88x88.map(frameHash)
+            var padded = [Float16](repeating: 0, count: 2 * plane)
+            padded.reserveCapacity((count + 4) * plane)
+            for frame in frames88x88 {
+                padded.append(contentsOf: vDSP.floatToFloat16(frame))
+            }
+            padded.append(contentsOf: repeatElement(0, count: 2 * plane))
+
+            var out = [Float16]()
+            out.reserveCapacity(count * Self.embeddingDim)
+            for index in 0..<count {
+                if shouldCancel?() == true { throw CancellationError() }
+                let key = index >= 2 && index + 2 < count ? hashes?[(index - 2)...(index + 2)].hashValue : nil
+                if let key, let cached = cache?.lookup(key) {
+                    out.append(contentsOf: cached)
+                    continue
+                }
+                let embedding = try await run(padded[index * plane..<(index + 5) * plane])
+                if let key { cache?.store(embedding, for: key) }
+                out.append(contentsOf: embedding)
+            }
+            return out
+        }
+        return MLXArray(values, [1, count, Self.embeddingDim])
     }
 
     /// Extracts `[T, 88*88]` frames from an MLX NDHWC tensor `[1, T, 88, 88, 1]` for offline ANE decode.
@@ -397,8 +374,8 @@ public final class ANEResEncoder: @unchecked Sendable {
         let plane = VideoPreprocessor.cropPixels
         let flat = videoTensor.asType(.float32).asArray(Float.self)
         guard flat.count == tLen * plane else { return [] }
-        return (0..<tLen).map { t in
-            Array(flat[(t * plane)..<((t + 1) * plane)])
+        return (0..<tLen).map { index in
+            Array(flat[(index * plane)..<((index + 1) * plane)])
         }
     }
 }
@@ -408,7 +385,7 @@ public final class ANEAudioEncoder: @unchecked Sendable {
     typealias Runner = (
         _ bucket: Int, _ mel: [Float16], _ melMask: [Float16], _ attnMask: [Float16],
         _ nMels: Int, _ validTokens: Int
-    ) throws -> (values: [Float], width: Int)
+    ) throws -> (values: [Float16], width: Int)
 
     public let bucketSizes: [Int]
     private let lock = NSLock()
@@ -476,23 +453,15 @@ public final class ANEAudioEncoder: @unchecked Sendable {
                     "mel_mask": mmArr,
                     "attn_mask": amArr
                 ])
-                guard let nd = outputs.remove("xa")?.ndArray, nd.shape.count == 3 else {
+                guard let nd = outputs.remove("xa")?.ndArray, nd.shape.count == 3,
+                      nd.shape[0] == 1, nd.shape[1] >= validTokens else {
                     throw NSError(
                         domain: "MWhisperFlamingo.ANE",
                         code: 6,
                         userInfo: [NSLocalizedDescriptionKey: "Missing xa output from ANE AudioEncoder"]
                     )
                 }
-                let width = nd.shape[2]
-                let view = nd.view(as: Float16.self)
-                var out = [Float](repeating: 0, count: validTokens * width)
-                for t in 0..<validTokens {
-                    let rowOff = t * width
-                    for c in 0..<width {
-                        out[rowOff + c] = Float(view[scalarAt: [0, t, c]])
-                    }
-                }
-                return (out, width)
+                return (nd.halfValues(rows: validTokens), nd.shape[2])
             }
         }
         #else
@@ -517,20 +486,10 @@ public final class ANEAudioEncoder: @unchecked Sendable {
         }
 
         let bucketMelLen = bucket * 2
-        let srcFlat = mel[0, 0..<nMels, 0..<validMelLen].asType(.float32).asArray(Float.self)
-        var melBuf = [Float16](repeating: 0, count: bucketMelLen * nMels)
-        for m in 0..<nMels {
-            let mOff = m * validMelLen
-            for t in 0..<validMelLen {
-                melBuf[t * nMels + m] = Float16(srcFlat[mOff + t])
-            }
-        }
-
-        var melMask = [Float16](repeating: 0, count: bucketMelLen)
-        for t in 0..<validMelLen { melMask[t] = 1 }
-
-        var attnMask = [Float16](repeating: -10000, count: bucket)
-        for t in 0..<validTokens { attnMask[t] = 0 }
+        var melBuf = mel[0, 0..., 0..<validMelLen].transposed().asArray(Float16.self)
+        melBuf.append(contentsOf: repeatElement(0, count: (bucketMelLen - validMelLen) * nMels))
+        let melMask = [Float16](repeating: 1, count: validMelLen) + Array(repeating: 0, count: bucketMelLen - validMelLen)
+        let attnMask = [Float16](repeating: 0, count: validTokens) + Array(repeating: -10000, count: bucket - validTokens)
 
         let result = try lock.withLock {
             try runner(bucket, melBuf, melMask, attnMask, nMels, validTokens)

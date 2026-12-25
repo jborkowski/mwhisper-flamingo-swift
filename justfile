@@ -74,7 +74,7 @@ build:
     fi
     if [[ -n "$face_task" ]]; then
       uv run --script scripts/compile_ane.py "$face_task" models
-      cp -R models/face_landmarker_ane.task models/face_blendshapes.aimodel "$app/Contents/Resources/"
+      cp -R models/face_landmarker_ane.task "$app/Contents/Resources/"
     fi
 
     cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -116,21 +116,20 @@ convert input="models/whisper-flamingo_multi-all_small.pt" output="models/mwhisp
     @if command -v uv >/dev/null 2>&1 && [[ -f scripts/compile_ane.py ]]; then uv run --script scripts/compile_ane.py "{{output}}"; fi
 
 # List or download and convert mWhisper-Flamingo models (e.g. just download small [~/mwhisper-models])
+[positional-arguments]
 download model="list" dir="" *args:
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ ! -x ./build/Release/mwhisper ]]; then
       just build
     fi
-    expand_tilde() { if [[ "$1" == "~" ]]; then printf '%s\n' "$HOME"; else printf '%s\n' "${1/#\~\//$HOME/}"; fi; }
-    dir_args=()
-    if [[ -n "{{dir}}" ]]; then
-      dir_args=(--dir "$(expand_tilde "{{dir}}")")
-    elif [[ -n "${MWHISPER_MODELS_DIR:-}" ]]; then
-      dir_args=(--dir "$(expand_tilde "${MWHISPER_MODELS_DIR%%:*}")")
+    if [[ "$1" == --* || "$2" == --* ]]; then
+      ./build/Release/mwhisper download "$@"
+    elif [[ -n "$2" ]]; then
+      ./build/Release/mwhisper download "$1" --dir "$2" "${@:3}"
+    else
+      ./build/Release/mwhisper download "$1" "${@:3}"
     fi
-    extra=({{args}})
-    ./build/Release/mwhisper download "{{model}}" "${dir_args[@]+"${dir_args[@]}"}" "${extra[@]+"${extra[@]}"}"
 
 # Convert every complete top-level *.pt checkpoint in a models directory into FP16 safetensors
 convert-all dir="":
@@ -332,10 +331,10 @@ live lang="en" mode="avsr" weights="" *args:
     if [[ "$skip_d435" -eq 0 ]] && has_realsense; then
       authenticate_sudo_for_realsense
       if sudo -n true 2>/dev/null; then
-        sock="$tmp_dir/ctrl.sock"
+        ring="$tmp_dir/capture.ring"
         ready="$tmp_dir/d435.ready"
         d435_err="$tmp_dir/d435.err"
-        sudo -n "$app/Contents/MacOS/mwhisper" d435-stream --ctrl-sock "$sock" --ready "$ready" </dev/null 2>"$d435_err" &
+        sudo -n "$app/Contents/MacOS/mwhisper" d435-stream --ctrl-sock "$ring" --ready "$ready" </dev/null 2>"$d435_err" &
         d435_pid=$!
         for _ in $(seq 1 150); do
           [[ -f "$ready" ]] && break
@@ -343,7 +342,7 @@ live lang="en" mode="avsr" weights="" *args:
           sleep 0.1
         done
         if [[ -f "$ready" ]]; then
-          d435_args=(--d435-sock "$sock")
+          d435_args=(--d435-sock "$ring")
         else
           echo "D435i helper failed to start: $(tr '\n' ' ' < "$d435_err" 2>/dev/null); falling back to system camera." >&2
           d435_pid=""

@@ -1,8 +1,8 @@
 import Foundation
 import MLX
 import MLXNN
-import XCTest
 @testable import MWhisperFlamingo
+import XCTest
 
 final class PreflightVerificationTests: XCTestCase {
     private static let repoRoot: URL = URL(fileURLWithPath: #filePath)
@@ -87,93 +87,15 @@ final class PreflightVerificationTests: XCTestCase {
         }
     }
 
-    func testRealCheckpointDataPklMatchesSmallModelKeysAndShapes() throws {
-        let fullPt = Self.repoRoot.appendingPathComponent("models/whisper-flamingo_multi-all_small.pt")
-        let part0 = Self.repoRoot.appendingPathComponent("models/.parts/part_00")
-
-        let pklData: Data
-        if FileManager.default.fileExists(atPath: fullPt.path) {
-            let archive = try ZipArchive(url: fullPt)
-            let entry = try XCTUnwrap(archive.orderedEntries.first(where: { $0.name.hasSuffix("/data.pkl") || $0.name == "data.pkl" }))
-            pklData = try archive.readData(entry)
-        } else if FileManager.default.fileExists(atPath: part0.path) {
-            let chunk = try Data(contentsOf: part0, options: .mappedIfSafe)
-            pklData = try Self.extractFirstStoredZipEntry(from: chunk)
-        } else {
-            throw XCTSkip("Neither full checkpoint nor part_00 present")
+    func testSmallCheckpointMatchesEveryModelParameter() throws {
+        let url = Self.repoRoot.appendingPathComponent("models/" + ModelPaths.defaultWeightsFilename)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw XCTSkip("Converted small checkpoint unavailable")
         }
-
-        var reader = PickleReader(data: pklData)
-        let root = try reader.parse()
-        let rootDict = try XCTUnwrap(root.dictValue)
-        let stateDict = try XCTUnwrap(rootDict["state_dict"]?.dictValue)
-
-        var rawShapes: [String: [Int]] = [:]
-        for (k, v) in stateDict.entries {
-            guard let sourceName = k.stringValue, case .tensor(let ref) = v else { continue }
-            let key = sourceName.hasPrefix("model.") ? String(sourceName.dropFirst(6)) : sourceName
-            rawShapes[key] = ref.shape
-        }
-
-        var expectedExported: [String: [Int]] = [:]
-        var skipped: [String] = []
-
-        for key in rawShapes.keys.sorted() {
-            if SafetensorsConverter.shouldSkipKey(key) {
-                skipped.append(key)
-                continue
-            }
-            if key.hasSuffix(".weight_g") {
-                let prefix = String(key.dropLast(".weight_g".count))
-                if let vShape = rawShapes["\(prefix).weight_v"], vShape.count == 3 {
-                    expectedExported["\(prefix).weight"] = [vShape[0], vShape[2], vShape[1]]
-                    continue
-                }
-            }
-            if key.hasSuffix(".weight_v") { continue }
-
-            let shape = rawShapes[key]!
-            if key.hasSuffix(".weight") {
-                switch shape.count {
-                case 5: expectedExported[key] = [shape[0], shape[2], shape[3], shape[4], shape[1]]
-                case 4: expectedExported[key] = [shape[0], shape[2], shape[3], shape[1]]
-                case 3: expectedExported[key] = [shape[0], shape[2], shape[1]]
-                default: expectedExported[key] = shape
-                }
-            } else {
-                expectedExported[key] = shape
-            }
-        }
-
-        let model = MWhisperFlamingoModel(config: .small)
-        let modelFlat = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
-        let modelKeys = Set(modelFlat.keys)
-        let ckptKeys = Set(expectedExported.keys)
-
-        let missing = modelKeys.subtracting(ckptKeys).sorted()
-        let unexpected = ckptKeys.subtracting(modelKeys).sorted()
-        var shapeMismatches: [String] = []
-        var totalParams = 0
-
-        for key in modelKeys.intersection(ckptKeys).sorted() {
-            let mShape = modelFlat[key]!.shape
-            let cShape = expectedExported[key]!
-            if key == "encoder.video_projection_scalar" && mShape.reduce(1, *) == 1 && cShape.reduce(1, *) == 1 {
-                totalParams += 1
-                continue
-            }
-            if mShape != cShape {
-                shapeMismatches.append("\(key): model=\(mShape) ckpt=\(cShape)")
-            }
-            totalParams += mShape.reduce(1, *)
-        }
-
-        print("PKL AUDIT: ckpt_tensors=\(ckptKeys.count) model_tensors=\(modelKeys.count) total_params=\(totalParams) skipped=\(skipped.count)")
-        print("PKL SKIPPED: \(skipped.joined(separator: ", "))")
-        XCTAssertTrue(missing.isEmpty, "Missing in checkpoint: \(missing.prefix(20))")
-        XCTAssertTrue(unexpected.isEmpty, "Unexpected in checkpoint: \(unexpected.prefix(20))")
-        XCTAssertTrue(shapeMismatches.isEmpty, "Shape mismatches: \(shapeMismatches.prefix(20))")
-        XCTAssertEqual(totalParams, 650_936_410, accuracy: 5_000_000)
+        let (model, report) = try WeightLoader.loadModel(from: url)
+        XCTAssertEqual(model.config, .small)
+        XCTAssertEqual(model.parameters().flattened().count, report.tensorCount)
+        XCTAssertEqual(report.totalParams, 650_936_410, accuracy: 5_000_000)
     }
 
     func testFullSmallModelMetalForwardAndKVCacheParity() throws {
@@ -198,7 +120,7 @@ final class PreflightVerificationTests: XCTestCase {
         for block in model.decoder.blocks {
             _ = block.update(parameters: ModuleParameters.unflattened([
                 "attn_gate": MLXArray([Float(0.5)]),
-                "ff_gate": MLXArray([Float(0.3)]),
+                "ff_gate": MLXArray([Float(0.3)])
             ]))
         }
 
@@ -235,29 +157,5 @@ final class PreflightVerificationTests: XCTestCase {
         print(String(format: "METAL VISUAL-DIFF (real vs zero video): max_abs_diff=%.6f", visualDiff))
         XCTAssertGreaterThan(visualDiff, 1e-4)
         print(String(format: "METAL PEAK MEMORY: %.1f MB", Double(MLX.Memory.peakMemory) / (1024.0 * 1024.0)))
-    }
-
-    private static func extractFirstStoredZipEntry(from chunk: Data) throws -> Data {
-        func u16(_ off: Int) -> UInt16 { ZipArchive.readUInt16LE(chunk, offset: off) }
-        func u32(_ off: Int) -> UInt32 { ZipArchive.readUInt32LE(chunk, offset: off) }
-        guard chunk.count > 30, u32(0) == 0x04034b50 else {
-            throw NSError(domain: "Preflight", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid local header"])
-        }
-        let nameLen = Int(u16(26))
-        let extraLen = Int(u16(28))
-        let payloadStart = 30 + nameLen + extraLen
-        let declaredSize = Int(u32(18))
-        if declaredSize > 0 && payloadStart + declaredSize <= chunk.count {
-            return chunk[(chunk.startIndex + payloadStart)..<(chunk.startIndex + payloadStart + declaredSize)]
-        }
-        // PyTorch ZIP writes data descriptor (PK\x07\x08) after payload when bit 3 is set.
-        let bytes = [UInt8](chunk.prefix(16 * 1024 * 1024))
-        for i in payloadStart..<(bytes.count - 4) where bytes[i] == 0x50 && bytes[i + 1] == 0x4B {
-            let tail = (bytes[i + 2], bytes[i + 3])
-            if tail == (0x07, 0x08) || tail == (0x03, 0x04) {
-                return Data(bytes[payloadStart..<i])
-            }
-        }
-        throw NSError(domain: "Preflight", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not locate end of data.pkl in part_00"])
     }
 }

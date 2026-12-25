@@ -1,3 +1,4 @@
+import Accelerate
 import CoreVideo
 import Foundation
 import Vision
@@ -25,7 +26,7 @@ public struct MouthROI: Sendable, Equatable {
             (-half, -half),
             (half, -half),
             (half, half),
-            (-half, half),
+            (-half, half)
         ]
         return local.map { (u, v) in
             (
@@ -190,77 +191,44 @@ public final class MouthCropper {
         return MouthROI(centerX: cx, centerY: cy, sideLength: sideLength, rollRadians: roll)
     }
 
-    /// Bilinearly samples a roll-aligned `88x88` BT.601 grayscale crop from a `32BGRA` pixel buffer
-    /// and normalizes it identically to `VideoPreprocessor`.
     public static func crop(
         pixelBuffer: CVPixelBuffer,
         roi: MouthROI
     ) -> (normalized88x88: [Float], grayscale88x88: [UInt8]) {
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        guard width > 0, height > 0,
-              let basePtr = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self)
-        else {
+        guard roi.sideLength > 0, CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
             return (neutralNormalized, neutralGrayscale)
         }
-
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return (neutralNormalized, neutralGrayscale) }
         let size = VideoPreprocessor.cropSize
-        let count = VideoPreprocessor.cropPixels
-        var normalized = [Float](repeating: 0, count: count)
-        var grayscale = [UInt8](repeating: 0, count: count)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        var source = vImage_Buffer(
+            data: base, height: vImagePixelCount(height), width: vImagePixelCount(CVPixelBufferGetWidth(pixelBuffer)),
+            rowBytes: CVPixelBufferGetBytesPerRow(pixelBuffer)
+        )
 
-        let cosR = cos(roi.rollRadians)
-        let sinR = sin(roi.rollRadians)
-        let scale = roi.sideLength / Double(size)
-        let halfSize = Double(size) * 0.5
-        let maxX = Double(width - 1)
-        let maxY = Double(height - 1)
-        let inv255: Float = 1.0 / 255.0
-        let invStd: Float = 1.0 / VideoPreprocessor.imageStd
-        let mean = VideoPreprocessor.imageMean
-
-        for oy in 0..<size {
-            let v = (Double(oy) + 0.5 - halfSize) * scale
-            let rowOffset = oy * size
-            for ox in 0..<size {
-                let u = (Double(ox) + 0.5 - halfSize) * scale
-                let sx = max(0.0, min(maxX, roi.centerX + u * cosR - v * sinR))
-                let sy = max(0.0, min(maxY, roi.centerY + u * sinR + v * cosR))
-
-                let x0 = Int(floor(sx))
-                let y0 = Int(floor(sy))
-                let x1 = min(x0 + 1, width - 1)
-                let y1 = min(y0 + 1, height - 1)
-                let fx = Float(sx - Double(x0))
-                let fy = Float(sy - Double(y0))
-                let w00 = (1.0 - fx) * (1.0 - fy)
-                let w10 = fx * (1.0 - fy)
-                let w01 = (1.0 - fx) * fy
-                let w11 = fx * fy
-
-                let row0 = basePtr.advanced(by: y0 * bytesPerRow)
-                let row1 = basePtr.advanced(by: y1 * bytesPerRow)
-                let p00 = row0.advanced(by: x0 * 4)
-                let p10 = row0.advanced(by: x1 * 4)
-                let p01 = row1.advanced(by: x0 * 4)
-                let p11 = row1.advanced(by: x1 * 4)
-
-                let b = w00 * Float(p00[0]) + w10 * Float(p10[0]) + w01 * Float(p01[0]) + w11 * Float(p11[0])
-                let g = w00 * Float(p00[1]) + w10 * Float(p10[1]) + w01 * Float(p01[1]) + w11 * Float(p11[1])
-                let r = w00 * Float(p00[2]) + w10 * Float(p10[2]) + w01 * Float(p01[2]) + w11 * Float(p11[2])
-
-                let gray = max(0.0, min(255.0, (0.114 * b + 0.587 * g + 0.299 * r).rounded()))
-                let idx = rowOffset + ox
-                grayscale[idx] = UInt8(gray)
-                normalized[idx] = (gray * inv255 - mean) * invStd
-            }
+        // vImage uses a bottom-left origin, with pixel centers at half-integer coordinates.
+        let centerX = roi.centerX + 0.5
+        let centerY = Double(height) - roi.centerY - 0.5
+        let scale = Double(size) / roi.sideLength
+        let cosine = cos(roi.rollRadians) * scale
+        let sine = sin(roi.rollRadians) * scale
+        let mid = Double(size) / 2
+        var transform = vImage_AffineTransform(
+            a: cosine, b: sine, c: -sine, d: cosine,
+            tx: mid - cosine * centerX + sine * centerY, ty: mid - sine * centerX - cosine * centerY
+        )
+        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        return pixels.withUnsafeMutableBytes { bytes in
+            var crop = vImage_Buffer(
+                data: bytes.baseAddress, height: vImagePixelCount(size), width: vImagePixelCount(size), rowBytes: size * 4
+            )
+            let result = vImageAffineWarp_ARGB8888(&source, &crop, nil, &transform, nil, vImage_Flags(kvImageEdgeExtend))
+            guard result == kvImageNoError else { return (neutralNormalized, neutralGrayscale) }
+            let gray = VideoPreprocessor.grayscale(&crop)
+            return (VideoPreprocessor.normalize(gray), gray)
         }
-
-        return (normalized, grayscale)
     }
 
     /// Runs landmark detection, temporal smoothing/fallback, and `88x88` normalized mouth cropping.

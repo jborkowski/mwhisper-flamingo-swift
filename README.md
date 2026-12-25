@@ -8,7 +8,7 @@ Native Swift + MLX Apple Silicon inference engine and live macOS app (`MWhisperL
 ## Requirements
 
 - macOS 14+ on Apple Silicon (`arm64`)
-- Xcode 27 and [uv](https://docs.astral.sh/uv/) for the build
+- Xcode 27 and [uv](https://docs.astral.sh/uv/) for the build and checkpoint conversion
 - D435i tracking requires macOS 27+ and Apple Neural Engine
 - [`just`](https://github.com/casey/just)
 - Optional: Intel RealSense D435i (`sudo` is used only for the D435i USB capture helper)
@@ -31,11 +31,11 @@ The app looks for `.safetensors` weights in this order.
 4. `./models/` (and up to 4 parent directories from `MWhisperLive.app`)
 5. `~/mwhisper-models/`
 
-If `face_landmarker.task` is not found in `MWHISPER_MODELS_DIR`, `./models/`, or `~/mwhisper-models/`, `just build` downloads it from Google MediaPipe into `models/face_landmarker.task` and uses it as the source for `scripts/compile_ane.py`. The script requires the official float16 v1 task and runs in an isolated Python 3.14 environment. It bundles `face_landmarker_ane.task` for NPU detection and tracking, plus `face_blendshapes.aimodel` for the 52 expression scores through Core AI. Run `just build` after changing either model.
+If `face_landmarker.task` is not found in `MWHISPER_MODELS_DIR`, `./models/`, or `~/mwhisper-models/`, `just build` downloads it from Google MediaPipe into `models/face_landmarker.task` and uses it as the source for `scripts/compile_ane.py`. The script requires the official float16 v1 task and runs in an isolated Python 3.14 environment. It bundles `face_landmarker_ane.task` for NPU detection and tracking. Run `just build` after changing the model.
 
 ### Downloading Models
 
-Downloads resume from `.dl_parts/` and convert automatically to FP16 `.safetensors`.
+Downloads resume from `.dl_parts/` and convert automatically to FP16 `.safetensors`. The bundled `convert.py` uses `uv` to install NumPy and safetensors on its first run. Loading converted weights uses MLX.
 
 ```bash
 just download                                    # List available models and install status
@@ -70,7 +70,7 @@ just download usr2 models
 just live en vsr
 ```
 
-Choose **vsr** from the mode dropdown. The app loads **USR 2.0 Base+** first and turns the microphone off. Press Space to start and stop. Switching to **avsr** or **asr** restores Flamingo and its previous language. The app remembers the last model used for each family while the window is open.
+Choose **vsr** from the mode dropdown. The app loads **USR 2.0 Base+** first and turns the microphone off. Press Space to start and stop. Switching to **avsr** or **asr** restores Flamingo and its previous language. The app remembers the last model used for each family while the window is open. Live transcription starts on MLX and uses each Neural Engine encoder as soon as it finishes loading in the background.
 
 Choose **USR 2.0 Huge** from the model picker to try the larger model. Both models are available under **Model → Download Model**. To launch Huge directly, run
 
@@ -79,7 +79,7 @@ just download usr2-huge models
 just live en vsr models/usr2-huge-fp16.safetensors
 ```
 
-Both sizes use the [fine-tuned high-resource checkpoints](https://github.com/ahaliassos/usr2#pretrained-models) and the same English vocabulary. The Swift converter keeps the visual encoder and attention decoder. MLX runs greedy decoding (beam 1, CTC weight 0). The D435i uses the existing ANE tracker. A recording can be up to 30 seconds.
+Both sizes use the [fine-tuned high-resource checkpoints](https://github.com/ahaliassos/usr2#pretrained-models) and the same English vocabulary. The bundled Python converter keeps the visual encoder and attention decoder. MLX runs greedy decoding (beam 1, CTC weight 0). The D435i uses the existing ANE tracker. A recording can be up to 30 seconds.
 
 If Google Drive limits downloads, put the original [Base+](https://drive.google.com/file/d/18vmJjdem5XPOA8bmizybIW5sLJuHMdRR/view) or [Huge](https://drive.google.com/file/d/1LzFOTYu45zCLOHGVLQt7pMGjw6jmmo9Y/view) file in `models/` with its original filename. Rerun the corresponding download command to convert it locally.
 
@@ -107,9 +107,9 @@ just live en avsr "" --headless                  # Terminal-only mode (Space/Ent
 
 - **Model selector** — lists all discovered `.safetensors` models across configured search paths, plus **Choose Models Folder…** and **Refresh Models…**.
 - **Language / Mode** — switch language (`en`, `pl`, `de`, `es`, `fr`, `it`, `pt`, `ru`, `ar`, `el`) and mode (`avsr` / `asr` / `vsr`) while idle. VSR fixes the language to English.
-- **Resources** — the live row updates once a second. App CPU uses 100% per core. RAM is the app’s physical footprint and excludes the camera helper. Mac GPU covers the whole machine. MLX shows active allocations in shared memory. ANE tracker reports average D435i detection time including framework and expression processing. A dash means no sample is available.
-- **Cam:** — switch live between Intel RealSense D435i (RGB-D 3D) and any AVFoundation camera (with **Refresh Cameras…**). When switching away from a D435i FIFO stream and back, the stream stays paused/warm for instant switching.
-- **Mic:** — select any CoreAudio input device live (with **Refresh Mics…**); inactive default inputs (such as Corsair `Capture Inactive`) are skipped automatically.
+- **Resources** — the live row updates once a second. App CPU uses 100% per core. RAM is the app’s physical footprint and excludes the camera helper. Mac GPU covers the whole machine. MLX shows active allocations in shared memory. ANE tracker reports average D435i detection time including framework processing. A dash means no sample is available.
+- **Cam:** — switch live between Intel RealSense D435i (RGB-D 3D) and any AVFoundation camera (with **Refresh Cameras…**). When switching away from a D435i stream and back, the stream stays paused/warm for instant switching.
+- **Mic:** — select an AVFoundation microphone live (with **Refresh Mics…**). The app skips inactive default inputs such as Corsair `Capture Inactive`.
 - **Push-to-talk & streaming** — press `Space` or `Enter` (or click **Start Recording**) to record and stop; partial `LIVE:` captions stream every ~0.8 s alongside video FPS, pose/depth, mic dB, decode timing, RTF, and peak Metal memory metrics.
 
 ## Offline Decoding & 4-Condition WER Evaluation
@@ -128,4 +128,4 @@ just eval manifest.json ~/mwhisper-models/mwhisper-flamingo-small-fp16.safetenso
 ```
 
 - **Recognition modes** — Flamingo handles ASR and AVSR. USR 2.0 handles English VSR. A 0 dB SNR test still includes speech audio.
-- **D435i macOS Signal Graph:** `mwhisper d435-stream --ctrl-sock <path>` runs minimal `UID 0` capture + `rs2::align` over an unlinked `0600` SHM SPSC ring (`AF_UNIX` `SCM_RIGHTS`), keeping MediaPipe, 3D pose (`/vision/face_pose_3d`), metric 3D lip landmarks (`/vision/landmarks_3d`), semantic depth/lip masks (`/vision/lip_mask`), and `25 fps` `/avsr/mouth_roi_88` unprivileged inside `MWhisperLive.app` with `CLOCK_UPTIME_RAW` alignment (`mHostTime` domain) and lazy mount pause (`0%` capture burn when paused).
+- **D435i capture** — The privileged helper aligns RGB and depth and publishes the latest frame through a private, memory-mapped ring file. The app unlinks the file after opening it and runs depth gating, face tracking and 25 fps mouth cropping through `AvsrMouthPipeline`. The existing `d435-stream --ctrl-sock` and `live --d435-sock` options now take the ring file path.

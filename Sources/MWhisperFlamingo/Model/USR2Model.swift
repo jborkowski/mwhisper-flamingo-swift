@@ -14,17 +14,6 @@ public enum USR2Variant: String, CaseIterable, Sendable {
     var heads: Int { self == .basePlus ? 12 : 16 }
     var encoderLayers: Int { self == .basePlus ? 12 : 32 }
     var decoderLayers: Int { self == .basePlus ? 6 : 9 }
-
-    static func infer(from shapes: [String: [Int]]) throws -> Self {
-        guard let variant = allCases.first(where: { size in
-            shapes["encoder.linear_v.weight"] == [size.width, 512]
-                && shapes["encoder.encoders.0.self_attn.pos_bias_u"] == [size.heads, size.width / size.heads]
-                && shapes["decoder.out_layer_v.weight"] == [1049, size.width]
-        }) else {
-            throw ConverterError.unexpectedKeyFormat("Expected USR 2.0 Base+ or Huge fine-tuned weights")
-        }
-        return variant
-    }
 }
 
 private func positions(_ indices: MLXArray, width: Int) -> MLXArray {
@@ -96,16 +85,16 @@ final class RelativeAttention: Module {
 private final class EncoderBlock: Module {
     @ModuleInfo(key: "self_attn") var selfAttention: RelativeAttention
     @ModuleInfo(key: "feed_forward") var feedForward: FeedForward
-    @ModuleInfo(key: "norm_mha") var attentionNorm: Float32LayerNorm
-    @ModuleInfo(key: "norm_ff") var feedForwardNorm: Float32LayerNorm
+    @ModuleInfo(key: "norm_mha") var attentionNorm: LayerNorm
+    @ModuleInfo(key: "norm_ff") var feedForwardNorm: LayerNorm
     @ParameterInfo(key: "gamma_mha") var attentionScale: MLXArray
     @ParameterInfo(key: "gamma_ff") var feedForwardScale: MLXArray
 
     init(_ size: USR2Variant) {
         _selfAttention.wrappedValue = RelativeAttention(size)
         _feedForward.wrappedValue = FeedForward(width: size.width)
-        _attentionNorm.wrappedValue = Float32LayerNorm(size.width, eps: 1e-12)
-        _feedForwardNorm.wrappedValue = Float32LayerNorm(size.width, eps: 1e-12)
+        _attentionNorm.wrappedValue = LayerNorm(dimensions: size.width, eps: 1e-12)
+        _feedForwardNorm.wrappedValue = LayerNorm(dimensions: size.width, eps: 1e-12)
         _attentionScale.wrappedValue = MLXArray.ones([size.width])
         _feedForwardScale.wrappedValue = MLXArray.ones([size.width])
     }
@@ -120,14 +109,14 @@ private final class VisualEncoder: Module {
     @ModuleInfo(key: "frontend_v") var frontend = ResEncoder(swish: true)
     @ModuleInfo(key: "linear_v") var valueProjection: Linear
     let encoders: [EncoderBlock]
-    @ModuleInfo(key: "after_norm") var outputNorm: Float32LayerNorm
+    @ModuleInfo(key: "after_norm") var outputNorm: LayerNorm
     private let width: Int
 
     init(_ size: USR2Variant) {
         width = size.width
         _valueProjection.wrappedValue = Linear(512, width)
         encoders = (0..<size.encoderLayers).map { _ in EncoderBlock(size) }
-        _outputNorm.wrappedValue = Float32LayerNorm(width, eps: 1e-12)
+        _outputNorm.wrappedValue = LayerNorm(dimensions: width, eps: 1e-12)
     }
 
     func callAsFunction(_ video: MLXArray) -> MLXArray {
@@ -147,17 +136,17 @@ private final class DecoderBlock: Module {
     @ModuleInfo(key: "self_attn") var selfAttention: WhisperMultiHeadAttention
     @ModuleInfo(key: "src_attn") var sourceAttention: WhisperMultiHeadAttention
     @ModuleInfo(key: "feed_forward") var feedForward: FeedForward
-    let norm1: Float32LayerNorm
-    let norm2: Float32LayerNorm
-    let norm3: Float32LayerNorm
+    let norm1: LayerNorm
+    let norm2: LayerNorm
+    let norm3: LayerNorm
 
     init(_ size: USR2Variant) {
         _selfAttention.wrappedValue = WhisperMultiHeadAttention(width: size.width, heads: size.heads, keyBias: true)
         _sourceAttention.wrappedValue = WhisperMultiHeadAttention(width: size.width, heads: size.heads, keyBias: true)
         _feedForward.wrappedValue = FeedForward(width: size.width)
-        norm1 = Float32LayerNorm(size.width, eps: 1e-12)
-        norm2 = Float32LayerNorm(size.width, eps: 1e-12)
-        norm3 = Float32LayerNorm(size.width, eps: 1e-12)
+        norm1 = LayerNorm(dimensions: size.width, eps: 1e-12)
+        norm2 = LayerNorm(dimensions: size.width, eps: 1e-12)
+        norm3 = LayerNorm(dimensions: size.width, eps: 1e-12)
     }
 
     func callAsFunction(_ input: MLXArray, _ memory: MLXArray, _ cache: inout DecoderBlockCache) -> MLXArray {
@@ -170,7 +159,7 @@ private final class DecoderBlock: Module {
 private final class VisualDecoder: Module {
     let embed: [Embedding]
     let decoders: [DecoderBlock]
-    @ModuleInfo(key: "after_norm") var outputNorm: Float32LayerNorm
+    @ModuleInfo(key: "after_norm") var outputNorm: LayerNorm
     @ModuleInfo(key: "out_layer_v") var classifier: Linear
     private let width: Int
 
@@ -178,7 +167,7 @@ private final class VisualDecoder: Module {
         width = size.width
         embed = [Embedding(embeddingCount: 1049, dimensions: width)]
         decoders = (0..<size.decoderLayers).map { _ in DecoderBlock(size) }
-        _outputNorm.wrappedValue = Float32LayerNorm(width, eps: 1e-12)
+        _outputNorm.wrappedValue = LayerNorm(dimensions: width, eps: 1e-12)
         _classifier.wrappedValue = Linear(width, 1049)
     }
 
@@ -229,20 +218,6 @@ final class USR2Model: Module {
     init(_ size: USR2Variant) {
         encoder = VisualEncoder(size)
         decoder = VisualDecoder(size)
-    }
-
-    static func visualKey(_ source: String) -> String? {
-        let prefix = "_orig_mod.model.backbone."
-        guard source.hasPrefix(prefix) else { return nil }
-        let key = String(source.dropFirst(prefix.count))
-        guard ["encoder.frontend_v.", "encoder.linear_v.", "encoder.encoders.", "encoder.after_norm.",
-               "decoder.embed.", "decoder.decoders.", "decoder.after_norm.", "decoder.out_layer_v."]
-            .contains(where: key.hasPrefix) else { return nil }
-        guard key.hasPrefix("decoder.decoders.") else { return key }
-        return key.replacingOccurrences(of: ".linear_q.", with: ".query.")
-            .replacingOccurrences(of: ".linear_k.", with: ".key.")
-            .replacingOccurrences(of: ".linear_v.", with: ".value.")
-            .replacingOccurrences(of: ".linear_out.", with: ".out.")
     }
 
     func encode(_ video: MLXArray) -> MLXArray { encoder(video) }

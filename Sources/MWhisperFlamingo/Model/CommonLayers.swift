@@ -1,27 +1,6 @@
 import MLX
 import MLXNN
 
-final class Float32LayerNorm: Module, UnaryLayer {
-    let weight: MLXArray
-    let bias: MLXArray
-    let eps: Float
-
-    init(_ width: Int, eps: Float = 1e-5) {
-        self.weight = MLXArray.ones([width])
-        self.bias = MLXArray.zeros([width])
-        self.eps = eps
-    }
-
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        MLXFast.layerNorm(
-            x.asType(.float32),
-            weight: weight.asType(.float32),
-            bias: bias.asType(.float32),
-            eps: eps
-        ).asType(x.dtype)
-    }
-}
-
 final class EvalBatchNorm: Module, UnaryLayer {
     @ParameterInfo(key: "weight") var weight: MLXArray
     @ParameterInfo(key: "bias") var bias: MLXArray
@@ -41,19 +20,6 @@ final class EvalBatchNorm: Module, UnaryLayer {
         let normalized = (x.asType(.float32) - runningMean.asType(.float32))
             * rsqrt(runningVar.asType(.float32) + eps)
         return (normalized * weight.asType(.float32) + bias.asType(.float32)).asType(x.dtype)
-    }
-}
-
-final class VisualActivation: Module, UnaryLayer {
-    let weight: MLXArray?
-
-    init(_ channels: Int, swish: Bool) {
-        weight = swish ? nil : MLXArray.ones([channels]) * Float(0.25)
-    }
-
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        guard let weight else { return silu(x) }
-        return MLXNN.prelu(x, alpha: weight.asType(x.dtype))
     }
 }
 
@@ -82,25 +48,16 @@ private func scaledDotProductAttention(
     key: MLXArray,
     value: MLXArray,
     nHead: Int,
-    mask: MLXArray? = nil
+    mask: MLXFast.ScaledDotProductAttentionMaskMode = .none
 ) -> MLXArray {
-    let batch = query.dim(0)
-    let qLen = query.dim(1)
-    let width = query.dim(2)
-    let kLen = key.dim(1)
-    let headDim = width / nHead
-    let scale = 1.0 / Float(headDim).squareRoot().squareRoot()
-
-    let q = query.reshaped(batch, qLen, nHead, headDim).transposed(0, 2, 1, 3) * scale
-    let k = key.reshaped(batch, kLen, nHead, headDim).transposed(0, 2, 3, 1) * scale
-    let v = value.reshaped(batch, kLen, nHead, headDim).transposed(0, 2, 1, 3)
-
-    var qk = matmul(q, k).asType(.float32)
-    if let mask {
-        qk = qk + mask.asType(.float32)
+    let headDim = query.dim(2) / nHead
+    func heads(_ x: MLXArray) -> MLXArray {
+        x.reshaped(x.dim(0), x.dim(1), nHead, headDim).transposed(0, 2, 1, 3)
     }
-    let weights = softmax(qk, axis: -1).asType(v.dtype)
-    return matmul(weights, v).transposed(0, 2, 1, 3).reshaped(batch, qLen, width)
+    return MLXFast.scaledDotProductAttention(
+        queries: heads(query), keys: heads(key), values: heads(value),
+        scale: 1 / Float(headDim).squareRoot(), mask: mask
+    ).transposed(0, 2, 1, 3).reshaped(query.shape)
 }
 
 final class WhisperMultiHeadAttention: Module {
@@ -125,7 +82,6 @@ final class WhisperMultiHeadAttention: Module {
     func callAsFunction(
         _ x: MLXArray,
         xa: MLXArray? = nil,
-        mask: MLXArray? = nil,
         kvCache: inout KVCacheEntry?
     ) -> MLXArray {
         let kv: KVCacheEntry
@@ -140,7 +96,10 @@ final class WhisperMultiHeadAttention: Module {
             kv = KVCacheEntry(keys: key(x), values: value(x))
         }
         kvCache = kv
-        return out(scaledDotProductAttention(query: query(x), key: kv.keys, value: kv.values, nHead: nHead, mask: mask))
+        return out(scaledDotProductAttention(
+            query: query(x), key: kv.keys, value: kv.values, nHead: nHead,
+            mask: xa == nil && x.dim(1) > 1 ? .causal : .none
+        ))
     }
 }
 

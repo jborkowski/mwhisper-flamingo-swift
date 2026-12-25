@@ -4,11 +4,10 @@ import CD435SignalBus
 import CoreVideo
 import Darwin
 import Foundation
-import IOSurface
 import MLX
 import MLXNN
-import XCTest
 @testable import MWhisperFlamingo
+import XCTest
 
 final class LivePipelineTests: XCTestCase {
     private static let repoRoot: URL = URL(fileURLWithPath: #filePath)
@@ -18,12 +17,12 @@ final class LivePipelineTests: XCTestCase {
 
     func testFramePacerTargets25FPSFrom30And60FPS() {
         for inputFPS in [30.0, 60.0] {
-            var pacer = FramePacer(targetFPS: 25.0)
+            var pacer = FrameRatePacer(targetFps: 25.0, sourceFps: inputFPS)
             var emitted: [Double] = []
             let totalFrames = Int(inputFPS * 10.0)
             for i in 0..<totalFrames {
                 let ts = Double(i) / inputFPS
-                if pacer.shouldEmit(timestampSeconds: ts) {
+                if case .emit = pacer.step(timestampNs: UInt64((ts * 1e9).rounded())) {
                     emitted.append(ts)
                 }
             }
@@ -38,12 +37,11 @@ final class LivePipelineTests: XCTestCase {
         }
 
         // Stall recovery: after a 0.5 s gap, only one frame emits immediately (no catch-up burst).
-        var stallPacer = FramePacer(targetFPS: 25.0)
-        XCTAssertTrue(stallPacer.shouldEmit(timestampSeconds: 0.0))
-        XCTAssertTrue(stallPacer.shouldEmit(timestampSeconds: 0.5))
-        XCTAssertFalse(stallPacer.shouldEmit(timestampSeconds: 0.516))
-        XCTAssertFalse(stallPacer.shouldEmit(timestampSeconds: 0.533))
-        XCTAssertTrue(stallPacer.shouldEmit(timestampSeconds: 0.550))
+        var stallPacer = FrameRatePacer(targetFps: 25.0, sourceFps: 60)
+        XCTAssertEqual(stallPacer.step(timestampNs: 0), .emit(droppedSlots: 0))
+        XCTAssertEqual(stallPacer.step(timestampNs: 500_000_000), .emit(droppedSlots: 11))
+        XCTAssertEqual(stallPacer.step(timestampNs: 516_000_000), .skip)
+        XCTAssertEqual(stallPacer.step(timestampNs: 533_000_000), .emit(droppedSlots: 0))
     }
 
     func testMouthCropperRollAlignmentAndNormalizationParity() throws {
@@ -178,67 +176,6 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertEqual(reacquired.roi, rFar)
     }
 
-    func testAudioResampler48kStereoAnd44k1MonoTo16kMono() throws {
-        let configs: [(sampleRate: Double, channels: AVAudioChannelCount, label: String)] = [
-            (48_000, 2, "48kHz stereo"),
-            (44_100, 1, "44.1kHz mono")
-        ]
-
-        for cfg in configs {
-            let format = try XCTUnwrap(AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: cfg.sampleRate,
-                channels: cfg.channels,
-                interleaved: false
-            ))
-            let resampler = try AudioResampler(inputFormat: format)
-            let totalInputFrames = Int(cfg.sampleRate) // 1.0 s
-            var output: [Float] = []
-
-            for start in stride(from: 0, to: totalInputFrames, by: 1024) {
-                let count = min(1024, totalInputFrames - start)
-                let buf = try makeBuffer(format: format, frames: count) { _, i in
-                    let t = Double(start + i) / cfg.sampleRate
-                    return Float(0.5 * sin(2.0 * Double.pi * 1000.0 * t))
-                }
-                output.append(contentsOf: try resampler.convert(buf))
-            }
-
-            XCTAssertTrue(
-                (15_700...16_100).contains(output.count),
-                "\(cfg.label): expected ~16000 samples, got \(output.count)"
-            )
-            XCTAssertTrue(output.allSatisfy(\.isFinite))
-            let rms = (output.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(output.count)).squareRoot()
-            XCTAssertEqual(rms, 0.5 / 2.0.squareRoot(), accuracy: 0.03, "\(cfg.label): unexpected RMS")
-
-            let (mel, nFrames) = AudioPreprocessor.shared.logMelSpectrogramArray(audio: output)
-            XCTAssertGreaterThan(nFrames, 90)
-            let midFrame = nFrames / 2
-            let spectrum = (0..<AudioPreprocessor.nMels).map { mel[$0 * nFrames + midFrame] }
-            let peakBin = try XCTUnwrap(spectrum.indices.max { spectrum[$0] < spectrum[$1] })
-            let maxMel = 15.0 + 27.0 * log(8.0) / log(6.4)
-            let expectedBin = Int((15.0 * 81.0 / maxMel).rounded()) - 1
-            XCTAssertLessThanOrEqual(abs(peakBin - expectedBin), 2, "\(cfg.label): peak bin \(peakBin) != ~\(expectedBin)")
-        }
-    }
-
-    private func makeBuffer(
-        format: AVAudioFormat,
-        frames: Int,
-        sample: (_ channel: Int, _ index: Int) -> Float
-    ) throws -> AVAudioPCMBuffer {
-        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)))
-        buffer.frameLength = AVAudioFrameCount(frames)
-        for channel in 0..<Int(format.channelCount) {
-            let destination = try XCTUnwrap(buffer.floatChannelData)[channel]
-            for i in 0..<frames {
-                destination[i] = sample(channel, i)
-            }
-        }
-        return buffer
-    }
-
     func testLiveBufferPipelineDecodesRealDemoClipInEngine() async throws {
         let weightsURL = Self.repoRoot.appendingPathComponent("models/mwhisper-flamingo-small-fp16.safetensors")
         let wavURL = Self.repoRoot.appendingPathComponent("models/demo/muavic_en_aoGJP02CtPA_00002.wav")
@@ -250,21 +187,7 @@ final class LivePipelineTests: XCTestCase {
             throw XCTSkip("Weights or demo files not present in models/")
         }
 
-        // Convert demo audio through AudioResampler (16k -> 16k PCM buffer path, matching live tap output).
-        let rawAudio = try WavReader.loadMono16k(url: wavURL)
-        let format16k = try XCTUnwrap(AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 16_000,
-            channels: 1,
-            interleaved: false
-        ))
-        let resampler = try AudioResampler(inputFormat: format16k)
-        var resampledAudio: [Float] = []
-        for start in stride(from: 0, to: rawAudio.count, by: 1024) {
-            let count = min(1024, rawAudio.count - start)
-            let buf = try makeBuffer(format: format16k, frames: count) { _, i in rawAudio[start + i] }
-            resampledAudio.append(contentsOf: try resampler.convert(buf))
-        }
+        let resampledAudio = try WavReader.loadMono16k(url: wavURL)
 
         // Crop demo MP4 frames through MouthCropper.crop(pixelBuffer:roi:) into [[Float]] 88x88 frames.
         let targetFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: resampledAudio.count)
@@ -289,7 +212,8 @@ final class LivePipelineTests: XCTestCase {
             frames88.append(norm)
         }
 
-        let engine = try MWhisperFlamingoEngine(weightsURL: weightsURL)
+        let loaded = try WeightLoader.loadModel(from: weightsURL)
+        let engine = try MWhisperFlamingoEngine(model: loaded.model, tokenizer: WhisperTokenizer())
         let result = try engine.decode(
             audioSamples16k: resampledAudio,
             normalizedVideoFrames88x88: frames88,
@@ -299,130 +223,131 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertEqual(result.text, "if any child is found violating these rules he is severely reprimanded")
     }
 
-    func testD435SignalBusPodSizesSpscRingAndScmRightsShm() throws {
-        XCTAssertEqual(MemoryLayout<D435ClockAndQualityMeta>.stride, 64)
-        XCTAssertEqual(MemoryLayout<D435FacePose3DSlot>.stride, 192)
-        XCTAssertEqual(MemoryLayout<D435Landmarks3DSlot>.stride, 12_288)
-        XCTAssertEqual(MemoryLayout<D435MouthRoi88Slot>.stride, 40_960)
-        XCTAssertEqual(MemoryLayout<D435LipMaskSlot>.stride, 16_448)
-        XCTAssertEqual(MemoryLayout<D435RawCaptureSlotMeta>.stride, 128)
-        XCTAssertEqual(MemoryLayout<D435SpscRingHeader>.stride, 384)
-        XCTAssertEqual(MemoryLayout<D435SpscRingHeader>.offset(of: \.write_idx), 128)
-        XCTAssertEqual(MemoryLayout<D435SpscRingHeader>.offset(of: \.read_idx), 256)
+    func testD435RingProtectsTheCurrentFrameAndPublishesOnlyTheLatest() throws {
+        let path = Self.ringPath()
+        let producer = try XCTUnwrap(d435_open(path, 8, true, geteuid()))
+        defer { d435_close(producer) }
+        XCTAssertNil(d435_open(path, 8, true, geteuid()))
+        XCTAssertNil(d435_open(path, 32, false, geteuid()))
+        let client = try XCTUnwrap(d435_open(path, 8, false, geteuid()))
+        defer { d435_close(client) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        XCTAssertTrue(d435_connected(producer))
+        XCTAssertTrue(d435_paused(producer))
+        d435_pause(client, false)
+        XCTAssertFalse(d435_paused(producer))
+        XCTAssertNil(d435_read_latest(client))
 
-        // Create unlinked SHM ring and test backpressure drop + latest-frame-wins semantics.
-        var mappedBytes: Int = 0
-        var addrOpt: UnsafeMutableRawPointer?
-        let shmFd = d435_shm_create_unlinked(4096, &mappedBytes, &addrOpt)
-        XCTAssertGreaterThanOrEqual(shmFd, 0)
-        let addr = try XCTUnwrap(addrOpt)
+        func publish(_ value: UInt64) throws {
+            let slot = try XCTUnwrap(d435_write_slot(producer))
+            slot.storeBytes(of: value, as: UInt64.self)
+            d435_publish(producer)
+        }
+        try publish(1)
+        let first = try XCTUnwrap(d435_read_latest(client))
+        for value in UInt64(2)...100 { try publish(value) }
+        XCTAssertEqual(first.load(as: UInt64.self), 1)
+        XCTAssertEqual(d435_read_latest(client)?.load(as: UInt64.self), 100)
+        XCTAssertNil(d435_read_latest(client))
+        XCTAssertFalse(d435_stopped(producer))
+        d435_stop(client)
+        XCTAssertTrue(d435_stopped(producer))
+    }
+
+    func testD435StopsWhenTheClientCannotUnlinkTheRing() throws {
+        try XCTSkipIf(geteuid() == 0, "Root can unlink files in a read-only directory")
+        let directory = Self.repoRoot.appendingPathComponent(".build/d435-\(UUID().uuidString)")
+        let files = FileManager.default
+        try files.createDirectory(
+            at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
         defer {
-            d435_shm_unmap(addr, mappedBytes)
-            Darwin.close(shmFd)
+            XCTAssertEqual(chmod(directory.path, 0o700), 0)
+            XCTAssertNoThrow(try files.removeItem(at: directory))
         }
-        let ring = addr.assumingMemoryBound(to: D435SpscRingHeader.self)
-        XCTAssertEqual(d435_spsc_init(ring, 4, 64), 0)
-        for seq in UInt64(1)...4 {
-            let slot = d435_spsc_acquire_write_slot(ring)
-            XCTAssertGreaterThanOrEqual(slot, 0)
-            addr.advanced(by: 384 + Int(slot) * 64).storeBytes(of: seq, as: UInt64.self)
-            d435_spsc_publish_write(ring)
-        }
-        // Full ring drops non-blockingly (-1).
-        XCTAssertEqual(d435_spsc_acquire_write_slot(ring), -1)
-        var skipped: UInt32 = 0
-        let latestSlot = d435_spsc_peek_latest_read_slot(ring, &skipped)
-        XCTAssertEqual(skipped, 3)
-        XCTAssertEqual(addr.advanced(by: 384 + Int(latestSlot) * 64).load(as: UInt64.self), 4)
-        d435_spsc_release_read(ring)
-        XCTAssertEqual(d435_spsc_available(ring), 0)
+        let path = directory.appendingPathComponent("capture.ring").path
+        let producer = try XCTUnwrap(d435_open(path, 8, true, geteuid()))
+        defer { d435_close(producer) }
+        XCTAssertEqual(chmod(directory.path, 0o500), 0)
 
-        // Transfer unlinked SHM FD over a scoped AF_UNIX socket via SCM_RIGHTS.
-        let sockDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mw435.\(UUID().uuidString.prefix(8))")
-        try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: sockDir) }
-        let sockPath = sockDir.appendingPathComponent("c.sock").path
-        let listenFd = d435_unix_listen(sockPath)
-        XCTAssertGreaterThanOrEqual(listenFd, 0)
-        defer { Darwin.close(listenFd) }
-
-        let clientFd = d435_unix_connect(sockPath)
-        XCTAssertGreaterThanOrEqual(clientFd, 0)
-        defer { Darwin.close(clientFd) }
-        let serverFd = d435_unix_accept_verified(listenFd, sockPath)
-        XCTAssertGreaterThanOrEqual(serverFd, 0)
-        defer { Darwin.close(serverFd) }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: sockPath))
-
-        var pod = D435FormatPod(
-            magic: D435_POD_MAGIC,
-            mount_id: D435_MOUNT_VIDEO_RGB.rawValue,
-            pixel_format: 0x5247_4238,
-            width: 1280, height: 720, stride_bytes: 3840,
-            fps_num: 30, fps_den: 1, pool_slot_count: 4,
-            transport_kind: D435_TRANSPORT_SCM_RIGHTS_SHM.rawValue,
-            depth_scale_m: 0.001, fx: 900, fy: 900, ppx: 640, ppy: 360, reserved: 0
-        )
-        XCTAssertEqual(d435_send_fd_with_pod(serverFd, shmFd, &pod, UInt64(mappedBytes)), 0)
-
-        var recvFd: Int32 = -1
-        var recvPod = D435FormatPod()
-        var recvBytes: UInt64 = 0
-        XCTAssertEqual(d435_recv_fd_with_pod(clientFd, &recvFd, &recvPod, &recvBytes), 0)
-        XCTAssertGreaterThanOrEqual(recvFd, 0)
-        XCTAssertEqual(recvPod.width, 1280)
-        XCTAssertEqual(recvBytes, UInt64(mappedBytes))
-        let remapped = try XCTUnwrap(d435_shm_map_fd(recvFd, Int(recvBytes)))
-        XCTAssertEqual(remapped.load(as: UInt32.self), D435_RING_MAGIC)
-        d435_shm_unmap(remapped, Int(recvBytes))
-        Darwin.close(recvFd)
+        let client = d435_open(path, 8, false, geteuid())
+        defer { if let client { d435_close(client) } }
+        XCTAssertNil(client)
+        XCTAssertTrue(files.fileExists(atPath: path))
+        XCTAssertTrue(d435_connected(producer))
+        XCTAssertTrue(d435_stopped(producer))
     }
 
-    func testD435IOSurfaceMachPortRoundTrip() throws {
-        let surface = try XCTUnwrap(D435IOSurfacePool.createSurface(width: 64, height: 64))
-        IOSurfaceLock(surface, [], nil)
-        IOSurfaceGetBaseAddress(surface).storeBytes(of: UInt32(0x1234_5678), as: UInt32.self)
-        IOSurfaceUnlock(surface, [], nil)
-
-        let ok = D435IOSurfacePool.exportAndLookup(surface) { imported in
-            IOSurfaceLock(imported, .readOnly, nil)
-            let val = IOSurfaceGetBaseAddress(imported).load(as: UInt32.self)
-            IOSurfaceUnlock(imported, .readOnly, nil)
-            XCTAssertEqual(val, 0x1234_5678)
-        }
-        XCTAssertTrue(ok)
+    private static func ringPath() -> String {
+        repoRoot.appendingPathComponent(".build/d435-\(UUID().uuidString).ring").path
     }
 
-    private static func makeVisionProcessor(detector: FaceLandmarkDetecting) -> D435VisionGraphProcessor {
+    private static func writeFrame(_ ring: D435FrameRing, gray: UInt8, timeMs: Int) throws {
+        let w = 1280, h = 720
+        let image = [UInt8](repeating: gray, count: (w * 3 + 16) * h)
+        var depth = [UInt16](repeating: 450, count: (w + 8) * h)
+        depth.replaceSubrange(0..<(w + 8) * 64, with: repeatElement(0, count: (w + 8) * 64))
+        try image.withUnsafeBufferPointer { rgb in
+            try depth.withUnsafeBufferPointer { z in
+                let color = try XCTUnwrap(rgb.baseAddress)
+                try ring.write(RawRgbdFrame(
+                    rgbData: color, rgbStride: w * 3 + 16, z16Data: z.baseAddress, z16StrideBytes: (w + 8) * 2,
+                    width: w, height: h, depthScale: 0.001,
+                    detectionRgbaData: color, detectionRgbaBytes: 0, foregroundRatio: 0,
+                    intrinsics: CameraIntrinsics(fx: 900, fy: 900, ppx: 640, ppy: 360, width: w, height: h),
+                    hostMonotonicNs: 1_000_000_000 + UInt64(timeMs) * 1_000_000,
+                    colorTimestampMs: Double(timeMs), colorTimestampDomain: .hardwareClock,
+                    depthTimestampMs: Double(timeMs), depthTimestampDomain: .hardwareClock,
+                    timestampDomainMismatch: false, emitterEnabled: true, slabGatingEnabled: false, imu: nil
+                ))
+            }
+        }
+    }
+
+    func testD435RunsSlabGatingAndPacedTrackingOnTheClient() throws {
+        final class Detector: FaceLandmarkDetecting {
+            var points = [
+                LandmarkPoint(x: 0.46, y: 0.65), LandmarkPoint(x: 0.54, y: 0.65), LandmarkPoint(x: 0.5, y: 0.5)
+            ]
+            func detect(rgbaData: [UInt8], width: Int, height: Int, timestampMs: Int) throws -> FaceDetectionOutput {
+                XCTAssertEqual(rgbaData.first, 0)
+                XCTAssertGreaterThan(rgbaData[width * height * 2], 0)
+                return FaceDetectionOutput(landmarks: points)
+            }
+        }
+        let path = Self.ringPath()
+        let producer = try D435FrameRing(path: path, producer: true)
+        let source = try D435FrameRing.Reader(path: path)
+        let detector = Detector()
+        let face = TrackedFace(detector)
         var config = AvsrPipelineConfig()
-        config.targetOutputFps = 25.0
         config.poseGatePolicy = .annotateOnly
-        return D435VisionGraphProcessor(config: config, detector: detector)
-    }
+        let pipeline = AvsrMouthPipeline(config: config, source: source, detector: face)
+        try Self.writeFrame(producer, gray: 90, timeMs: 0)
+        XCTAssertNil(try pipeline.step(timeoutMs: 0))
+        d435_pause(source.ring.handle, false)
+        XCTAssertNil(try pipeline.step(timeoutMs: 0))
+        try Self.writeFrame(producer, gray: 120, timeMs: 0)
+        let first = try XCTUnwrap(pipeline.step(timeoutMs: 0, captureDiagnostics: true))
+        XCTAssertEqual(first.rawFrame.hostMonotonicNs, 1_000_000_000)
+        XCTAssertTrue(first.rawFrame.slabGatingEnabled)
+        XCTAssertEqual(first.step.emittedFrame?.tensor88x88.count, 88 * 88)
+        XCTAssertEqual(first.step.emittedFrame?.warpMode, .homography3D)
+        XCTAssertEqual(first.step.emittedFrame?.roi96x96Gray.first, 120)
+        XCTAssertEqual(first.step.diagnostics?.hasQuad3d, true)
 
-    private static func processFrame(
-        _ processor: D435VisionGraphProcessor, rgb: [UInt8], z16: [UInt16], intrinsics: CameraIntrinsics,
-        timeMs: UInt64 = 0, baseNs: UInt64 = 1_000_000_000, mounts: UInt32 = D435MountURI.defaultAVSRMask
-    ) throws -> D435VisionGraphOutput? {
-        try processor.process(
-            rgb: rgb, width: intrinsics.width, height: intrinsics.height, rgbStride: intrinsics.width * 3,
-            z16: z16, z16StrideBytes: intrinsics.width * 2, depthScale: 0.001,
-            intrinsics: intrinsics, hostUptimeNs: baseNs + timeMs * 1_000_000,
-            colorTimestampMs: Double(timeMs), depthTimestampMs: Double(timeMs),
-            colorDomain: .hardwareClock, depthDomain: .hardwareClock,
-            emitterEnabled: true, activeMountMask: mounts
-        )
-    }
-
-    private static func processHDFrame(
-        _ processor: D435VisionGraphProcessor, gray: UInt8, timeMs: UInt64, baseNs: UInt64
-    ) throws {
-        let intrinsics = CameraIntrinsics(fx: 900, fy: 900, ppx: 640, ppy: 360, width: 1280, height: 720)
-        let pixels = intrinsics.width * intrinsics.height
-        let rgb = [UInt8](repeating: gray, count: pixels * 3)
-        let z16 = [UInt16](repeating: 450, count: pixels)
-        _ = try processFrame(processor, rgb: rgb, z16: z16, intrinsics: intrinsics, timeMs: timeMs, baseNs: baseNs)
+        detector.points = []
+        try Self.writeFrame(producer, gray: 75, timeMs: 40)
+        let held = try XCTUnwrap(pipeline.step(timeoutMs: 0))
+        XCTAssertEqual(held.step.emittedFrame?.roi96x96Gray.first, 75)
+        XCTAssertNil(held.step.diagnostics)
+        XCTAssertEqual(face.missed, 1)
+        for ms in 2...13 {
+            let next = try face.detect(rgbaData: [0, 0, 1, 255], width: 1, height: 1, timestampMs: ms * 40)
+            XCTAssertEqual(next.landmarks.isEmpty, ms == 13)
+        }
+        d435_stop(producer.handle)
+        XCTAssertThrowsError(try source.grabFrame(timeoutMs: 0))
     }
 
     private func checkOnVisionWorker(_ check: @escaping @Sendable () throws -> Void) {
@@ -439,94 +364,6 @@ final class LivePipelineTests: XCTestCase {
         wait(for: [done], timeout: 30)
     }
 
-    func testD435VisionGraphNodes1To4SyntheticRgbdAndLazyMounts() {
-        checkOnVisionWorker { try Self.checkSyntheticVisionGraph() }
-    }
-
-    private static func checkSyntheticVisionGraph() throws {
-        final class FakeDetector: FaceLandmarkDetecting {
-            var nextLandmarks: [LandmarkPoint] = []
-            func detect(rgbaData: [UInt8], width: Int, height: Int, timestampMs: Int) throws -> FaceDetectionOutput {
-                let bs = (0..<52).map { BlendshapeScore(name: "bs\($0)", score: $0 == 25 ? 0.6 : 0.05) }
-                return FaceDetectionOutput(landmarks: nextLandmarks, blendshapes: bs)
-            }
-        }
-
-        let w = 320, h = 240
-        var rgb = [UInt8](repeating: 0, count: w * h * 3)
-        for y in 0..<h {
-            for x in 0..<w {
-                let idx = (y * w + x) * 3
-                let stripe: UInt8 = ((x + y) & 4) == 0 ? 180 : 60
-                rgb[idx] = stripe; rgb[idx + 1] = stripe; rgb[idx + 2] = stripe
-            }
-        }
-        var z16 = [UInt16](repeating: 450, count: w * h) // 0.450 m planar face
-        z16[160 * w + 160] = 470 // slightly recessed oral cavity center
-        z16[10 * w + 10] = 0 // depth hole
-
-        var landmarks = Array(repeating: LandmarkPoint(x: 0.5, y: 0.5, z: 0), count: 478)
-        let outerRing = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146]
-        for (i, idx) in outerRing.enumerated() {
-            let theta = 2.0 * Double.pi * Double(i) / Double(outerRing.count)
-            landmarks[idx] = LandmarkPoint(x: Float(0.5 + 0.09 * cos(theta)), y: Float(0.65 + 0.04 * sin(theta)), z: 0)
-        }
-        let innerRing = [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95]
-        for (i, idx) in innerRing.enumerated() {
-            let theta = 2.0 * Double.pi * Double(i) / Double(innerRing.count)
-            landmarks[idx] = LandmarkPoint(x: Float(0.5 + 0.05 * cos(theta)), y: Float(0.65 + 0.02 * sin(theta)), z: 0)
-        }
-        landmarks[13] = LandmarkPoint(x: 0.5, y: 0.63, z: 0)
-        landmarks[14] = LandmarkPoint(x: 0.5, y: 0.67, z: 0)
-        landmarks[61] = LandmarkPoint(x: 0.41, y: 0.65, z: 0)
-        landmarks[291] = LandmarkPoint(x: 0.59, y: 0.65, z: 0)
-        landmarks[4] = LandmarkPoint(x: 0.5, y: 0.5, z: -0.02)
-        for idx in [50, 280, 205, 425] {
-            landmarks[idx] = LandmarkPoint(x: idx % 2 == 0 ? 0.36 : 0.64, y: 0.56, z: 0)
-        }
-
-        let detector = FakeDetector()
-        detector.nextLandmarks = landmarks
-        let processor = makeVisionProcessor(detector: detector)
-        let intr = CameraIntrinsics(fx: 320, fy: 320, ppx: 160, ppy: 120, width: w, height: h)
-
-        XCTAssertNil(try Self.processFrame(processor, rgb: rgb, z16: z16, intrinsics: intr, mounts: 0))
-
-        let out1 = try XCTUnwrap(Self.processFrame(processor, rgb: rgb, z16: z16, intrinsics: intr))
-        XCTAssertTrue(out1.hasRoi)
-        XCTAssertTrue(out1.hasEmittedMouthRoi88)
-        XCTAssertNotNil(out1.emittedTensor88x88)
-        XCTAssertNil(out1.previewImage) // video/rgb mount not subscribed -> zero preview work
-        XCTAssertTrue(out1.hasLandmarks3D)
-        XCTAssertGreaterThan(out1.lipAperture3DM, 0.005)
-        XCTAssertGreaterThan(out1.lipWidth3DM, 0.02)
-        XCTAssertNotNil(out1.facePose3D)
-        XCTAssertTrue(out1.hasLipMask)
-
-        // Brief tracking loss holds previous 3D quad instead of dropping to blank neutral gray.
-        detector.nextLandmarks = []
-        let heldOut = try XCTUnwrap(Self.processFrame(processor, rgb: rgb, z16: z16, intrinsics: intr, timeMs: 50))
-        XCTAssertTrue(heldOut.hasRoi)
-        XCTAssertTrue(heldOut.heldFromPreviousQuad)
-        XCTAssertTrue(heldOut.hasEmittedMouthRoi88)
-
-        try processHDFrame(processor, gray: 120, timeMs: 100, baseNs: 1_000_000_000)
-    }
-
-    func testNeuralEngineBlendshapesKeepMediaPipeOrder() throws {
-        let url = Self.repoRoot.appendingPathComponent("models/face_blendshapes.aimodel")
-        guard #available(macOS 27, *), FileManager.default.fileExists(atPath: url.path) else {
-            throw XCTSkip("Requires macOS 27 and compiled face models")
-        }
-        let expressions = try FaceExpressions(url: url)
-        let points = (0..<478).map { LandmarkPoint(x: Float($0 % 20) / 20, y: Float($0 / 20) / 24) }
-        let scores = try expressions.predict(points, width: 820, height: 1024)
-        XCTAssertEqual(scores.count, 52)
-        XCTAssertEqual(scores.first?.name, "_neutral")
-        XCTAssertEqual(scores.last?.name, "noseSneerRight")
-        XCTAssertTrue(scores.allSatisfy { (0...1).contains($0.score) })
-    }
-
     func testAcceleratedFaceLandmarkerUsesANEAndRuns1280x720On512KBQueue() throws {
         let modelURL = Self.repoRoot.appendingPathComponent("models/face_landmarker_ane.task")
         guard FileManager.default.fileExists(atPath: modelURL.path) else {
@@ -536,27 +373,44 @@ final class LivePipelineTests: XCTestCase {
         checkOnVisionWorker {
             let detector = try AcceleratedFaceLandmarkDetector(modelPath: modelURL.path)
             XCTAssertEqual(detector.activeDelegate, .npu)
-            let processor = Self.makeVisionProcessor(detector: detector)
-            try Self.processHDFrame(processor, gray: 110, timeMs: 0, baseNs: 2_000_000_000)
-            let timings = try XCTUnwrap(processor.trackerTimings)
+            let path = Self.ringPath()
+            let producer = try D435FrameRing(path: path, producer: true)
+            let source = try D435FrameRing.Reader(path: path)
+            d435_pause(source.ring.handle, false)
+            let pipeline = AvsrMouthPipeline(source: source, detector: detector)
+            try Self.writeFrame(producer, gray: 110, timeMs: 0)
+            XCTAssertNotNil(try pipeline.step(timeoutMs: 0))
+            let timings = detector.timings
             XCTAssertGreaterThan(try XCTUnwrap(timings.takeMeanMilliseconds()), 0)
             XCTAssertNil(timings.takeMeanMilliseconds())
         }
     }
 
-    func testAudioResamplerFlushAndConditionerClickSuppressionAndWhisperRegime() throws {
-        let format = try XCTUnwrap(AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false
-        ))
-        let resampler = try AudioResampler(inputFormat: format)
-        let buf = try makeBuffer(format: format, frames: 2048) { _, i in
-            Float(0.2 * sin(2.0 * Double.pi * 440.0 * Double(i) / 48_000.0))
-        }
-        let converted = try resampler.convert(buf)
-        let flushed = resampler.flush()
-        XCTAssertGreaterThan(converted.count, 500)
-        XCTAssertTrue(flushed.allSatisfy(\.isFinite))
+    func testLiveCaptureUsesSampleTimestampsAndCapsAtThirtySeconds() {
+        let capture = LiveAudioCapture()
+        capture.receive([1], at: 100)
+        capture.beginUtterance(atNs: 500)
+        capture.receive([0.1, -0.1], at: 1_000)
+        let first = capture.snapshot()
+        XCTAssertEqual(first.samples, [0.1, -0.1])
+        XCTAssertEqual(first.startNs, 1_000)
+        XCTAssertEqual(first.endNs, 126_000)
+        capture.receive(Array(repeating: 0.01, count: LiveAudioCapture.maxSamples), at: first.endNs)
+        let full = capture.snapshot()
+        XCTAssertEqual(full.samples.count, LiveAudioCapture.maxSamples)
+        XCTAssertEqual(full.endNs - full.startNs, 30_000_000_000)
+        capture.stop()
+        XCTAssertTrue(capture.snapshot().samples.isEmpty)
+    }
 
+    func testInactiveDefaultMicIsSkippedUnlessExplicitlySelected() {
+        let muted = AudioInputDevice(id: "muted", name: "Capture Inactive", channels: 2, isDefault: true)
+        let mic = AudioInputDevice(id: "mic", name: "Microphone", channels: 1, isDefault: false)
+        XCTAssertEqual(LiveAudioCapture.preferredDevice(in: [muted, mic], selectedID: ""), mic)
+        XCTAssertEqual(LiveAudioCapture.preferredDevice(in: [muted, mic], selectedID: muted.id), muted)
+    }
+
+    func testConditionerClickSuppressionAndOfflineWhisperRegime() throws {
         // Soft voiced harmonic wave (F0 = 150 Hz) + loud bipolar mechanical PTT click on leading edge.
         let n = 16_000
         var withClick = (0..<n).map { i -> Float in
@@ -571,12 +425,11 @@ final class LivePipelineTests: XCTestCase {
         )
         let (cleanMel, cleanFrames) = AudioPreprocessor.shared.logMelSpectrogramArray(audio: conditioned.samples)
 
-        XCTAssertTrue(conditioned.diagnostics.clickSuppressed)
-        XCTAssertLessThan(conditioned.diagnostics.postConditionCrestFactor, conditioned.diagnostics.boundaryCrestFactor)
-        XCTAssertEqual(conditioned.diagnostics.regime, .voiced)
-        XCTAssertGreaterThan(conditioned.diagnostics.hnrDb, 4.5)
-        let f0 = try XCTUnwrap(conditioned.diagnostics.estimatedF0Hz)
-        XCTAssertEqual(f0, 150.0, accuracy: 15.0)
+        XCTAssertLessThan(conditioned.diagnostics.peak, 0.01)
+        let voiced = AudioConditioner.analyzeSpeech(samples: conditioned.samples)
+        XCTAssertEqual(voiced.regime, .voiced)
+        XCTAssertGreaterThan(voiced.hnrDb, 4.5)
+        XCTAssertEqual(AudioConditioner.analyzeSpeech(samples: []).regime, .silent)
         // Suppressing the click prevents globalMax inflation and preserves interior speech dynamic range.
         let rawGlobalMax = try XCTUnwrap(rawMel.max())
         let cleanGlobalMax = try XCTUnwrap(cleanMel.max())
@@ -595,7 +448,7 @@ final class LivePipelineTests: XCTestCase {
             rng = rng &* 1_664_525 &+ 1_013_904_223
             return 0.02 * (2.0 * Float(rng) / Float(UInt32.max) - 1.0)
         }
-        let whisperDiag = AudioConditioner.analyze(samples: whisperNoise)
+        let whisperDiag = AudioConditioner.analyzeSpeech(samples: whisperNoise)
         XCTAssertEqual(whisperDiag.regime, .whispered)
         XCTAssertLessThanOrEqual(whisperDiag.hnrDb, 4.5)
     }
@@ -631,6 +484,25 @@ final class LivePipelineTests: XCTestCase {
         )
         let model = MWhisperFlamingoModel(config: tinyConfig)
         return try MWhisperFlamingoEngine(model: model, tokenizer: WhisperTokenizer())
+    }
+
+    func testRejectedModelRestoresIdleWithOriginalFlamingo() throws {
+        let config = LiveSessionConfig(weightsURL: Self.repoRoot, mode: .asr, includePreviewImage: false)
+        let original = try makeTinyEngine()
+        let session = try LiveSessionController(engine: original, config: config)
+        let invalid = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).safetensors")
+        defer { try? FileManager.default.removeItem(at: invalid) }
+        try MLX.save(arrays: ["unrelated": MLXArray(1)], url: invalid)
+        let finished = expectation(description: "Rejected incomplete weights")
+        session.switchModel(weightsURL: invalid) { result in
+            if case .success = result { XCTFail("Accepted invalid weights") }
+            finished.fulfill()
+        }
+        wait(for: [finished], timeout: 5)
+        XCTAssertEqual(session.state, .idle)
+        XCTAssertEqual(session.config.weightsURL, config.weightsURL)
+        guard case let .flamingo(active) = session.engine else { return XCTFail("Lost original model") }
+        XCTAssertTrue(active === original)
     }
 
     func testSessionCallbackCanReadStateAndUnsubscribe() throws {
@@ -746,9 +618,9 @@ final class LivePipelineTests: XCTestCase {
         // explicitDir takes priority and deduplicates against weightsURL parent directory.
         let modelA = dirA.appendingPathComponent("alpha.safetensors")
         let modelB = dirB.appendingPathComponent("beta.safetensors")
-        try SafetensorsWriter.write(tensors: [], to: modelA)
+        try MLX.save(arrays: ["x": MLXArray(1)], url: modelA)
         let usr = dirA.appendingPathComponent("aaa.safetensors")
-        try SafetensorsWriter.write(tensors: [], metadata: ["architecture": USR2Variant.basePlus.rawValue], to: usr)
+        try MLX.save(arrays: ["x": MLXArray(1)], metadata: ["architecture": USR2Variant.basePlus.rawValue], url: usr)
         XCTAssertEqual(try USR2Engine.variant(at: usr), .basePlus)
         XCTAssertNil(try USR2Engine.variant(at: modelA))
         try Data().write(to: modelB)
@@ -819,13 +691,14 @@ final class LivePipelineTests: XCTestCase {
     func testModeSelectionPrefersBasePlusAndRemembersHuge() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let base = directory.appendingPathComponent(USR2Variant.basePlus.filename)
         let huge = directory.appendingPathComponent("renamed.safetensors")
         let flamingo = directory.appendingPathComponent("small.safetensors")
         for (url, variant) in [(base, USR2Variant.basePlus), (huge, .huge)] {
-            try SafetensorsWriter.write(tensors: [], metadata: ["architecture": variant.rawValue], to: url)
+            try MLX.save(arrays: ["x": MLXArray(1)], metadata: ["architecture": variant.rawValue], url: url)
         }
-        try SafetensorsWriter.write(tensors: [], to: flamingo)
+        try MLX.save(arrays: ["x": MLXArray(1)], url: flamingo)
         let models = [huge, flamingo, base]
         XCTAssertEqual(ModelPaths.preferredWeights(for: .vsr, in: models), base)
         XCTAssertEqual(ModelPaths.preferredWeights(for: .vsr, in: models, previous: huge), huge)
@@ -842,19 +715,6 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertTrue(USR2Engine.hasChangingFrames(changing))
     }
 
-    func testUSR2InfersVariantFromWeights() throws {
-        for size in USR2Variant.allCases {
-            let inferred = try USR2Variant.infer(from: [
-                "encoder.linear_v.weight": [size.width, 512],
-                "encoder.encoders.0.self_attn.pos_bias_u": [size.heads, size.width / size.heads],
-                "decoder.out_layer_v.weight": [1049, size.width]
-            ])
-            XCTAssertEqual(inferred, size)
-        }
-        XCTAssertThrowsError(try USR2Variant.infer(from: ["encoder.linear_v.weight": [768, 512]]))
-        XCTAssertEqual(ModelCatalog.entry(named: "usr2-huge")?.safetensorsFilename, USR2Variant.huge.filename)
-    }
-
     func testUSR2RelativePositionShift() {
         let input = MLXArray((0..<15).map { Float($0) }).reshaped(1, 1, 3, 5)
         let output = RelativeAttention.shift(input)
@@ -862,17 +722,8 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertEqual(output.asArray(Float.self), [2, 3, 4, 6, 7, 8, 10, 11, 12])
     }
 
-    func testUSR2SelectsOnlyTheVisualStudent() {
-        let prefix = "_orig_mod.model.backbone."
-        XCTAssertEqual(USR2Model.visualKey(prefix + "decoder.decoders.0.src_attn.linear_k.bias"),
-                       "decoder.decoders.0.src_attn.key.bias")
-        XCTAssertEqual(USR2Model.visualKey(prefix + "encoder.linear_v.weight"), "encoder.linear_v.weight")
-        XCTAssertNil(USR2Model.visualKey(prefix + "encoder.linear_av.weight"))
-        XCTAssertNil(USR2Model.visualKey(prefix + "encoder.frontend_a.trunk.conv1.weight"))
-        XCTAssertNil(USR2Model.visualKey("_orig_mod.model.target_backbone.encoder.linear_v.weight"))
-    }
-
-    func testModelCatalogAndDownloaderOfflineBehavior() throws {
+    func testModelCatalogAndDownloaderOfflineBehavior() async throws {
+        XCTAssertEqual(ModelCatalog.entry(named: "usr2-huge")?.safetensorsFilename, USR2Variant.huge.filename)
         // Lookup by id, alias, and filenames.
         let small = try XCTUnwrap(ModelCatalog.entry(named: "small"))
         XCTAssertEqual(ModelCatalog.entry(named: "large")?.id, "large-v2")
@@ -889,7 +740,7 @@ final class LivePipelineTests: XCTestCase {
         let stURL = tempDir.appendingPathComponent(try XCTUnwrap(small.safetensorsFilename))
         try Data([1, 2, 3, 4]).write(to: stURL)
         var gotAlreadyInstalled = false
-        let returnedExisting = try ModelDownloader.download(small, to: tempDir, convertToFP16: true) { event in
+        let returnedExisting = try await ModelDownloader.download(small, to: tempDir, convertToFP16: true) { event in
             if case .alreadyInstalled(let entry, let url) = event {
                 gotAlreadyInstalled = (entry.id == "small" && url.standardizedFileURL == stURL.standardizedFileURL)
             }
@@ -911,7 +762,7 @@ final class LivePipelineTests: XCTestCase {
         let payload = Data([10, 20, 30, 40, 50, 60, 70, 80])
         let partURL = partsDir.appendingPathComponent("synthetic.task.part")
         try payload.write(to: partURL)
-        let promotedURL = try ModelDownloader.download(syntheticEntry, to: tempDir, convertToFP16: false)
+        let promotedURL = try await ModelDownloader.download(syntheticEntry, to: tempDir, convertToFP16: false)
         XCTAssertEqual(promotedURL.standardizedFileURL, tempDir.appendingPathComponent("synthetic.task").standardizedFileURL)
         XCTAssertEqual(try Data(contentsOf: promotedURL), payload)
         XCTAssertFalse(fm.fileExists(atPath: partURL.path))
@@ -920,7 +771,7 @@ final class LivePipelineTests: XCTestCase {
     func testANEAudioEncoderCanRetryAfterFailure() {
         let encoder = ANEAudioEncoder(bucketSizes: [1]) { _, mel, _, _, _, _ in
             guard mel[0] != 0 else { throw CancellationError() }
-            return ([Float(mel[0])], 1)
+            return ([mel[0]], 1)
         }
         XCTAssertThrowsError(try encoder.encode(mel: MLXArray.zeros([1, 1, 1]), nAudioCtx: 1))
 
@@ -983,15 +834,14 @@ final class LivePipelineTests: XCTestCase {
         }
 
         func writeFixture(_ model: Module, prefix: String = "", metadata: [String: String], to url: URL) throws {
-            var records: [SafetensorsWriter.TensorRecord] = []
+            var arrays: [String: MLXArray] = [:]
             let parameters = model.parameters().flattened().sorted { $0.0 < $1.0 }
             for (key, tensor) in parameters where key.hasPrefix(prefix) {
                 let range = fixtureRange(for: key, shape: tensor.shape)
                 let values = (0..<tensor.size).map { _ in nextUniform(range.lowerBound, range.upperBound) }
-                let data = values.withUnsafeBufferPointer { Data(buffer: $0) }
-                records.append(.init(name: key, dtype: "F32", shape: tensor.shape, data: data))
+                arrays[key] = MLXArray(values, tensor.shape)
             }
-            try SafetensorsWriter.write(tensors: records, metadata: metadata, to: url)
+            try MLX.save(arrays: arrays, metadata: metadata, url: url)
         }
 
         let tinyConfig = WhisperFlamingoConfig(
@@ -1014,15 +864,15 @@ final class LivePipelineTests: XCTestCase {
         let scriptPath = Self.repoRoot.appendingPathComponent("scripts/compile_ane.py").path
         func runCompile(_ args: [String]) throws {
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/uv")
+            proc.executableURL = try XCTUnwrap(ANECompilerBridge.findUVExecutable())
             proc.arguments = ["run", "--offline", "--script", scriptPath] + args
             let errPipe = Pipe()
             proc.standardError = errPipe
             proc.standardOutput = FileHandle.nullDevice
             try proc.run()
+            let msg = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             proc.waitUntilExit()
             if proc.terminationStatus != 0 {
-                let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
                 XCTFail("compile_ane.py failed (\(proc.terminationStatus)): \(msg)")
             }
         }
@@ -1056,7 +906,7 @@ final class LivePipelineTests: XCTestCase {
         let stripped = Dictionary(uniqueKeysWithValues: usr2Arrays.map { key, value in
             (String(key.dropFirst(usr2Prefix.count)), value)
         })
-        let report = try WeightLoader.applyWeights(stripped, into: mlxUsr2Res, from: usr2URL)
+        let report = try WeightLoader.applyWeights(stripped, into: mlxUsr2Res)
         XCTAssertEqual(report.tensorCount, usr2Arrays.count)
         let mlxSwishOut = mlxUsr2Res(videoTensor)
         eval(mlxSwishOut)
@@ -1100,14 +950,37 @@ final class LivePipelineTests: XCTestCase {
             XCTAssertLessThan(audioParity.maxAbsDiff, 0.03, "ANEAudioEncoder L=\(melLen) maxAbsDiff=\(audioParity.maxAbsDiff)")
         }
 
-        // 5. End-to-end MWhisperFlamingoEngine loads both ANE sidecars and matches MLX-only greedy tokens.
-        let tokenizer = try WhisperTokenizer()
-        let aneEngine = try MWhisperFlamingoEngine(weightsURL: flamingoURL, config: tinyConfig, tokenizer: tokenizer)
+        let mlxEngine = try MWhisperFlamingoEngine(model: flamingoLoaded.model, tokenizer: WhisperTokenizer())
+        let session = try LiveSessionController(
+            engine: makeTinyEngine(),
+            config: LiveSessionConfig(weightsURL: tempDir, language: "pl", mode: .asr, includePreviewImage: false)
+        )
+        let audio = (0..<5_760).map { i in 0.1 * sinf(Float(i) * 0.05) }
+        do {
+            ANEEncoders.liveQueue.suspend()
+            defer { ANEEncoders.liveQueue.resume() }
+            let ready = expectation(description: "Second Flamingo is ready before ANE specialization")
+            session.switchModel(weightsURL: flamingoURL) { result in
+                if case let .failure(error) = result { XCTFail("Switch failed: \(error)") }
+                ready.fulfill()
+            }
+            wait(for: [ready], timeout: 10)
+            XCTAssertEqual(session.state, .idle)
+            XCTAssertEqual(session.config.weightsURL, flamingoURL)
+            XCTAssertEqual(session.config.language, "pl")
+            XCTAssertEqual(session.config.mode, .asr)
+            guard case let .flamingo(active) = session.engine else { return XCTFail("Missing Flamingo") }
+            XCTAssertNil(active.aneAudioEncoder)
+            XCTAssertNil(active.aneResEncoder)
+            let result = try active.decode(
+                audioSamples16k: audio, normalizedVideoFrames88x88: frames9, options: DecodeOptions(maxNewTokens: 4)
+            )
+            XCTAssertEqual(result.videoFrames, 9)
+        }
+        ANEEncoders.liveQueue.sync {}
+        guard case let .flamingo(aneEngine) = session.engine else { return XCTFail("Missing Flamingo") }
         XCTAssertNotNil(aneEngine.aneResEncoder)
         XCTAssertNotNil(aneEngine.aneAudioEncoder)
-        let mlxEngine = MWhisperFlamingoEngine(model: flamingoLoaded.model, tokenizer: tokenizer)
-
-        let audio = (0..<5_760).map { i in 0.1 * sinf(Float(i) * 0.05) } // 0.36 s -> 9 video frames
         for mode in [DecodeMode.asr, DecodeMode.avsr] {
             let opts = DecodeOptions(language: "en", mode: mode, maxNewTokens: 4)
             let rAne = try aneEngine.decode(audioSamples16k: audio, normalizedVideoFrames88x88: frames9, options: opts)

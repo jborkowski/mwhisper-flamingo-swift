@@ -102,7 +102,6 @@ public final class LiveSessionController: @unchecked Sendable {
 
     @LockedCallback public var onStateChange: (@Sendable (LiveSessionState) -> Void)?
     @LockedCallback public var onVideoFrame: (@Sendable (LiveVideoFrame) -> Void)?
-    @LockedCallback public var onAudioLevel: (@Sendable (Float) -> Void)?
     @LockedCallback public var onAudioStats: (@Sendable (_ level: Float, _ rmsDb: Float) -> Void)?
     @LockedCallback public var onPartialResult: (@Sendable (DecodeResult) -> Void)?
     @LockedCallback public var onDecodeResult: (@Sendable (DecodeResult) -> Void)?
@@ -130,10 +129,8 @@ public final class LiveSessionController: @unchecked Sendable {
                     includePreviewImage: config.includePreviewImage
                 )
             }
-            if let sockPath = config.d435ControlSocketPath?.trimmingCharacters(in: .whitespacesAndNewlines), !sockPath.isEmpty {
-                let d435 = try LiveD435Capture(controlSocketPath: sockPath, includePreviewImage: config.includePreviewImage)
-                self.persistentD435Source = d435
-                currentSource = d435
+            if let path = config.d435ControlSocketPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+                currentSource = try LiveD435Capture(controlSocketPath: path, includePreviewImage: config.includePreviewImage)
             } else {
                 let query = config.cameraQuery?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
                 let wantsD435 = query.contains("d435") || query.contains("realsense")
@@ -152,9 +149,7 @@ public final class LiveSessionController: @unchecked Sendable {
             }
         }
 
-        self.audioCapture.onLevel = { [weak self] level in
-            self?.onAudioLevel?(level)
-        }
+        persistentD435Source = currentSource as? LiveD435Capture
         self.audioCapture.onAudioStats = { [weak self] level, rmsDb in
             self?.onAudioStats?(level, rmsDb)
         }
@@ -264,7 +259,10 @@ public final class LiveSessionController: @unchecked Sendable {
                     try cam.start()
                     newSource = cam
                 }
-                stateLock.withLock { self.currentSource = newSource }
+                stateLock.withLock {
+                    currentSource = newSource
+                    if let d435 = newSource as? LiveD435Capture { persistentD435Source = d435 }
+                }
                 self.attachANEPrecomputer(to: newSource)
                 self.setState(.idle)
                 completion(.success(newSource.selectedCameraName))
@@ -329,8 +327,7 @@ public final class LiveSessionController: @unchecked Sendable {
                     guard self.videoSource != nil else { throw RecognitionError.noVideo }
                     self.audioCapture.stop()
                 } else if self.engine.visualOnly {
-                    do { try self.audioCapture.start() }
-                    catch {
+                    do { try self.audioCapture.start() } catch {
                         self.audioCapture.stop()
                         throw error
                     }
@@ -489,10 +486,10 @@ public final class LiveSessionController: @unchecked Sendable {
             return
         }
         let visualOnly = currentEngine.visualOnly
-        let audioSnapshot = visualOnly ? [] : audioCapture.currentSamplesSnapshot()
         let bounds = visualOnly
-            ? (startNs: recordingStartNs, endNs: MonotonicClock.nowNs())
-            : audioCapture.currentUtteranceBoundsNs()
+            ? (samples: [], startNs: recordingStartNs, endNs: MonotonicClock.nowNs())
+            : audioCapture.snapshot()
+        let audioSnapshot = bounds.samples
         let targetFrames = visualOnly
             ? Self.videoFrameCount(from: bounds.startNs, to: bounds.endNs)
             : VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audioSnapshot.count)

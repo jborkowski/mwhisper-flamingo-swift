@@ -20,26 +20,32 @@ public enum RecognitionError: LocalizedError {
 public final class USR2Engine {
     public let variant: USR2Variant
     public let loadReport: WeightLoadReport
-    public let aneResEncoder: ANEResEncoder?
+    private let encoders: ANEEncoders
+    public var aneResEncoder: ANEResEncoder? { encoders.visual }
     private let model: USR2Model
     private let vocabulary: USR2Vocabulary
 
     public static func variant(at url: URL) throws -> USR2Variant? {
-        let metadata = try WeightLoader.readSafetensorsHeader(url: url).metadata
-        return metadata["architecture"].flatMap(USR2Variant.init(rawValue:))
+        try variant(in: MLX.loadArraysAndMetadata(url: url))
+    }
+
+    fileprivate static func variant(in checkpoint: WeightLoader.Checkpoint) -> USR2Variant? {
+        checkpoint.metadata["architecture"].flatMap(USR2Variant.init(rawValue:))
     }
 
     public convenience init(weightsURL: URL) throws {
-        guard let variant = try Self.variant(at: weightsURL) else { throw RecognitionError.requiresUSR }
-        try self.init(weightsURL: weightsURL, variant: variant)
+        try self.init(weightsURL: weightsURL, checkpoint: MLX.loadArraysAndMetadata(url: weightsURL))
     }
 
-    fileprivate init(weightsURL: URL, variant: USR2Variant) throws {
+    fileprivate init(weightsURL: URL, checkpoint: WeightLoader.Checkpoint, live: Bool = false) throws {
+        guard let variant = Self.variant(in: checkpoint) else {
+            throw RecognitionError.requiresUSR
+        }
         self.variant = variant
         model = USR2Model(variant)
         vocabulary = try USR2Vocabulary()
-        loadReport = try WeightLoader.applyWeights(MLX.loadArrays(url: weightsURL), into: model, from: weightsURL)
-        aneResEncoder = ANEResEncoder.loadOrCompile(for: weightsURL, resEncoderOnly: true)
+        loadReport = try WeightLoader.applyWeights(checkpoint.arrays, into: model)
+        encoders = ANEEncoders(for: weightsURL, visualOnly: true, live: live)
     }
 
     public func decode(videoURL: URL) throws -> DecodeResult {
@@ -61,7 +67,7 @@ public final class USR2Engine {
     public func decode(
         frames88x88: [[Float]],
         cache: LiveANEResEncoderCache? = nil,
-        shouldCancel: (() -> Bool)? = nil
+        shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> DecodeResult {
         guard !frames88x88.isEmpty else { throw RecognitionError.noVideo }
         let count = frames88x88.count
@@ -78,7 +84,7 @@ public final class USR2Engine {
         return try decode(VideoPreprocessor.makeVideoTensor(fromNormalizedFrames88x88: frames88x88), shouldCancel: shouldCancel)
     }
 
-    func decode(_ video: MLXArray?, shouldCancel: (() -> Bool)? = nil) throws -> DecodeResult {
+    func decode(_ video: MLXArray?, shouldCancel: (@Sendable () -> Bool)? = nil) throws -> DecodeResult {
         guard let video else { throw RecognitionError.noVideo }
         let count = video.dim(1)
         guard count <= LiveCameraCapture.maxFrames else { throw RecognitionError.tooLong }
@@ -101,7 +107,7 @@ public final class USR2Engine {
         memory: MLXArray,
         frameCount: Int,
         start: CFAbsoluteTime,
-        shouldCancel: (() -> Bool)?
+        shouldCancel: (@Sendable () -> Bool)?
     ) throws -> DecodeResult {
         let encoded = CFAbsoluteTimeGetCurrent()
         let tokens = try model.decode(memory, shouldCancel: shouldCancel)
@@ -124,10 +130,11 @@ public enum LiveRecognizer {
     case usr2(USR2Engine)
 
     public init(weightsURL: URL) throws {
-        if let variant = try USR2Engine.variant(at: weightsURL) {
-            self = .usr2(try USR2Engine(weightsURL: weightsURL, variant: variant))
+        let checkpoint: WeightLoader.Checkpoint = try MLX.loadArraysAndMetadata(url: weightsURL)
+        if USR2Engine.variant(in: checkpoint) != nil {
+            self = .usr2(try USR2Engine(weightsURL: weightsURL, checkpoint: checkpoint, live: true))
         } else {
-            self = .flamingo(try MWhisperFlamingoEngine(weightsURL: weightsURL))
+            self = .flamingo(try MWhisperFlamingoEngine(weightsURL: weightsURL, checkpoint: checkpoint, live: true))
         }
     }
 

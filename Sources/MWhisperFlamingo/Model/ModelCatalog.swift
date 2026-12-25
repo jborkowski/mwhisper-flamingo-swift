@@ -90,7 +90,7 @@ public enum ModelCatalog {
             sourceFilename: "face_landmarker.task",
             safetensorsFilename: nil,
             expectedBytes: 3_758_596
-        ),
+        )
     ]
 
     public static let allBundleIDs: [String] = ["small", "medium", "large-v2", "face-landmarker"]
@@ -206,7 +206,7 @@ public enum ModelDownloader {
         convertToFP16: Bool = true,
         removeSourcePt: Bool = false,
         onEvent: ((ModelDownloadEvent) -> Void)? = nil
-    ) throws -> URL {
+    ) async throws -> URL {
         let fm = FileManager.default
         let destDir = directory.standardizedFileURL
         let partsDir = destDir.appendingPathComponent(".dl_parts")
@@ -225,10 +225,8 @@ public enum ModelDownloader {
         let partURL = partsDir.appendingPathComponent("\(entry.sourceFilename).part")
 
         if !hasCompleteSource(entry, at: sourceURL) {
-            if entry.expectedBytes > 0, fileSize(at: partURL) == entry.expectedBytes {
-                try replaceFileAtomically(from: partURL, to: sourceURL, fm: fm)
-            } else {
-                try downloadFileWithResume(entry: entry, partURL: partURL, onEvent: onEvent)
+            if entry.expectedBytes <= 0 || fileSize(at: partURL) != entry.expectedBytes {
+                try await downloadFileWithResume(entry: entry, partURL: partURL, onEvent: onEvent)
                 let finalPartSize = fileSize(at: partURL) ?? 0
                 if finalPartSize <= 0 || (entry.expectedBytes > 0 && finalPartSize != entry.expectedBytes) {
                     throw ModelDownloaderError.incompleteDownload(
@@ -237,8 +235,8 @@ public enum ModelDownloader {
                         partURL: partURL
                     )
                 }
-                try replaceFileAtomically(from: partURL, to: sourceURL, fm: fm)
             }
+            try installFile(partURL, at: sourceURL)
         } else if entry.safetensorsFilename == nil {
             onEvent?(.alreadyInstalled(entry: entry, url: sourceURL))
             return sourceURL
@@ -247,12 +245,7 @@ public enum ModelDownloader {
         if convertToFP16, let stName = entry.safetensorsFilename {
             let outURL = destDir.appendingPathComponent(stName)
             onEvent?(.converting(entry: entry, inputURL: sourceURL, outputURL: outURL))
-            _ = try SafetensorsConverter.convert(.init(
-                inputURL: sourceURL,
-                outputURL: outURL,
-                manifestURL: nil,
-                fp16: true
-            ))
+            try SafetensorsConverter.convert(inputURL: sourceURL, outputURL: outURL, fp16: true)
             if removeSourcePt {
                 try? fm.removeItem(at: sourceURL)
             }
@@ -274,186 +267,68 @@ public enum ModelDownloader {
         return entry.expectedBytes <= 0 || size == entry.expectedBytes
     }
 
-    private static func replaceFileAtomically(from src: URL, to dst: URL, fm: FileManager) throws {
-        if fm.fileExists(atPath: dst.path) {
-            try fm.removeItem(at: dst)
+    static func installFile(_ file: URL, at destination: URL) throws {
+        if rename(file.path, destination.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        try fm.moveItem(at: src, to: dst)
     }
 
     private static func downloadFileWithResume(
-        entry: ModelCatalogEntry,
-        partURL: URL,
-        onEvent: ((ModelDownloadEvent) -> Void)?
-    ) throws {
-        var resumeOffset = fileSize(at: partURL) ?? 0
-        if entry.expectedBytes > 0 && resumeOffset > entry.expectedBytes {
-            try? FileManager.default.removeItem(at: partURL)
-            resumeOffset = 0
+        entry: ModelCatalogEntry, partURL: URL, onEvent: ((ModelDownloadEvent) -> Void)?
+    ) async throws {
+        let size = fileSize(at: partURL) ?? 0
+        let offset = entry.expectedBytes > 0 && size > entry.expectedBytes ? 0 : size
+        var request = URLRequest(url: entry.url, timeoutInterval: 120)
+        if offset > 0 {
+            request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
         }
 
-        var request = URLRequest(url: entry.url)
-        request.timeoutInterval = 120
-        if resumeOffset > 0 {
-            request.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range")
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard http.statusCode == 200 || http.statusCode == 206 else {
+            throw ModelDownloaderError.httpError(statusCode: http.statusCode, url: entry.url)
         }
-
-        let delegate = ResumableDownloadDelegate(
-            entry: entry,
-            partURL: partURL,
-            resumeOffset: resumeOffset,
-            onEvent: onEvent
-        )
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 120
-        config.timeoutIntervalForResource = 0
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-
-        session.dataTask(with: request).resume()
-        delegate.wait()
-
-        if let error = delegate.failure {
-            throw error
-        }
-    }
-}
-
-private final class ResumableDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let entry: ModelCatalogEntry
-    private let partURL: URL
-    private let initialOffset: Int64
-    private let onEvent: ((ModelDownloadEvent) -> Void)?
-    private let semaphore = DispatchSemaphore(value: 0)
-
-    private var fileHandle: FileHandle?
-    private var downloadedBytes: Int64 = 0
-    private var totalBytes: Int64 = 0
-    private var sessionStartBytes: Int64 = 0
-    private var startTime: CFAbsoluteTime = 0
-    private var lastEmitTime: CFAbsoluteTime = 0
-    private var receivedValidResponse = false
-    private var rangeSatisfiedAlready = false
-    var failure: Error?
-
-    init(
-        entry: ModelCatalogEntry,
-        partURL: URL,
-        resumeOffset: Int64,
-        onEvent: ((ModelDownloadEvent) -> Void)?
-    ) {
-        self.entry = entry
-        self.partURL = partURL
-        self.initialOffset = resumeOffset
-        self.totalBytes = entry.expectedBytes
-        self.onEvent = onEvent
-    }
-
-    func wait() {
-        semaphore.wait()
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        guard let http = response as? HTTPURLResponse else {
-            failure = ModelDownloaderError.networkError("Non-HTTP response for \(entry.url.absoluteString)")
-            completionHandler(.cancel)
-            return
-        }
-
-        let fm = FileManager.default
-        let status = http.statusCode
-
-        if status == 416 && entry.expectedBytes > 0 && initialOffset == entry.expectedBytes {
-            rangeSatisfiedAlready = true
-            downloadedBytes = initialOffset
-            totalBytes = entry.expectedBytes
-            completionHandler(.cancel)
-            return
-        }
-
-        guard status == 200 || status == 206 else {
-            failure = ModelDownloaderError.httpError(statusCode: status, url: entry.url)
-            completionHandler(.cancel)
-            return
-        }
-
         guard http.mimeType != "text/html" else {
-            failure = ModelDownloaderError.networkError("Download unavailable for \(entry.title). Check the host quota or place \(entry.sourceFilename) in the model folder.")
-            completionHandler(.cancel)
-            return
+            throw ModelDownloaderError.networkError(
+                "Download unavailable for \(entry.title). Check the host quota or place \(entry.sourceFilename) in the model folder."
+            )
         }
-
-        do {
-            let partExists = fm.fileExists(atPath: partURL.path)
-            let resuming = status == 206 && initialOffset > 0 && partExists
-            if !partExists {
-                fm.createFile(atPath: partURL.path, contents: nil)
-            }
-            let handle = try FileHandle(forWritingTo: partURL)
-            if resuming {
-                try handle.seekToEnd()
-            } else {
-                try handle.truncate(atOffset: 0)
-            }
-            fileHandle = handle
-            downloadedBytes = resuming ? initialOffset : 0
-            if http.expectedContentLength > 0 {
-                totalBytes = downloadedBytes + http.expectedContentLength
-            }
-            sessionStartBytes = downloadedBytes
-            startTime = CFAbsoluteTimeGetCurrent()
-            lastEmitTime = 0
-            receivedValidResponse = true
-            completionHandler(.allow)
-        } catch {
-            failure = ModelDownloaderError.ioError(error.localizedDescription)
-            completionHandler(.cancel)
+        if http.statusCode == 206, http.value(forHTTPHeaderField: "Content-Range")?.hasPrefix("bytes \(offset)-") != true {
+            throw ModelDownloaderError.networkError("Mismatched Content-Range for \(entry.title)")
         }
-    }
+        let start = http.statusCode == 206 ? offset : 0
+        if start == 0 { try Data().write(to: partURL) }
+        let file = try FileHandle(forWritingTo: partURL)
+        defer { try? file.close() }
+        try file.seek(toOffset: UInt64(start))
 
-    private func emitProgress(now: CFAbsoluteTime) {
-        let elapsed = max(1e-3, now - startTime)
-        let bps = Double(downloadedBytes - sessionStartBytes) / elapsed
-        onEvent?(.downloading(
-            entry: entry,
-            downloadedBytes: downloadedBytes,
-            totalBytes: totalBytes,
-            bytesPerSecond: max(0, bps)
-        ))
-    }
+        let length = http.expectedContentLength
+        let total = length > 0 ? start + length : entry.expectedBytes
+        let began = CFAbsoluteTimeGetCurrent()
+        var lastUpdate = 0.0
+        var written = start
+        var buffer = [UInt8]()
+        let chunkSize = 256 * 1024
+        buffer.reserveCapacity(chunkSize)
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard receivedValidResponse, failure == nil, let handle = fileHandle else { return }
-        do {
-            try handle.write(contentsOf: data)
-            downloadedBytes += Int64(data.count)
+        func flush(final: Bool) throws {
+            try file.write(contentsOf: buffer)
+            written += Int64(buffer.count)
+            buffer.removeAll(keepingCapacity: true)
             let now = CFAbsoluteTimeGetCurrent()
-            if lastEmitTime == 0 || (now - lastEmitTime) >= 0.2 {
-                lastEmitTime = now
-                emitProgress(now: now)
+            if final || now - lastUpdate >= 0.2 {
+                lastUpdate = now
+                onEvent?(.downloading(
+                    entry: entry, downloadedBytes: written, totalBytes: total,
+                    bytesPerSecond: Double(written - start) / max(now - began, 0.001)
+                ))
             }
-        } catch {
-            failure = ModelDownloaderError.ioError(error.localizedDescription)
-            dataTask.cancel()
         }
-    }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        try? fileHandle?.close()
-        fileHandle = nil
-
-        if rangeSatisfiedAlready {
-            failure = nil
-        } else if let error, failure == nil {
-            failure = ModelDownloaderError.networkError(error.localizedDescription)
-        } else if failure == nil && receivedValidResponse {
-            emitProgress(now: CFAbsoluteTimeGetCurrent())
+        for try await byte in bytes {
+            buffer.append(byte)
+            if buffer.count == chunkSize { try flush(final: false) }
         }
-        semaphore.signal()
+        try flush(final: true)
     }
 }

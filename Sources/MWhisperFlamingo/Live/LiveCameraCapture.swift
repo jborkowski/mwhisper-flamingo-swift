@@ -1,4 +1,5 @@
 import AVFoundation
+import AvsrMouthPipeline
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -137,12 +138,6 @@ public struct LiveVideoFrame: Sendable {
     public let poseSummary: String?
     public let poseOk: Bool?
     public let videoFPS: Double?
-    public let yawDeg: Float?
-    public let pitchDeg: Float?
-    public let noseDepthM: Float?
-    public let warpModeLabel: String?
-    public let blurOk: Bool?
-    public let lipApertureM: Float?
 
     public init(
         cameraImage: CGImage?,
@@ -152,13 +147,7 @@ public struct LiveVideoFrame: Sendable {
         quadOverlayPx: [(x: Double, y: Double)]? = nil,
         poseSummary: String? = nil,
         poseOk: Bool? = nil,
-        videoFPS: Double? = nil,
-        yawDeg: Float? = nil,
-        pitchDeg: Float? = nil,
-        noseDepthM: Float? = nil,
-        warpModeLabel: String? = nil,
-        blurOk: Bool? = nil,
-        lipApertureM: Float? = nil
+        videoFPS: Double? = nil
     ) {
         self.cameraImage = cameraImage
         self.crop = crop
@@ -168,12 +157,6 @@ public struct LiveVideoFrame: Sendable {
         self.poseSummary = poseSummary
         self.poseOk = poseOk
         self.videoFPS = videoFPS
-        self.yawDeg = yawDeg
-        self.pitchDeg = pitchDeg
-        self.noseDepthM = noseDepthM
-        self.warpModeLabel = warpModeLabel
-        self.blurOk = blurOk
-        self.lipApertureM = lipApertureM
     }
 }
 
@@ -209,22 +192,19 @@ public struct TimedMouthFrame: Sendable {
     public let poseOk: Bool
     public let is3DWarp: Bool
     public let blurOk: Bool
-    public let lipApertureM: Float
 
     public init(
         timestampNs: UInt64,
         normalized88x88: [Float],
         poseOk: Bool = true,
         is3DWarp: Bool = false,
-        blurOk: Bool = true,
-        lipApertureM: Float = 0
+        blurOk: Bool = true
     ) {
         self.timestampNs = timestampNs
         self.normalized88x88 = normalized88x88
         self.poseOk = poseOk
         self.is3DWarp = is3DWarp
         self.blurOk = blurOk
-        self.lipApertureM = lipApertureM
     }
 }
 
@@ -320,8 +300,7 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
         timestampNs: UInt64 = MonotonicClock.nowNs(),
         poseOk: Bool = true,
         is3DWarp: Bool = false,
-        blurOk: Bool = true,
-        lipApertureM: Float = 0
+        blurOk: Bool = true
     ) -> Int {
         var windowToEmit: [[Float]]?
         var callback: (([[Float]]) -> Void)?
@@ -332,8 +311,7 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
                 normalized88x88: frame,
                 poseOk: poseOk,
                 is3DWarp: is3DWarp,
-                blurOk: blurOk,
-                lipApertureM: lipApertureM
+                blurOk: blurOk
             )
             preRoll.append(entry)
             if preRoll.count > Self.preRollCapacity {
@@ -504,12 +482,11 @@ public final class LiveCameraCapture: NSObject, RecordingCaptureSource, AVCaptur
     public let includePreviewImage: Bool
     @LockedCallback public var onFrame: (@Sendable (LiveVideoFrame) -> Void)?
 
-    private var device: AVCaptureDevice
     private let candidateDevices: [AVCaptureDevice]
     private let session = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "mwhisper.live.video", qos: .userInitiated)
     private let mouthCropper = MouthCropper()
-    private var framePacer = FramePacer(targetFPS: VideoPreprocessor.defaultVideoFPS)
+    private var framePacer = FrameRatePacer(targetFps: VideoPreprocessor.defaultVideoFPS)
     public let recorder = UtteranceFrameRecorder()
     private let fps = RollingFPS()
     private var configured = false
@@ -518,7 +495,6 @@ public final class LiveCameraCapture: NSObject, RecordingCaptureSource, AVCaptur
         try Self.ensurePermission()
         let candidates = try Self.selectCameras(matching: cameraQuery)
         self.candidateDevices = candidates
-        self.device = candidates[0]
         self.selectedCameraID = candidates[0].uniqueID
         self.selectedCameraName = candidates[0].localizedName
         self.includePreviewImage = includePreviewImage
@@ -536,12 +512,8 @@ public final class LiveCameraCapture: NSObject, RecordingCaptureSource, AVCaptur
     }
 
     public static func discoverCameras() -> [AVCaptureDevice] {
-        var deviceTypes: [AVCaptureDevice.DeviceType] = [.builtInWideAngleCamera, .external]
-        if #available(macOS 14.0, *) {
-            deviceTypes.append(.continuityCamera)
-        }
-        return AVCaptureDevice.DiscoverySession(
-            deviceTypes: deviceTypes,
+        AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
             mediaType: .video,
             position: .unspecified
         ).devices
@@ -579,10 +551,6 @@ public final class LiveCameraCapture: NSObject, RecordingCaptureSource, AVCaptur
             throw LiveCameraCaptureError.noCameraAvailable
         }
         return ordered
-    }
-
-    public static func selectCamera(matching query: String?) throws -> AVCaptureDevice {
-        try selectCameras(matching: query)[0]
     }
 
     public func start() throws {
@@ -632,11 +600,10 @@ public final class LiveCameraCapture: NSObject, RecordingCaptureSource, AVCaptur
             if let lastError { throw lastError }
             throw LiveCameraCaptureError.cannotAddInput(selectedCameraName)
         }
-        self.device = activeDevice
         self.selectedCameraID = activeDevice.uniqueID
         self.selectedCameraName = activeDevice.localizedName
 
-        // Best effort: FramePacer guarantees the 25 fps cadence even when this fails or is unsupported.
+        // Best effort: FrameRatePacer guarantees the 25 fps cadence even when this fails or is unsupported.
         let targetFPS = VideoPreprocessor.defaultVideoFPS
         let supports25 = activeDevice.activeFormat.videoSupportedFrameRateRanges.contains {
             $0.minFrameRate <= targetFPS && targetFPS <= $0.maxFrameRate
@@ -667,15 +634,10 @@ public final class LiveCameraCapture: NSObject, RecordingCaptureSource, AVCaptur
         from connection: AVCaptureConnection
     ) {
         let cmTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let timestamp = cmTime.seconds
-        guard timestamp.isFinite, framePacer.shouldEmit(timestampSeconds: timestamp) else {
-            return
-        }
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-            return
-        }
-
+        guard cmTime.seconds.isFinite else { return }
         let hostNs = MonotonicClock.cmTimeToUptimeNs(cmTime)
+        guard case .emit = framePacer.step(timestampNs: hostNs),
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let crop = mouthCropper.process(pixelBuffer: pixelBuffer)
 
         var cgImage: CGImage?

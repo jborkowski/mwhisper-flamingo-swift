@@ -5,9 +5,9 @@ public enum WhisperTextNormalizer {
         let lowered = text.lowercased()
         var cleaned = ""
         cleaned.reserveCapacity(lowered.count)
-        for ch in lowered {
-            if ch.isLetter || ch.isNumber || ch == "'" {
-                cleaned.append(ch)
+        for character in lowered {
+            if character.isLetter || character.isNumber || character == "'" {
+                cleaned.append(character)
             } else {
                 cleaned.append(" ")
             }
@@ -37,56 +37,61 @@ public enum WERCalculator {
     }
 
     public static func compute(referenceTokens ref: [String], hypothesisTokens hyp: [String]) -> WERMetrics {
-        let n = ref.count
-        let m = hyp.count
-        if n == 0 {
-            return WERMetrics(substitutions: 0, insertions: m, deletions: 0, referenceWords: 0, wer: m == 0 ? 0 : 1.0)
+        if ref.isEmpty {
+            return WERMetrics(
+                substitutions: 0, insertions: hyp.count, deletions: 0, referenceWords: 0, wer: hyp.isEmpty ? 0 : 1
+            )
         }
 
-        var dp = Array(repeating: Array(repeating: (cost: 0, s: 0, i: 0, d: 0), count: m + 1), count: n + 1)
-        for r in 1...n { dp[r][0] = (r, 0, 0, r) }
-        for c in 1...m { dp[0][c] = (c, 0, c, 0) }
+        if hyp.isEmpty {
+            return WERMetrics(substitutions: 0, insertions: 0, deletions: ref.count, referenceWords: ref.count, wer: 1)
+        }
 
-        for r in 1...n {
-            for c in 1...m {
-                if ref[r - 1] == hyp[c - 1] {
-                    dp[r][c] = dp[r - 1][c - 1]
+        let emptyRow = Array(repeating: (cost: 0, s: 0, i: 0, d: 0), count: hyp.count + 1)
+        var edits = Array(repeating: emptyRow, count: ref.count + 1)
+        for row in 1...ref.count { edits[row][0] = (row, 0, 0, row) }
+        for column in 1...hyp.count { edits[0][column] = (column, 0, column, 0) }
+
+        for row in 1...ref.count {
+            for column in 1...hyp.count {
+                if ref[row - 1] == hyp[column - 1] {
+                    edits[row][column] = edits[row - 1][column - 1]
                 } else {
-                    let sub = dp[r - 1][c - 1]
-                    let del = dp[r - 1][c]
-                    let ins = dp[r][c - 1]
+                    let sub = edits[row - 1][column - 1]
+                    let del = edits[row - 1][column]
+                    let ins = edits[row][column - 1]
                     if sub.cost <= del.cost && sub.cost <= ins.cost {
-                        dp[r][c] = (sub.cost + 1, sub.s + 1, sub.i, sub.d)
+                        edits[row][column] = (sub.cost + 1, sub.s + 1, sub.i, sub.d)
                     } else if del.cost <= ins.cost {
-                        dp[r][c] = (del.cost + 1, del.s, del.i, del.d + 1)
+                        edits[row][column] = (del.cost + 1, del.s, del.i, del.d + 1)
                     } else {
-                        dp[r][c] = (ins.cost + 1, ins.s, ins.i + 1, ins.d)
+                        edits[row][column] = (ins.cost + 1, ins.s, ins.i + 1, ins.d)
                     }
                 }
             }
         }
 
-        let final = dp[n][m]
+        let final = edits[ref.count][hyp.count]
         return WERMetrics(
             substitutions: final.s,
             insertions: final.i,
             deletions: final.d,
-            referenceWords: n,
-            wer: Double(final.cost) / Double(n)
+            referenceWords: ref.count,
+            wer: Double(final.cost) / Double(ref.count)
         )
     }
 
     public static func aggregate(_ items: [WERMetrics]) -> WERMetrics {
-        let s = items.reduce(0) { $0 + $1.substitutions }
-        let i = items.reduce(0) { $0 + $1.insertions }
-        let d = items.reduce(0) { $0 + $1.deletions }
-        let n = items.reduce(0) { $0 + $1.referenceWords }
+        let substitutions = items.reduce(0) { $0 + $1.substitutions }
+        let insertions = items.reduce(0) { $0 + $1.insertions }
+        let deletions = items.reduce(0) { $0 + $1.deletions }
+        let words = items.reduce(0) { $0 + $1.referenceWords }
         return WERMetrics(
-            substitutions: s,
-            insertions: i,
-            deletions: d,
-            referenceWords: n,
-            wer: n > 0 ? Double(s + i + d) / Double(n) : 0
+            substitutions: substitutions,
+            insertions: insertions,
+            deletions: deletions,
+            referenceWords: words,
+            wer: words > 0 ? Double(substitutions + insertions + deletions) / Double(words) : 0
         )
     }
 }
@@ -144,8 +149,6 @@ public struct WERBenchmarkReport: Sendable, Codable {
     public let clips: [BenchmarkClipResult]
 }
 
-/// Runs the 4-condition ablation (`C1: ASR-only`, `C2: AVSR`, `C3: Zero-Video AVSR`)
-/// on identical audio/video bytes and evaluates Readiness Gates `G1-G6`.
 public enum WERBenchmarkRunner {
     public static func run(
         entries: [BenchmarkManifestEntry],
@@ -166,24 +169,20 @@ public enum WERBenchmarkRunner {
                 let noise = try WavReader.loadMono16k(url: noiseURL)
                 audio = AudioNoiseMixer.mix(signal: audio, noise: noise, snrDb: snrDb)
             }
-            let audioDiag = AudioConditioner.analyze(samples: audio)
+            let audioDiag = AudioConditioner.analyzeSpeech(samples: audio)
             let regime = entry.expectedRegime.flatMap(PhonatoryRegime.init(rawValue:)) ?? audioDiag.regime
 
-            let c1 = try engine.decode(
-                audioSamples16k: audio,
-                normalizedVideoFrames88x88: nil,
+            let encoded = engine.encodeAudio(audio)
+            let asr = try engine.decode(
+                audio: encoded,
                 options: DecodeOptions(language: language, mode: .asr, beamSize: beamSize)
             )
-            let c2 = try engine.decode(
-                audioURL: audioURL,
-                videoURL: videoURL,
-                noiseURL: noiseURL,
-                snrDb: entry.snrDb,
+            let avsr = try engine.decode(
+                audio: encoded, videoURL: videoURL,
                 options: DecodeOptions(language: language, mode: .avsr, verifyVisualPath: true, beamSize: beamSize)
             )
-            let c3 = try engine.decode(
-                audioSamples16k: audio,
-                normalizedVideoFrames88x88: nil,
+            let zeroVideo = try engine.decode(
+                audio: encoded,
                 options: DecodeOptions(language: language, mode: .avsr, beamSize: beamSize, zeroVideo: true)
             )
 
@@ -193,15 +192,15 @@ public enum WERBenchmarkRunner {
                 hnrDb: audioDiag.hnrDb,
                 snrDb: entry.snrDb,
                 reference: entry.reference,
-                c1AsrText: c1.text,
-                c2AvsrText: c2.text,
-                c3ZeroVideoText: c3.text,
-                c1Metrics: WERCalculator.compute(reference: entry.reference, hypothesis: c1.text),
-                c2Metrics: WERCalculator.compute(reference: entry.reference, hypothesis: c2.text),
-                c3Metrics: WERCalculator.compute(reference: entry.reference, hypothesis: c3.text),
-                logitMaxAbsDiffVsZeroVideo: c2.diagnostics?.logitMaxAbsDiffVsZeroVideo,
-                c2CompressionRatio: c2.compressionRatio,
-                c2NoSpeechProb: c2.noSpeechProb,
+                c1AsrText: asr.text,
+                c2AvsrText: avsr.text,
+                c3ZeroVideoText: zeroVideo.text,
+                c1Metrics: WERCalculator.compute(reference: entry.reference, hypothesis: asr.text),
+                c2Metrics: WERCalculator.compute(reference: entry.reference, hypothesis: avsr.text),
+                c3Metrics: WERCalculator.compute(reference: entry.reference, hypothesis: zeroVideo.text),
+                logitMaxAbsDiffVsZeroVideo: avsr.diagnostics?.logitMaxAbsDiffVsZeroVideo,
+                c2CompressionRatio: avsr.compressionRatio,
+                c2NoSpeechProb: avsr.noSpeechProb,
                 avSync: entry.avSync
             ))
         }
@@ -298,20 +297,22 @@ public enum WERBenchmarkRunner {
 
         let g5Pass: Bool?
         let g5Detail: String
-        if let v = c1Voiced {
-            let wPart = c1Whispered.map { String(format: ", whispered=%.1f%% (unadapted Whisper ref 18.8%%)", $0.wer * 100) } ?? ""
-            g5Pass = v.wer <= 0.05
-            g5Detail = String(format: "C1 voiced=%.1f%% (<=5%%)%@", v.wer * 100, wPart)
+        if let c1Voiced {
+            let whispered = c1Whispered.map {
+                String(format: ", whispered=%.1f%% (unadapted Whisper ref 18.8%%)", $0.wer * 100)
+            } ?? ""
+            g5Pass = c1Voiced.wer <= 0.05
+            g5Detail = String(format: "C1 voiced=%.1f%% (<=5%%)%@", c1Voiced.wer * 100, whispered)
         } else {
             g5Pass = nil
             g5Detail = "no voiced reference clips"
         }
 
-        let g6 = ReadinessGateStatus(
+        let backbone = ReadinessGateStatus(
             id: "G6",
             name: "VSR Backbone Policy",
             passed: true,
-            detail: "Whisper-Flamingo is AVSR/ASR only (no .vsr mode). 0 dB VSR hits the 11-viseme homophene ceiling (17.6%-24.7% LRS3, 47.0%-73.7% WildVSR); use USR 2.0 (MIT)/Auto-AVSR (Apache-2.0) or FlowW2N + 30-50 dB SPL whisper."
+            detail: "Whisper-Flamingo handles ASR and AVSR. USR 2.0 handles video-only speech recognition."
         )
 
         return [
@@ -320,7 +321,7 @@ public enum WERBenchmarkRunner {
             ReadinessGateStatus(id: "G3", name: "Capture & Blur Quality", passed: g3Pass, detail: g3Detail),
             ReadinessGateStatus(id: "G4", name: "3D Frontalization Stability", passed: g4Pass, detail: g4Detail),
             ReadinessGateStatus(id: "G5", name: "Acoustic Regime Triage", passed: g5Pass, detail: g5Detail),
-            g6,
+            backbone
         ]
     }
 }

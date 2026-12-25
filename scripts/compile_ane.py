@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.14,<3.15"
-# dependencies = ["ai-edge-litert-nightly==2.6.0.dev20261224", "ai-edge-litert-sdk-apple-coreai-nightly==2.6.0.dev20261224"]
+# dependencies = ["ai-edge-litert-nightly==2.6.0.dev20261224", "ai-edge-litert-sdk-apple-coreai-nightly==2.6.0.dev20261224", "safetensors>=0.5", "ml-dtypes>=0.5"]
 # ///
 import argparse
 import copy
@@ -10,17 +10,18 @@ import json
 import math
 import shutil
 import struct
-import sys
 import tempfile
 import zipfile
 from pathlib import Path
 
 import flatbuffers
+import ml_dtypes  # noqa: F401 - Registers bfloat16 for NumPy safetensors.
 import numpy as np
 from ai_edge_litert import schema_py_generated as s
 from ai_edge_litert.aot import aot_compile
 from ai_edge_litert.aot.vendors.apple_coreai import apple_coreai_backend, target  # noqa: F401
 from ai_edge_litert.aot.vendors.apple_coreai.core import compiler, options
+from safetensors import safe_open
 
 
 # These slice bounds and static batch dimensions are specific to Google's float16 v1 task.
@@ -98,11 +99,6 @@ def build_face_landmarker(source: Path, dest: Path):
     with tempfile.TemporaryDirectory(dir=dest) as scratch, zipfile.ZipFile(source) as bundle:
         work = Path(scratch)
         bundle.extractall(work)
-        expressions = work / "face_blendshapes.tflite"
-        rewrite(expressions)
-        result = compiler.compile_model(
-            expressions, options=options.CompilerOptions(), work_dir=work
-        )
         task = work / "face_landmarker_ane.task"
         with zipfile.ZipFile(task, "w") as archive:
             for name in ("face_detector.tflite", "face_landmarks_detector.tflite"):
@@ -122,49 +118,7 @@ def build_face_landmarker(source: Path, dest: Path):
                 archive.writestr(info, Path(compiled.models_with_backend[0][1].path).read_bytes())
             metadata = "geometry_pipeline_metadata_landmarks.binarypb"
             archive.writestr(metadata, bundle.read(metadata))
-        shutil.copytree(result.aimodel_path, dest / "face_blendshapes.aimodel", dirs_exist_ok=True)
         task.replace(dest / task.name)
-
-
-class _SafetensorsReader:
-    _DTYPES = {
-        "F16": np.float16,
-        "F32": np.float32,
-        "F64": np.float64,
-    }
-
-    def __init__(self, path: Path):
-        self.path = path
-        self._buf = np.memmap(path, dtype=np.uint8, mode="r")
-        header_len = struct.unpack_from("<Q", self._buf, 0)[0]
-        self._data_offset = 8 + header_len
-        header = json.loads(bytes(self._buf[8 : 8 + header_len]).decode("utf-8"))
-        self.metadata: dict[str, str] = {
-            k: str(v) for k, v in header.pop("__metadata__", {}).items()
-        }
-        self.entries: dict[str, dict] = header
-
-    def __contains__(self, key: str) -> bool:
-        return key in self.entries
-
-    def shape(self, key: str) -> list[int]:
-        return list(self.entries[key]["shape"])
-
-    def read_f64(self, key: str) -> np.ndarray:
-        entry = self.entries[key]
-        dtype_name = entry["dtype"]
-        start, end = entry["data_offsets"]
-        raw = self._buf[self._data_offset + start : self._data_offset + end]
-        if dtype_name == "BF16":
-            u16 = np.frombuffer(raw, dtype=np.uint16)
-            return (u16.astype(np.uint32) << 16).view(np.float32).reshape(entry["shape"]).astype(np.float64)
-        np_dt = self._DTYPES.get(dtype_name)
-        if np_dt is None:
-            raise ValueError(f"Unsupported safetensors dtype {dtype_name!r} for {key}")
-        return np.frombuffer(raw, dtype=np_dt).reshape(entry["shape"]).astype(np.float64)
-
-    def read_f32(self, key: str) -> np.ndarray:
-        return self.read_f64(key).astype(np.float32)
 
 
 def _source_stamp(source: Path) -> dict[str, int]:
@@ -178,7 +132,7 @@ def _is_up_to_date(aimodel_dir: Path, stamp: dict[str, int], extra: dict | None 
         return False
     try:
         saved = json.loads(stamp_file.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError):
         return False
     expected = dict(stamp)
     if extra:
@@ -202,17 +156,17 @@ def _install_aimodel(compiled_dir: Path, dest_dir: Path, stamp: dict[str, int], 
     tmp_dir.replace(dest_dir)
 
 
-def _fuse_bn(st: _SafetensorsReader, conv_key: str, bn_prefix: str, fold_3d: bool = False) -> tuple[np.ndarray, np.ndarray]:
-    w = st.read_f64(conv_key)
+def _fuse_bn(st: safe_open, conv_key: str, bn_prefix: str, fold_3d: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    w = st.get_tensor(conv_key).astype(np.float64)
     if fold_3d:
         # MLX Conv3d [64, 5, 7, 7, 1] -> 2D Conv2d OHWI [64, 7, 7, 5]
         if w.ndim != 5 or w.shape[-1] != 1:
             raise ValueError(f"Expected Conv3d [O, kD, kH, kW, 1] for {conv_key}, got {w.shape}")
         w = w[:, :, :, :, 0].transpose(0, 2, 3, 1)
-    gamma = st.read_f64(f"{bn_prefix}.weight")
-    beta = st.read_f64(f"{bn_prefix}.bias")
-    rm = st.read_f64(f"{bn_prefix}.running_mean")
-    rv = st.read_f64(f"{bn_prefix}.running_var")
+    gamma = st.get_tensor(f"{bn_prefix}.weight").astype(np.float64)
+    beta = st.get_tensor(f"{bn_prefix}.bias").astype(np.float64)
+    rm = st.get_tensor(f"{bn_prefix}.running_mean").astype(np.float64)
+    rv = st.get_tensor(f"{bn_prefix}.running_var").astype(np.float64)
     scale = gamma / np.sqrt(rv + 1e-5)
     w_fused = (w * scale[:, None, None, None]).astype(np.float32)
     b_fused = (beta - rm * scale).astype(np.float32)
@@ -235,7 +189,7 @@ class _TFLiteBuilder:
         if c_val not in self._code_map:
             oc = s.OperatorCodeT()
             oc.builtinCode = c_val
-            oc.deprecatedBuiltinCode = c_val if c_val < 127 else 127
+            oc.deprecatedBuiltinCode = min(127, c_val)
             self._code_map[c_val] = len(self.model.operatorCodes)
             self.model.operatorCodes.append(oc)
         return self._code_map[c_val]
@@ -314,7 +268,7 @@ class _TFLiteBuilder:
         path.write_bytes(builder.Output())
 
 
-def build_resencoder_aimodel(st: _SafetensorsReader, prefix: str, swish: bool, dest: Path, stamp: dict[str, int]):
+def build_resencoder_aimodel(st: safe_open, prefix: str, swish: bool, dest: Path, stamp: dict[str, int]):
     settings = {"swish": swish, "pool_padding": -65504, "swish_v": 2}
     if _is_up_to_date(dest, stamp, settings):
         print(f"Up to date: {dest.name}")
@@ -376,7 +330,7 @@ def build_resencoder_aimodel(st: _SafetensorsReader, prefix: str, swish: bool, d
             dopt.fusedActivationFunction = s.ActivationFunctionType.NONE
             tb.add_op(sg, "DIV", [x_idx, den], [out], s.BuiltinOptions.DivOptions, dopt)
             return out
-        alpha = st.read_f32(alpha_key).reshape(1, 1, 1, shape[-1])
+        alpha = st.get_tensor(alpha_key).astype(np.float32).reshape(1, 1, 1, shape[-1])
         pos = tb.add_tensor(sg, f"{tag}_pos", shape)
         tb.add_op(sg, "RELU", [x_idx], [pos])
         neg = tb.add_tensor(sg, f"{tag}_neg", shape)
@@ -462,24 +416,25 @@ def build_resencoder_aimodel(st: _SafetensorsReader, prefix: str, swish: bool, d
 
 
 def build_audio_encoder_aimodel(
-    st: _SafetensorsReader,
+    st: safe_open,
     dest: Path,
     stamp: dict[str, int],
     explicit_buckets: list[int] | None = None,
 ):
-    c1_w_raw = st.read_f32("encoder.conv1.weight")  # MLX [d, 3, n_mels]
+    c1_w_raw = st.get_tensor("encoder.conv1.weight")  # MLX [d, 3, n_mels]
     d, k1, n_mels = c1_w_raw.shape
     if k1 != 3:
         raise ValueError(f"Expected encoder.conv1.weight kernel 3, got {c1_w_raw.shape}")
-    pos_emb = st.read_f32("encoder.positional_embedding")  # [n_audio_ctx, d]
+    pos_emb = st.get_tensor("encoder.positional_embedding").astype(np.float32)  # [n_audio_ctx, d]
     n_audio_ctx = pos_emb.shape[0]
-    n_audio_head = int(st.metadata.get("n_audio_head", d // 64))
+    n_audio_head = int((st.metadata() or {}).get("n_audio_head", d // 64))
     if d % n_audio_head != 0:
         raise ValueError(f"n_audio_state={d} not divisible by n_audio_head={n_audio_head}")
     head_dim = d // n_audio_head
 
+    keys = set(st.keys())
     n_layers = 0
-    while f"encoder.blocks.{n_layers}.attn.query.weight" in st:
+    while f"encoder.blocks.{n_layers}.attn.query.weight" in keys:
         n_layers += 1
     if n_layers == 0:
         raise ValueError("No encoder.blocks.* layers found in checkpoint")
@@ -506,11 +461,11 @@ def build_audio_encoder_aimodel(
         return tb.add_buffer(arr32), list(arr32.shape)
 
     c1_w = reg_buf(c1_w_raw.reshape(d, 1, 3, n_mels))
-    c1_b = reg_buf(st.read_f32("encoder.conv1.bias"))
-    c2_w = reg_buf(st.read_f32("encoder.conv2.weight").reshape(d, 1, 3, d))
-    c2_b = reg_buf(st.read_f32("encoder.conv2.bias"))
-    ln_post_w = reg_buf(st.read_f32("encoder.ln_post.weight").reshape(1, 1, d))
-    ln_post_b = reg_buf(st.read_f32("encoder.ln_post.bias").reshape(1, 1, d))
+    c1_b = reg_buf(st.get_tensor("encoder.conv1.bias"))
+    c2_w = reg_buf(st.get_tensor("encoder.conv2.weight").reshape(d, 1, 3, d))
+    c2_b = reg_buf(st.get_tensor("encoder.conv2.bias"))
+    ln_post_w = reg_buf(st.get_tensor("encoder.ln_post.weight").reshape(1, 1, d))
+    ln_post_b = reg_buf(st.get_tensor("encoder.ln_post.bias").reshape(1, 1, d))
     scale_buf = reg_buf(np.array([[[[1.0 / math.sqrt(head_dim)]]]], dtype=np.float32))
     eps_buf = reg_buf(np.array([[[1e-5]]], dtype=np.float32))
     ln_axis_buf = tb.add_buffer(np.array([2], dtype=np.int32))
@@ -522,22 +477,22 @@ def build_audio_encoder_aimodel(
         bp = f"encoder.blocks.{li}"
         key_bias_key = f"{bp}.attn.key.bias"
         block_bufs.append({
-            "aln_w": reg_buf(st.read_f32(f"{bp}.attn_ln.weight").reshape(1, 1, d)),
-            "aln_b": reg_buf(st.read_f32(f"{bp}.attn_ln.bias").reshape(1, 1, d)),
-            "q_w": reg_buf(st.read_f32(f"{bp}.attn.query.weight")),
-            "q_b": reg_buf(st.read_f32(f"{bp}.attn.query.bias")),
-            "k_w": reg_buf(st.read_f32(f"{bp}.attn.key.weight")),
-            "k_b": reg_buf(st.read_f32(key_bias_key) if key_bias_key in st else zero_bias),
-            "v_w": reg_buf(st.read_f32(f"{bp}.attn.value.weight")),
-            "v_b": reg_buf(st.read_f32(f"{bp}.attn.value.bias")),
-            "o_w": reg_buf(st.read_f32(f"{bp}.attn.out.weight")),
-            "o_b": reg_buf(st.read_f32(f"{bp}.attn.out.bias")),
-            "mln_w": reg_buf(st.read_f32(f"{bp}.mlp_ln.weight").reshape(1, 1, d)),
-            "mln_b": reg_buf(st.read_f32(f"{bp}.mlp_ln.bias").reshape(1, 1, d)),
-            "fc1_w": reg_buf(st.read_f32(f"{bp}.mlp.0.weight")),
-            "fc1_b": reg_buf(st.read_f32(f"{bp}.mlp.0.bias")),
-            "fc2_w": reg_buf(st.read_f32(f"{bp}.mlp.2.weight")),
-            "fc2_b": reg_buf(st.read_f32(f"{bp}.mlp.2.bias")),
+            "aln_w": reg_buf(st.get_tensor(f"{bp}.attn_ln.weight").reshape(1, 1, d)),
+            "aln_b": reg_buf(st.get_tensor(f"{bp}.attn_ln.bias").reshape(1, 1, d)),
+            "q_w": reg_buf(st.get_tensor(f"{bp}.attn.query.weight")),
+            "q_b": reg_buf(st.get_tensor(f"{bp}.attn.query.bias")),
+            "k_w": reg_buf(st.get_tensor(f"{bp}.attn.key.weight")),
+            "k_b": reg_buf(st.get_tensor(key_bias_key) if key_bias_key in keys else zero_bias),
+            "v_w": reg_buf(st.get_tensor(f"{bp}.attn.value.weight")),
+            "v_b": reg_buf(st.get_tensor(f"{bp}.attn.value.bias")),
+            "o_w": reg_buf(st.get_tensor(f"{bp}.attn.out.weight")),
+            "o_b": reg_buf(st.get_tensor(f"{bp}.attn.out.bias")),
+            "mln_w": reg_buf(st.get_tensor(f"{bp}.mlp_ln.weight").reshape(1, 1, d)),
+            "mln_b": reg_buf(st.get_tensor(f"{bp}.mlp_ln.bias").reshape(1, 1, d)),
+            "fc1_w": reg_buf(st.get_tensor(f"{bp}.mlp.0.weight")),
+            "fc1_b": reg_buf(st.get_tensor(f"{bp}.mlp.0.bias")),
+            "fc2_w": reg_buf(st.get_tensor(f"{bp}.mlp.2.weight")),
+            "fc2_b": reg_buf(st.get_tensor(f"{bp}.mlp.2.bias")),
         })
 
     aopt = s.AddOptionsT()
@@ -559,8 +514,7 @@ def build_audio_encoder_aimodel(
     smopt = s.SoftmaxOptionsT()
     smopt.beta = 1.0
 
-    signatures: list[str] = []
-    for sgi, t_a in enumerate(buckets):
+    def build_bucket(sgi: int, t_a: int) -> str:
         t_mel = t_a * 2
         sg = tb.new_subgraph(f"bucket_{t_a}")
 
@@ -698,7 +652,9 @@ def build_audio_encoder_aimodel(
             [("mel", mel_in), ("mel_mask", mel_mask_in), ("attn_mask", attn_mask_in)],
             [("xa", out)],
         )
-        signatures.append(sig_key)
+        return sig_key
+
+    signatures = [build_bucket(i, size) for i, size in enumerate(buckets)]
 
     with tempfile.TemporaryDirectory(dir=dest.parent) as scratch:
         work = Path(scratch)
@@ -721,24 +677,24 @@ def build_safetensors(source: Path, dest: Path, explicit_buckets: list[int] | No
     dest.mkdir(parents=True, exist_ok=True)
     stamp = _source_stamp(source)
     stem = source.stem
-    st = _SafetensorsReader(source)
-
-    usr2_key = "encoder.frontend_v.frontend3D.0.weight"
-    flamingo_key = "encoder.video_model.feature_extractor_video.resnet.frontend3D.0.weight"
-    if usr2_key in st:
-        build_resencoder_aimodel(st, "encoder.frontend_v", True, dest / f"{stem}-resencoder.aimodel", stamp)
-    elif flamingo_key in st:
-        build_resencoder_aimodel(
-            st,
-            "encoder.video_model.feature_extractor_video.resnet",
-            False,
-            dest / f"{stem}-resencoder.aimodel",
-            stamp,
-        )
-        if not resencoder_only and "encoder.conv1.weight" in st:
-            build_audio_encoder_aimodel(st, dest / f"{stem}-audioencoder.aimodel", stamp, explicit_buckets)
-    else:
-        raise ValueError(f"Unrecognized checkpoint layout in {source.name}")
+    with safe_open(source, framework="np") as st:
+        keys = set(st.keys())
+        usr2_key = "encoder.frontend_v.frontend3D.0.weight"
+        flamingo_key = "encoder.video_model.feature_extractor_video.resnet.frontend3D.0.weight"
+        if usr2_key in keys:
+            build_resencoder_aimodel(st, "encoder.frontend_v", True, dest / f"{stem}-resencoder.aimodel", stamp)
+        elif flamingo_key in keys:
+            build_resencoder_aimodel(
+                st,
+                "encoder.video_model.feature_extractor_video.resnet",
+                False,
+                dest / f"{stem}-resencoder.aimodel",
+                stamp,
+            )
+            if not resencoder_only and "encoder.conv1.weight" in keys:
+                build_audio_encoder_aimodel(st, dest / f"{stem}-audioencoder.aimodel", stamp, explicit_buckets)
+        else:
+            raise ValueError(f"Unrecognized checkpoint layout in {source.name}")
 
 
 def main():
