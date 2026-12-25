@@ -174,6 +174,51 @@ final class ConverterTests: XCTestCase {
         XCTAssertFalse(overrideCfg.layerNormFirst)
     }
 
+    func testW2VModelNestedPrefixNormalizationAndLargeV2Inference() throws {
+        let nestedSource = "model.encoder.video_model.w2v_model.encoder.layers.0.self_attn.q_proj.weight"
+        XCTAssertEqual(
+            SafetensorsConverter.normalizeCheckpointKey(nestedSource),
+            "encoder.video_model.encoder.layers.0.self_attn.q_proj.weight"
+        )
+        for skip in [
+            "encoder.video_model.w2v_model.feature_extractor_audio.proj.weight",
+            "encoder.video_model.w2v_model.final_proj.weight",
+            "encoder.video_model.w2v_model.label_embs_concat",
+            "encoder.video_model.w2v_model.mask_emb",
+        ] {
+            XCTAssertTrue(SafetensorsConverter.shouldSkipKey(skip), skip)
+        }
+
+        // Verify raw unnormalized .w2v_model.* PyTorch shapes infer large-v2 (nVocab=51865).
+        var rawShapes: [String: [Int]] = [
+            "encoder.conv1.weight": [1280, 80, 3],
+            "encoder.positional_embedding": [1500, 1280],
+            "decoder.token_embedding.weight": [51865, 1280],
+            "decoder.positional_embedding": [448, 1280],
+            "encoder.video_projection.weight": [1280, 1024],
+            "encoder.video_model.w2v_model.feature_extractor_video.proj.weight": [1024, 512],
+            "encoder.video_model.w2v_model.layer_norm.weight": [2048],
+            "encoder.video_model.w2v_model.post_extract_proj.weight": [1024, 2048],
+            "encoder.video_model.w2v_model.encoder.layer_norm.weight": [1024],
+        ]
+        for i in 0..<32 {
+            rawShapes["encoder.blocks.\(i).attn.query.weight"] = [1280, 1280]
+            rawShapes["decoder.blocks.\(i).attn.query.weight"] = [1280, 1280]
+        }
+        for i in 0..<24 {
+            rawShapes["encoder.video_model.w2v_model.encoder.layers.\(i).self_attn.q_proj.weight"] = [1024, 1024]
+        }
+
+        let inferredRaw = try WhisperFlamingoConfig.infer(fromTensorShapes: rawShapes, isPyTorchLayout: true)
+        XCTAssertEqual(inferredRaw, .largeV2)
+        XCTAssertEqual(inferredRaw.nVocab, 51865)
+
+        let normalizedShapes = Dictionary(uniqueKeysWithValues: rawShapes.map {
+            (SafetensorsConverter.normalizeCheckpointKey($0.key, stripModelPrefix: false), $0.value)
+        })
+        XCTAssertEqual(try WhisperFlamingoConfig.infer(fromTensorShapes: normalizedShapes, isPyTorchLayout: true), .largeV2)
+    }
+
     private func makeMinimalShapes(
         for cfg: WhisperFlamingoConfig,
         isPyTorchLayout: Bool

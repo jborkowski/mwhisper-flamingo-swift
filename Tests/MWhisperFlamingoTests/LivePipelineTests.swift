@@ -1,6 +1,10 @@
 import AVFoundation
+import AvsrMouthPipeline
+import CD435SignalBus
 import CoreVideo
+import Darwin
 import Foundation
+import IOSurface
 import MLX
 import XCTest
 @testable import MWhisperFlamingo
@@ -300,49 +304,460 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertEqual(result.text, "if any child is found violating these rules he is severely reprimanded")
     }
 
-    func testD435StreamProtocolRoundTrip() throws {
-        let ready = D435StreamProtocol.encodeReadyPacket(status: 0)
-        XCTAssertEqual(ready.count, D435StreamProtocol.readyPacketBytes)
-        XCTAssertEqual(D435StreamProtocol.decodeReadyPacket(ready), 0)
-        XCTAssertNil(D435StreamProtocol.decodeReadyPacket([UInt8](repeating: 0, count: 8)))
+    func testD435SignalBusPodSizesSpscRingAndScmRightsShm() throws {
+        XCTAssertEqual(MemoryLayout<D435ClockAndQualityMeta>.stride, 64)
+        XCTAssertEqual(MemoryLayout<D435FacePose3DSlot>.stride, 192)
+        XCTAssertEqual(MemoryLayout<D435Landmarks3DSlot>.stride, 12_288)
+        XCTAssertEqual(MemoryLayout<D435MouthRoi88Slot>.stride, 40_960)
+        XCTAssertEqual(MemoryLayout<D435LipMaskSlot>.stride, 16_448)
+        XCTAssertEqual(MemoryLayout<D435RawCaptureSlotMeta>.stride, 128)
+        XCTAssertEqual(MemoryLayout<D435SpscRingHeader>.stride, 384)
+        XCTAssertEqual(MemoryLayout<D435SpscRingHeader>.offset(of: \.write_idx), 128)
+        XCTAssertEqual(MemoryLayout<D435SpscRingHeader>.offset(of: \.read_idx), 256)
 
-        let tensor = (0..<VideoPreprocessor.cropPixels).map { Float($0) * 0.001 - 1.5 }
-        let roi96 = (0..<(96 * 96)).map { UInt8($0 & 0xFF) }
-        let prevW = 16
-        let prevH = 12
-        let preview = (0..<(prevW * prevH * 3)).map { UInt8(($0 * 7) & 0xFF) }
-        let quad: [Float] = [100.5, 200.25, 300.0, 201.5, 299.5, 350.0, 101.25, 349.75]
-        let flags = D435StreamProtocol.flagHasEmitted
-            | D435StreamProtocol.flagHasRoi
-            | D435StreamProtocol.flagPoseOk
-            | D435StreamProtocol.flagHasQuad3d
-            | D435StreamProtocol.flagHasPreviewRGB
-            | D435StreamProtocol.flagHasRoi96
+        // Create unlinked SHM ring and test backpressure drop + latest-frame-wins semantics.
+        var mappedBytes: Int = 0
+        var addrOpt: UnsafeMutableRawPointer?
+        let shmFd = d435_shm_create_unlinked(4096, &mappedBytes, &addrOpt)
+        XCTAssertGreaterThanOrEqual(shmFd, 0)
+        let addr = try XCTUnwrap(addrOpt)
+        defer {
+            d435_shm_unmap(addr, mappedBytes)
+            Darwin.close(shmFd)
+        }
+        let ring = addr.assumingMemoryBound(to: D435SpscRingHeader.self)
+        XCTAssertEqual(d435_spsc_init(ring, 4, 64), 0)
+        for seq in UInt64(1)...4 {
+            let slot = d435_spsc_acquire_write_slot(ring)
+            XCTAssertGreaterThanOrEqual(slot, 0)
+            addr.advanced(by: 384 + Int(slot) * 64).storeBytes(of: seq, as: UInt64.self)
+            d435_spsc_publish_write(ring)
+        }
+        // Full ring drops non-blockingly (-1).
+        XCTAssertEqual(d435_spsc_acquire_write_slot(ring), -1)
+        var skipped: UInt32 = 0
+        let latestSlot = d435_spsc_peek_latest_read_slot(ring, &skipped)
+        XCTAssertEqual(skipped, 3)
+        XCTAssertEqual(addr.advanced(by: 384 + Int(latestSlot) * 64).load(as: UInt64.self), 4)
+        d435_spsc_release_read(ring)
+        XCTAssertEqual(d435_spsc_available(ring), 0)
 
-        let packet = D435StreamProtocol.Packet(
-            flags: flags,
-            hostMonotonicNs: 123_456_789_012_345,
-            warpMode: 1,
-            frameWidth: 1280,
-            frameHeight: 720,
-            previewWidth: prevW,
-            previewHeight: prevH,
-            yawDeg: -3.25,
-            pitchDeg: 4.5,
-            noseDepthM: 0.46,
-            quad3dPx: quad,
-            tensor88x88: tensor,
-            roi96x96Gray: roi96,
-            previewRGB: preview
+        // Transfer unlinked SHM FD over a scoped AF_UNIX socket via SCM_RIGHTS.
+        let sockDir = URL(fileURLWithPath: "/tmp/mw435.test.\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: sockDir) }
+        let sockPath = sockDir.appendingPathComponent("c.sock").path
+        let listenFd = d435_unix_listen(sockPath)
+        XCTAssertGreaterThanOrEqual(listenFd, 0)
+        defer { Darwin.close(listenFd) }
+
+        let clientFd = d435_unix_connect(sockPath)
+        XCTAssertGreaterThanOrEqual(clientFd, 0)
+        defer { Darwin.close(clientFd) }
+        let serverFd = d435_unix_accept_verified(listenFd, sockPath)
+        XCTAssertGreaterThanOrEqual(serverFd, 0)
+        defer { Darwin.close(serverFd) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sockPath))
+
+        var pod = D435FormatPod(
+            magic: D435_POD_MAGIC,
+            mount_id: D435_MOUNT_VIDEO_RGB.rawValue,
+            pixel_format: 0x5247_4238,
+            width: 1280, height: 720, stride_bytes: 3840,
+            fps_num: 30, fps_den: 1, pool_slot_count: 4,
+            transport_kind: D435_TRANSPORT_SCM_RIGHTS_SHM.rawValue,
+            depth_scale_m: 0.001, fx: 900, fy: 900, ppx: 640, ppy: 360, reserved: 0
         )
+        XCTAssertEqual(d435_send_fd_with_pod(serverFd, shmFd, &pod, UInt64(mappedBytes)), 0)
 
-        let encoded = D435StreamProtocol.encodePacket(packet)
-        XCTAssertEqual(
-            encoded.count,
-            D435StreamProtocol.frameHeaderBytes + tensor.count * 4 + roi96.count + preview.count
+        var recvFd: Int32 = -1
+        var recvPod = D435FormatPod()
+        var recvBytes: UInt64 = 0
+        XCTAssertEqual(d435_recv_fd_with_pod(clientFd, &recvFd, &recvPod, &recvBytes), 0)
+        XCTAssertGreaterThanOrEqual(recvFd, 0)
+        XCTAssertEqual(recvPod.width, 1280)
+        XCTAssertEqual(recvBytes, UInt64(mappedBytes))
+        let remapped = try XCTUnwrap(d435_shm_map_fd(recvFd, Int(recvBytes)))
+        XCTAssertEqual(remapped.load(as: UInt32.self), D435_RING_MAGIC)
+        d435_shm_unmap(remapped, Int(recvBytes))
+        Darwin.close(recvFd)
+    }
+
+    func testD435IOSurfaceMachPortRoundTrip() throws {
+        let surface = try XCTUnwrap(D435IOSurfacePool.createSurface(width: 64, height: 64))
+        IOSurfaceLock(surface, [], nil)
+        IOSurfaceGetBaseAddress(surface).storeBytes(of: UInt32(0x1234_5678), as: UInt32.self)
+        IOSurfaceUnlock(surface, [], nil)
+
+        let ok = D435IOSurfacePool.exportAndLookup(surface) { imported in
+            IOSurfaceLock(imported, .readOnly, nil)
+            let val = IOSurfaceGetBaseAddress(imported).load(as: UInt32.self)
+            IOSurfaceUnlock(imported, .readOnly, nil)
+            XCTAssertEqual(val, 0x1234_5678)
+        }
+        XCTAssertTrue(ok)
+    }
+
+    func testD435VisionGraphNodes1To4SyntheticRgbdAndLazyMounts() throws {
+        final class FakeDetector: FaceLandmarkDetecting {
+            var nextLandmarks: [LandmarkPoint] = []
+            func detect(rgbaData: [UInt8], width: Int, height: Int, timestampMs: Int) throws -> FaceDetectionOutput {
+                let bs = (0..<52).map { BlendshapeScore(name: "bs\($0)", score: $0 == 25 ? 0.6 : 0.05) }
+                return FaceDetectionOutput(landmarks: nextLandmarks, blendshapes: bs)
+            }
+        }
+
+        let w = 320, h = 240
+        var rgb = [UInt8](repeating: 0, count: w * h * 3)
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 3
+                let stripe: UInt8 = ((x + y) & 4) == 0 ? 180 : 60
+                rgb[idx] = stripe; rgb[idx + 1] = stripe; rgb[idx + 2] = stripe
+            }
+        }
+        var z16 = [UInt16](repeating: 450, count: w * h) // 0.450 m planar face
+        z16[160 * w + 160] = 470 // slightly recessed oral cavity center
+        z16[10 * w + 10] = 0 // depth hole
+
+        var landmarks = Array(repeating: LandmarkPoint(x: 0.5, y: 0.5, z: 0), count: 478)
+        let outerRing = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146]
+        for (i, idx) in outerRing.enumerated() {
+            let theta = 2.0 * Double.pi * Double(i) / Double(outerRing.count)
+            landmarks[idx] = LandmarkPoint(x: Float(0.5 + 0.09 * cos(theta)), y: Float(0.65 + 0.04 * sin(theta)), z: 0)
+        }
+        let innerRing = [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95]
+        for (i, idx) in innerRing.enumerated() {
+            let theta = 2.0 * Double.pi * Double(i) / Double(innerRing.count)
+            landmarks[idx] = LandmarkPoint(x: Float(0.5 + 0.05 * cos(theta)), y: Float(0.65 + 0.02 * sin(theta)), z: 0)
+        }
+        landmarks[13] = LandmarkPoint(x: 0.5, y: 0.63, z: 0)
+        landmarks[14] = LandmarkPoint(x: 0.5, y: 0.67, z: 0)
+        landmarks[61] = LandmarkPoint(x: 0.41, y: 0.65, z: 0)
+        landmarks[291] = LandmarkPoint(x: 0.59, y: 0.65, z: 0)
+        landmarks[4] = LandmarkPoint(x: 0.5, y: 0.5, z: -0.02)
+        for idx in [50, 280, 205, 425] {
+            landmarks[idx] = LandmarkPoint(x: idx % 2 == 0 ? 0.36 : 0.64, y: 0.56, z: 0)
+        }
+
+        let detector = FakeDetector()
+        detector.nextLandmarks = landmarks
+        var config = AvsrPipelineConfig()
+        config.targetOutputFps = 25.0
+        config.poseGatePolicy = .annotateOnly
+        let processor = D435VisionGraphProcessor(config: config, detector: detector)
+        let intr = CameraIntrinsics(fx: 320, fy: 320, ppx: 160, ppy: 120, width: w, height: h)
+
+        // Lazy mount pause: mask == 0 emits nil.
+        let pausedOut = try rgb.withUnsafeBufferPointer { rBuf in
+            try z16.withUnsafeBufferPointer { zBuf in
+                try processor.process(
+                    rgb: rBuf.baseAddress!, width: w, height: h, rgbStride: w * 3,
+                    z16: zBuf.baseAddress, z16StrideBytes: w * 2, depthScale: 0.001,
+                    intrinsics: intr, hostUptimeNs: 1_000_000_000,
+                    colorTimestampMs: 0, depthTimestampMs: 0,
+                    colorDomain: .hardwareClock, depthDomain: .hardwareClock,
+                    emitterEnabled: true, activeMountMask: 0
+                )
+            }
+        }
+        XCTAssertNil(pausedOut)
+
+        // Active frame produces landmarks_3d, face_pose_3d, lip_mask, and mouth_roi_88.
+        let out1 = try XCTUnwrap(try rgb.withUnsafeBufferPointer { rBuf in
+            try z16.withUnsafeBufferPointer { zBuf in
+                try processor.process(
+                    rgb: rBuf.baseAddress!, width: w, height: h, rgbStride: w * 3,
+                    z16: zBuf.baseAddress, z16StrideBytes: w * 2, depthScale: 0.001,
+                    intrinsics: intr, hostUptimeNs: 1_000_000_000,
+                    colorTimestampMs: 0, depthTimestampMs: 0,
+                    colorDomain: .hardwareClock, depthDomain: .hardwareClock,
+                    emitterEnabled: true, activeMountMask: D435MountURI.defaultAVSRMask
+                )
+            }
+        })
+        XCTAssertTrue(out1.hasRoi)
+        XCTAssertTrue(out1.hasEmittedMouthRoi88)
+        XCTAssertNotNil(out1.emittedTensor88x88)
+        XCTAssertNil(out1.previewImage) // video/rgb mount not subscribed -> zero preview work
+        XCTAssertTrue(out1.hasLandmarks3D)
+        XCTAssertGreaterThan(out1.lipAperture3DM, 0.005)
+        XCTAssertGreaterThan(out1.lipWidth3DM, 0.02)
+        XCTAssertNotNil(out1.facePose3D)
+        XCTAssertTrue(out1.hasLipMask)
+
+        // Brief tracking loss holds previous 3D quad instead of dropping to blank neutral gray.
+        detector.nextLandmarks = []
+        let heldOut = try XCTUnwrap(try rgb.withUnsafeBufferPointer { rBuf in
+            try z16.withUnsafeBufferPointer { zBuf in
+                try processor.process(
+                    rgb: rBuf.baseAddress!, width: w, height: h, rgbStride: w * 3,
+                    z16: zBuf.baseAddress, z16StrideBytes: w * 2, depthScale: 0.001,
+                    intrinsics: intr, hostUptimeNs: 1_050_000_000,
+                    colorTimestampMs: 50, depthTimestampMs: 50,
+                    colorDomain: .hardwareClock, depthDomain: .hardwareClock,
+                    emitterEnabled: true, activeMountMask: D435MountURI.defaultAVSRMask
+                )
+            }
+        })
+        XCTAssertTrue(heldOut.hasRoi)
+        XCTAssertTrue(heldOut.heldFromPreviousQuad)
+        XCTAssertTrue(heldOut.hasEmittedMouthRoi88)
+
+        // Regression check: full 1280x720 RGB-D frame on a 544 KB GCD worker queue must not stack-overflow.
+        let hdW = 1280, hdH = 720
+        let hdRgb = [UInt8](repeating: 120, count: hdW * hdH * 3)
+        let hdZ16 = [UInt16](repeating: 450, count: hdW * hdH)
+        let hdIntr = CameraIntrinsics(fx: 900, fy: 900, ppx: 640, ppy: 360, width: hdW, height: hdH)
+        let sem = DispatchSemaphore(value: 0)
+        var hdError: Error?
+        DispatchQueue(label: "mwhisper.test.gcd.512k").async {
+            do {
+                _ = try hdRgb.withUnsafeBufferPointer { rBuf in
+                    try hdZ16.withUnsafeBufferPointer { zBuf in
+                        try processor.process(
+                            rgb: rBuf.baseAddress!, width: hdW, height: hdH, rgbStride: hdW * 3,
+                            z16: zBuf.baseAddress, z16StrideBytes: hdW * 2, depthScale: 0.001,
+                            intrinsics: hdIntr, hostUptimeNs: 1_100_000_000,
+                            colorTimestampMs: 100, depthTimestampMs: 100,
+                            colorDomain: .hardwareClock, depthDomain: .hardwareClock,
+                            emitterEnabled: true, activeMountMask: D435MountURI.defaultAVSRMask
+                        )
+                    }
+                }
+            } catch {
+                hdError = error
+            }
+            sem.signal()
+        }
+        sem.wait()
+        XCTAssertNil(hdError)
+    }
+
+    func testNeuralEngineBlendshapesKeepMediaPipeOrder() throws {
+        let url = Self.repoRoot.appendingPathComponent("models/face_blendshapes.aimodel")
+        guard #available(macOS 27, *), FileManager.default.fileExists(atPath: url.path) else {
+            throw XCTSkip("Requires macOS 27 and compiled face models")
+        }
+        let expressions = try FaceExpressions(url: url)
+        let points = (0..<478).map { LandmarkPoint(x: Float($0 % 20) / 20, y: Float($0 / 20) / 24) }
+        let scores = try expressions.predict(points, width: 820, height: 1024)
+        XCTAssertEqual(scores.count, 52)
+        XCTAssertEqual(scores.first?.name, "_neutral")
+        XCTAssertEqual(scores.last?.name, "noseSneerRight")
+        XCTAssertTrue(scores.allSatisfy { (0...1).contains($0.score) })
+    }
+
+    func testAcceleratedFaceLandmarkerUsesANEAndRuns1280x720On512KBQueue() throws {
+        let modelURL = Self.repoRoot.appendingPathComponent("models/face_landmarker_ane.task")
+        guard FileManager.default.fileExists(atPath: modelURL.path) else {
+            throw XCTSkip("models/face_landmarker_ane.task not present")
+        }
+
+        let detector = try AcceleratedFaceLandmarkDetector(modelPath: modelURL.path)
+        XCTAssertEqual(detector.activeDelegate, .npu)
+
+        var config = AvsrPipelineConfig()
+        config.targetOutputFps = 25.0
+        config.poseGatePolicy = .annotateOnly
+        let processor = D435VisionGraphProcessor(config: config, detector: detector)
+
+        let w = 1280, h = 720
+        let rgb = [UInt8](repeating: 110, count: w * h * 3)
+        let z16 = [UInt16](repeating: 450, count: w * h)
+        let intr = CameraIntrinsics(fx: 900, fy: 900, ppx: 640, ppy: 360, width: w, height: h)
+
+        let sem = DispatchSemaphore(value: 0)
+        var runError: Error?
+        DispatchQueue(label: "mwhisper.test.ane.512k").async {
+            do {
+                _ = try rgb.withUnsafeBufferPointer { rBuf in
+                    try z16.withUnsafeBufferPointer { zBuf in
+                        try processor.process(
+                            rgb: rBuf.baseAddress!, width: w, height: h, rgbStride: w * 3,
+                            z16: zBuf.baseAddress, z16StrideBytes: w * 2, depthScale: 0.001,
+                            intrinsics: intr, hostUptimeNs: 2_000_000_000,
+                            colorTimestampMs: 0, depthTimestampMs: 0,
+                            colorDomain: .hardwareClock, depthDomain: .hardwareClock,
+                            emitterEnabled: true, activeMountMask: D435MountURI.defaultAVSRMask
+                        )
+                    }
+                }
+            } catch {
+                runError = error
+            }
+            sem.signal()
+        }
+        sem.wait()
+        XCTAssertNil(runError)
+    }
+
+    func testAudioResamplerFlushAndConditionerClickSuppressionAndWhisperRegime() throws {
+        let format = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false
+        ))
+        let resampler = try AudioResampler(inputFormat: format)
+        let buf = try makeBuffer(format: format, frames: 2048) { _, i in
+            Float(0.2 * sin(2.0 * Double.pi * 440.0 * Double(i) / 48_000.0))
+        }
+        let converted = try resampler.convert(buf)
+        let flushed = resampler.flush()
+        XCTAssertGreaterThan(converted.count, 500)
+        XCTAssertTrue(flushed.allSatisfy(\.isFinite))
+
+        // Soft voiced harmonic wave (F0 = 150 Hz) + loud bipolar mechanical PTT click on leading edge.
+        let n = 16_000
+        var withClick = (0..<n).map { i -> Float in
+            let t = Double(i) / 16_000.0
+            return Float(0.004 * (sin(2 * .pi * 150 * t) + 0.5 * sin(2 * .pi * 300 * t)))
+        }
+        for i in 0..<80 { withClick[i] = (i % 2 == 0) ? 0.95 : -0.95 } // loud PTT keystroke transient
+
+        let (rawMel, rawFrames) = AudioPreprocessor.shared.logMelSpectrogramArray(audio: withClick)
+        let conditioned = AudioConditioner.conditionLiveUtterance(
+            samples: withClick, startNs: 1_000_000_000, endNs: 2_000_000_000
         )
-        let decoded = try XCTUnwrap(D435StreamProtocol.decodePacket(encoded))
-        XCTAssertEqual(decoded, packet)
+        let (cleanMel, cleanFrames) = AudioPreprocessor.shared.logMelSpectrogramArray(audio: conditioned.samples)
+
+        XCTAssertTrue(conditioned.diagnostics.clickSuppressed)
+        XCTAssertLessThan(conditioned.diagnostics.postConditionCrestFactor, conditioned.diagnostics.boundaryCrestFactor)
+        XCTAssertEqual(conditioned.diagnostics.regime, .voiced)
+        XCTAssertGreaterThan(conditioned.diagnostics.hnrDb, 4.5)
+        let f0 = try XCTUnwrap(conditioned.diagnostics.estimatedF0Hz)
+        XCTAssertEqual(f0, 150.0, accuracy: 15.0)
+        // Suppressing the click prevents globalMax inflation and preserves interior speech dynamic range.
+        let rawGlobalMax = try XCTUnwrap(rawMel.max())
+        let cleanGlobalMax = try XCTUnwrap(cleanMel.max())
+        XCTAssertGreaterThan(rawGlobalMax, cleanGlobalMax + 0.4)
+        let rawMid = rawFrames / 2
+        let cleanMid = cleanFrames / 2
+        let rawMidSlice = (0..<AudioPreprocessor.nMels).map { rawMel[$0 * rawFrames + rawMid] }
+        let cleanMidSlice = (0..<AudioPreprocessor.nMels).map { cleanMel[$0 * cleanFrames + cleanMid] }
+        let rawRange = (try XCTUnwrap(rawMidSlice.max())) - (try XCTUnwrap(rawMidSlice.min()))
+        let cleanRange = (try XCTUnwrap(cleanMidSlice.max())) - (try XCTUnwrap(cleanMidSlice.min()))
+        XCTAssertGreaterThan(cleanRange, rawRange)
+
+        // Aperiodic whispered-like noise (30-50 dB SPL missing F0 voicing cues) -> .whispered.
+        var rng: UInt32 = 1337
+        let whisperNoise = (0..<n).map { _ -> Float in
+            rng = rng &* 1_664_525 &+ 1_013_904_223
+            return 0.02 * (2.0 * Float(rng) / Float(UInt32.max) - 1.0)
+        }
+        let whisperDiag = AudioConditioner.analyze(samples: whisperNoise)
+        XCTAssertEqual(whisperDiag.regime, .whispered)
+        XCTAssertLessThanOrEqual(whisperDiag.hnrDb, 4.5)
+    }
+
+    func testTimedUtteranceFrameRecorder25HzSyncAndDropoutHold() throws {
+        let recorder = UtteranceFrameRecorder()
+        let baseNs: UInt64 = 10_000_000_000
+        recorder.begin(atNs: baseNs)
+
+        // Emit 10 frames over 400 ms at 25 Hz, dropping slots k = 3, 4, 5, 6 (160 ms gap).
+        for k in 0..<10 where !(3...6).contains(k) {
+            let val = Float(k + 1)
+            let frame = [Float](repeating: val, count: VideoPreprocessor.cropPixels)
+            recorder.append(frame, timestampNs: baseNs + UInt64(k) * 40_000_000, poseOk: true, is3DWarp: true, blurOk: true)
+        }
+
+        let aligned = recorder.end(audioStartNs: baseNs, audioEndNs: baseNs + 400_000_000, targetFrameCount: 10)
+        XCTAssertEqual(aligned.frames.count, 10)
+        XCTAssertEqual(aligned.sync.heldFrameCount, 4)
+        // Slots 3..6 hold frame k=2 (value 3.0) instead of compressing the timeline.
+        for k in 3...6 {
+            XCTAssertEqual(aligned.frames[k][0], 3.0, accuracy: 1e-6)
+        }
+        // Frame k=7 stays phase-locked at slot 7 (value 8.0).
+        XCTAssertEqual(aligned.frames[7][0], 8.0, accuracy: 1e-6)
+    }
+
+    func testEngineBeamSearchZeroVideoCancellationAnd30sCap() throws {
+        let tinyConfig = WhisperFlamingoConfig(
+            nMels: 80, nAudioCtx: 100, nAudioState: 64, nAudioHead: 1, nAudioLayer: 1,
+            nVocab: 51865, nTextCtx: 64, nTextState: 64, nTextHead: 1, nTextLayer: 1,
+            nVideoState: 64, nVideoHead: 1, nVideoLayer: 1
+        )
+        let model = MWhisperFlamingoModel(config: tinyConfig)
+        let tokenizer = try WhisperTokenizer()
+        let engine = MWhisperFlamingoEngine(model: model, tokenizer: tokenizer)
+
+        // 2.5 s audio exceeds nAudioCtx=100 (2.0 s -> max 50 video frames).
+        let audio = [Float](repeating: 0.01, count: 40_000)
+        let longVideo = [[Float]](repeating: [Float](repeating: 0.1, count: VideoPreprocessor.cropPixels), count: 70)
+
+        let greedy = try engine.decode(
+            audioSamples16k: audio,
+            normalizedVideoFrames88x88: longVideo,
+            options: DecodeOptions(language: "en", mode: .avsr, maxNewTokens: 4, beamSize: 1)
+        )
+        XCTAssertEqual(greedy.videoFrames, 50)
+        XCTAssertGreaterThanOrEqual(greedy.noSpeechProb, 0)
+        XCTAssertLessThanOrEqual(greedy.noSpeechProb, 1)
+
+        let beamed = try engine.decode(
+            audioSamples16k: audio,
+            normalizedVideoFrames88x88: longVideo,
+            options: DecodeOptions(language: "en", mode: .avsr, maxNewTokens: 4, beamSize: 3)
+        )
+        XCTAssertEqual(beamed.beamSize, 3)
+        XCTAssertEqual(beamed.videoFrames, 50)
+
+        let zeroVid = try engine.decode(
+            audioSamples16k: audio,
+            normalizedVideoFrames88x88: nil,
+            options: DecodeOptions(language: "en", mode: .avsr, maxNewTokens: 4, zeroVideo: true)
+        )
+        XCTAssertEqual(zeroVid.effectiveMode, .avsr)
+        XCTAssertEqual(zeroVid.videoFrames, 50)
+
+        XCTAssertThrowsError(try engine.decode(
+            audioSamples16k: audio,
+            normalizedVideoFrames88x88: nil,
+            options: DecodeOptions(language: "en", mode: .asr, maxNewTokens: 4, shouldCancel: { true })
+        )) { err in
+            XCTAssertTrue(err is CancellationError)
+        }
+    }
+
+    func testWERBenchmarkFourConditionDisambiguationAndReadinessGates() {
+        // Refutation C invariant: Whisper-Flamingo exposes strictly [.asr, .avsr] (no .vsr mode).
+        XCTAssertEqual(DecodeMode.allCases, [.asr, .avsr])
+
+        let m = WERCalculator.compute(reference: "Hello, world! This is a test.", hypothesis: "hello world is a best")
+        XCTAssertEqual(m.referenceWords, 6)
+        XCTAssertEqual(m.deletions, 1)
+        XCTAssertEqual(m.substitutions, 1)
+        XCTAssertEqual(m.wer, 2.0 / 6.0, accuracy: 1e-6)
+
+        let sync = AVSyncDiagnostics(
+            startSkewMs: 8.0, rawFrameCount: 50, resampledFrameCount: 50, heldFrameCount: 0,
+            maxInterFrameGapMs: 42.0, poseOkRatio: 0.98, warp3DRatio: 0.96, blurOkRatio: 0.97
+        )
+        let clips = [
+            BenchmarkClipResult(
+                id: "v1", regime: .voiced, hnrDb: 12, snrDb: nil, reference: "hello world",
+                c1AsrText: "hello world", c2AvsrText: "hello world", c3ZeroVideoText: "hello world",
+                c1Metrics: WERCalculator.compute(reference: "hello world", hypothesis: "hello world"),
+                c2Metrics: WERCalculator.compute(reference: "hello world", hypothesis: "hello world"),
+                c3Metrics: WERCalculator.compute(reference: "hello world", hypothesis: "hello world"),
+                logitMaxAbsDiffVsZeroVideo: 0.4, c2CompressionRatio: 1.0, c2NoSpeechProb: 0.01, avSync: sync
+            ),
+            BenchmarkClipResult(
+                id: "n1", regime: .whispered, hnrDb: 1.0, snrDb: 0.0, reference: "one two three four",
+                c1AsrText: "one two x x", c2AvsrText: "one two three x", c3ZeroVideoText: "one two x x",
+                c1Metrics: WERCalculator.compute(reference: "one two three four", hypothesis: "one two x x"),
+                c2Metrics: WERCalculator.compute(reference: "one two three four", hypothesis: "one two three x"),
+                c3Metrics: WERCalculator.compute(reference: "one two three four", hypothesis: "one two x x"),
+                logitMaxAbsDiffVsZeroVideo: 0.6, c2CompressionRatio: 1.1, c2NoSpeechProb: 0.02, avSync: sync
+            ),
+        ]
+
+        let report = WERBenchmarkRunner.summarize(clips: clips, beamSize: 5)
+        XCTAssertLessThan(report.deltaWerAv, 0)
+        XCTAssertEqual(report.gates.count, 6)
+        for gate in report.gates {
+            XCTAssertEqual(gate.passed, true, "Gate \(gate.id) failed: \(gate.detail)")
+        }
     }
 
     func testModelPathsResolutionPriorityAndDeduplication() throws {

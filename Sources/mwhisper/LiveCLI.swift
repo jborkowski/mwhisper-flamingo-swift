@@ -69,14 +69,16 @@ enum LiveCLI {
             print("Config: \(engine.model.config.summary)")
             fflush(stdout)
 
+            let beamSize = options["beam"].flatMap(Int.init) ?? 1
             let config = LiveSessionConfig(
                 weightsURL: weightsURL,
                 language: lang,
                 mode: mode,
                 cameraQuery: cameraQuery,
-                d435PipePath: options["d435-pipe"],
+                d435ControlSocketPath: options["d435-sock"] ?? options["d435-pipe"],
                 modelsDir: modelsDir,
-                includePreviewImage: !headless
+                includePreviewImage: !headless,
+                beamSize: beamSize
             )
             controller = try LiveSessionController(engine: engine, config: config)
             try controller.startCapture()
@@ -131,14 +133,15 @@ enum LiveCLI {
             ))
             fflush(stdout)
         }
-        controller.onUtteranceResult = { result, rmsDb in
+        controller.onUtteranceDiagnostics = { result, audio, sync in
             utteranceIndex += 1
             let peakMB = Double(result.peakMemoryBytes) / (1024.0 * 1024.0)
-            let dbStr = rmsDb <= -90 ? "silent" : String(format: "%.0f dB", rmsDb)
+            let dbStr = audio.rmsDb <= -90 ? "silent" : String(format: "%.0f dB", audio.rmsDb)
             print(String(
-                format: "[#%d] (%@/%@, %.2fs audio [%@], %df vid, enc %.2fs + dec %.2fs = %.2fs, RTF %.2f, %.0f MB Metal) %@",
+                format: "[#%d] (%@/%@, %.2fs audio [%@, %@, HNR %.1fdB], %df vid [held %df, skew %+.0fms], enc %.2fs + dec %.2fs = %.2fs, RTF %.2f, %.0f MB Metal) %@",
                 utteranceIndex, result.effectiveMode.rawValue, result.language,
-                result.audioDurationSec, dbStr, result.videoFrames,
+                result.audioDurationSec, dbStr, audio.regime.rawValue, audio.hnrDb,
+                result.videoFrames, sync.heldFrameCount, sync.startSkewMs,
                 result.encodeTimeSec, result.decodeTimeSec, result.totalTimeSec,
                 result.rtf, peakMB, result.text
             ))

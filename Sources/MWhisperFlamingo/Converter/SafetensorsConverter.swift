@@ -165,7 +165,7 @@ public struct SafetensorsConverter {
                 skippedKeys.append("\(sourceName) (non-tensor)")
                 continue
             }
-            let key = options.stripModelPrefix && sourceName.hasPrefix("model.") ? String(sourceName.dropFirst(6)) : sourceName
+            let key = Self.normalizeCheckpointKey(sourceName, stripModelPrefix: options.stripModelPrefix)
             rawTensors[key] = (sourceName, ref)
         }
 
@@ -303,6 +303,13 @@ public struct SafetensorsConverter {
         return manifest
     }
 
+    /// Strips optional `model.` and nested Fairseq `w2v_model.` prefixes used by `en_large_vc2_noisy.pt`.
+    public static func normalizeCheckpointKey(_ sourceName: String, stripModelPrefix: Bool = true) -> String {
+        var key = stripModelPrefix && sourceName.hasPrefix("model.") ? String(sourceName.dropFirst(6)) : sourceName
+        key = key.replacingOccurrences(of: "encoder.video_model.w2v_model.", with: "encoder.video_model.")
+        return key
+    }
+
     /// Legacy `weight_g`/`weight_v` and parametrized `original0`/`original1` weight_norm pairs.
     private static let weightNormSuffixes = [
         (g: ".weight_g", v: ".weight_v"),
@@ -310,11 +317,12 @@ public struct SafetensorsConverter {
     ]
 
     public static func shouldSkipKey(_ key: String) -> Bool {
-        key.hasSuffix(".num_batches_tracked")
-            || key.hasPrefix("encoder.video_model.feature_extractor_audio.")
-            || key.hasPrefix("encoder.video_model.final_proj.")
-            || key == "encoder.video_model.label_embs_concat"
-            || key == "encoder.video_model.mask_emb"
+        let normalized = normalizeCheckpointKey(key, stripModelPrefix: false)
+        return normalized.hasSuffix(".num_batches_tracked")
+            || normalized.hasPrefix("encoder.video_model.feature_extractor_audio.")
+            || normalized.hasPrefix("encoder.video_model.final_proj.")
+            || normalized == "encoder.video_model.label_embs_concat"
+            || normalized == "encoder.video_model.mask_emb"
     }
 
     public static func shouldKeepFloat32(_ key: String) -> Bool {

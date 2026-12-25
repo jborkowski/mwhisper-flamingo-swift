@@ -29,8 +29,19 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CD435SignalBus",
+            path: "Sources/CD435SignalBus",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("IOSurface"),
+                .linkedFramework("CoreFoundation"),
+                .linkedLibrary("c++"),
+            ]
+        ),
+        .target(
             name: "MWhisperFlamingo",
             dependencies: [
+                "CD435SignalBus",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "AvsrMouthPipeline", package: "d435-avsr-spike"),
@@ -56,6 +67,8 @@ let package = Package(
             name: "MWhisperFlamingoTests",
             dependencies: [
                 "MWhisperFlamingo",
+                "CD435SignalBus",
+                .product(name: "AvsrMouthPipeline", package: "d435-avsr-spike"),
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
             ],
@@ -63,5 +76,6 @@ let package = Package(
                 .swiftLanguageMode(.v5)
             ]
         ),
-    ]
+    ],
+    cxxLanguageStandard: .cxx20
 )

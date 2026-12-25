@@ -76,6 +76,24 @@ public final class AudioResampler {
         return Array(UnsafeBufferPointer(start: channel, count: count))
     }
 
+    /// Drains any samples buffered inside `AVAudioConverter` at end-of-utterance, then resets it.
+    public func flush() -> [Float] {
+        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: 512) else {
+            converter.reset()
+            return []
+        }
+        var nsError: NSError?
+        let status = converter.convert(to: outBuffer, error: &nsError) { _, outStatus in
+            outStatus.pointee = .endOfStream
+            return nil
+        }
+        converter.reset()
+        guard status != .error, outBuffer.frameLength > 0, let channel = outBuffer.floatChannelData?[0] else {
+            return []
+        }
+        return Array(UnsafeBufferPointer(start: channel, count: Int(outBuffer.frameLength)))
+    }
+
     public func reset() {
         converter.reset()
     }

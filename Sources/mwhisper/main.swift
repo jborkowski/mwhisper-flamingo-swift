@@ -6,8 +6,10 @@ private func usage() -> Never {
         """
         Usage:
           mwhisper convert --input <ckpt.pt> --output <model.safetensors> [--fp16] [--manifest <path.json>]
-          mwhisper decode --weights <model.safetensors> --audio <clip_16k.wav> [--video <mouth_96x96.mp4>] --lang <en|pl|...> --mode <avsr|asr> [--verify-visual]
-          mwhisper live [--weights <model.safetensors>] [--models-dir <dir>] [--lang <en|pl|...>] [--mode <avsr|asr>] [--camera <substring>] [--headless]
+          mwhisper decode --weights <model.safetensors> --audio <clip_16k.wav> [--video <mouth_96x96.mp4>] --lang <en|pl|...> --mode <avsr|asr> [--beam <n>] [--zero-video] [--visual-gate-scale <f>] [--verify-visual]
+          mwhisper eval --manifest <manifest.json> [--weights <model.safetensors>] [--lang <en|pl|...>] [--beam <n>] [--output <report.json>]
+          mwhisper live [--weights <model.safetensors>] [--models-dir <dir>] [--lang <en|pl|...>] [--mode <avsr|asr>] [--beam <n>] [--camera <substring>] [--d435-sock <path>] [--headless]
+          mwhisper d435-stream --ctrl-sock <path> [--ready <path>]
           mwhisper download <small|medium|large-v2|large-v2-clean|en-x-large|face-landmarker|all|--list> [--dir <dir>] [--no-convert] [--remove-pt]
           mwhisper permissions [--open-settings] [--always-open-settings]
         \n
@@ -91,6 +93,8 @@ do {
         let lang = options["lang"] ?? "en"
         let mode = parseDecodeMode(options)
         let snrDb = options["snr"].flatMap { Float($0) }
+        let beamSize = options["beam"].flatMap(Int.init) ?? 1
+        let visualGateScale = options["visual-gate-scale"].flatMap(Float.init) ?? 1.0
 
         let tLoad0 = CFAbsoluteTimeGetCurrent()
         let engine = try MWhisperFlamingoEngine(weightsURL: fileURL(weightsPath))
@@ -114,19 +118,23 @@ do {
             options: DecodeOptions(
                 language: lang,
                 mode: mode,
-                verifyVisualPath: flags.contains("verify-visual")
+                verifyVisualPath: flags.contains("verify-visual"),
+                beamSize: beamSize,
+                zeroVideo: flags.contains("zero-video"),
+                visualGateScale: visualGateScale
             )
         )
 
-        print("Language: \(result.language) | Mode: \(result.effectiveMode.rawValue) (requested: \(result.requestedMode.rawValue))")
+        print("Language: \(result.language) | Mode: \(result.effectiveMode.rawValue) (requested: \(result.requestedMode.rawValue), beam=\(result.beamSize))")
         print("Prompt tokens: \(result.promptTokens)")
         print("Generated tokens (\(result.generatedTokens.count)): \(result.generatedTokens)")
         print("Transcript: \(result.text)")
         print(String(
-            format: "Audio: %.3fs (%d mel frames) | Video: %d frames | Encode: %.3fs | Decode: %.3fs | Total: %.3fs | RTF: %.3f | Peak Metal: %.1f MB",
+            format: "Audio: %.3fs (%d mel frames) | Video: %d frames | Encode: %.3fs | Decode: %.3fs | Total: %.3fs | RTF: %.3f | Peak Metal: %.1f MB | noSpeech=%.3f cr=%.2f",
             result.audioDurationSec, result.audioFrames, result.videoFrames,
             result.encodeTimeSec, result.decodeTimeSec, result.totalTimeSec,
-            result.rtf, Double(result.peakMemoryBytes) / (1024.0 * 1024.0)
+            result.rtf, Double(result.peakMemoryBytes) / (1024.0 * 1024.0),
+            result.noSpeechProb, result.compressionRatio
         ))
         let gateSummary = result.gateTanhValues.map {
             String(format: "L%d(a=%.3f,f=%.3f)", $0.layer, $0.attnGateTanh, $0.ffGateTanh)
@@ -225,13 +233,39 @@ do {
             }
         }
 
+    case "eval":
+        guard let manifestPath = options["manifest"] else { usage() }
+        let lang = options["lang"] ?? "en"
+        let beamSize = options["beam"].flatMap(Int.init) ?? 1
+        let weightsURL = options["weights"].map(fileURL) ?? ModelPaths.resolveDefaultWeightsURL()
+        let manifestData = try Data(contentsOf: fileURL(manifestPath))
+        let entries = try JSONDecoder().decode([BenchmarkManifestEntry].self, from: manifestData)
+        let engine = try MWhisperFlamingoEngine(weightsURL: weightsURL)
+        let report = try WERBenchmarkRunner.run(entries: entries, engine: engine, language: lang, beamSize: beamSize)
+        print(String(
+            format: "Clips: %d | beam=%d | C1 ASR=%.2f%% | C2 AVSR=%.2f%% | C3 ZeroVideo=%.2f%% | dWER_AV=%+.2f%% (bias=%+.2f%%, lip=%+.2f%%)",
+            report.clipCount, report.beamSize,
+            report.c1AsrOverall.wer * 100, report.c2AvsrOverall.wer * 100, report.c3ZeroVideoOverall.wer * 100,
+            report.deltaWerAv * 100, report.deltaWerBias * 100, report.deltaWerRealLipMotion * 100
+        ))
+        for gate in report.gates {
+            let status = gate.passed.map { $0 ? "PASS" : "FAIL" } ?? "SKIP"
+            print("  [\(status)] \(gate.id) \(gate.name): \(gate.detail)")
+        }
+        if let outPath = options["output"] {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try enc.encode(report).write(to: fileURL(outPath))
+            print("Report written to \(outPath)")
+        }
+
     case "live":
         try LiveCLI.run(flags: flags, options: options)
 
     case "d435-stream":
-        exit(D435StreamHelper.run(
-            includePreview: flags.contains("preview"),
-            outputPath: options["out"],
+        guard let sockPath = options["ctrl-sock"] else { usage() }
+        exit(D435CaptureNode0.run(
+            controlSocketPath: sockPath,
             readyFilePath: options["ready"]
         ))
 

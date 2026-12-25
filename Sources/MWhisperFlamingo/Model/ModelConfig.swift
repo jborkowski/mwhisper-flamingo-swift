@@ -175,7 +175,10 @@ public struct WhisperFlamingoConfig: Sendable, Equatable {
             label: "nTextHead"
         )
 
-        let videoPrefix = "encoder.video_model."
+        let nestedVideoPrefix = "encoder.video_model.w2v_model."
+        let videoPrefix = shapes.keys.contains(where: { $0.hasPrefix(nestedVideoPrefix) })
+            ? nestedVideoPrefix
+            : "encoder.video_model."
         guard let nVideoState =
             dimension(shapes, videoPrefix + "encoder.layer_norm.weight", rank: 1, axis: 0)
             ?? dimension(shapes, videoPrefix + "encoder.layers.0.self_attn.q_proj.weight", rank: 2, axis: 0)

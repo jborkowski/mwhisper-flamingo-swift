@@ -174,14 +174,16 @@ public final class MouthCropper {
 
         let rawRoll: Double
         let sideLength: Double
+        // Canonical AV-HuBERT 88x88 crop ratio from 20words_mean_face.npy: 88 / 45.025 = 1.9545x mouth width.
+        let canonicalMouthScale = 1.9545
         if let le = leftEyeCenter, let re = rightEyeCenter,
            case let eyeDist = hypot(re.x - le.x, re.y - le.y), eyeDist > 8.0 {
             let (p1, p2) = le.x <= re.x ? (le, re) : (re, le)
             rawRoll = atan2(p2.y - p1.y, p2.x - p1.x)
-            sideLength = max(1.45 * eyeDist, 1.55 * mouthWidth, 44.0)
+            sideLength = max(1.60 * eyeDist, canonicalMouthScale * mouthWidth, 44.0)
         } else {
             rawRoll = -(observation.roll?.doubleValue ?? 0.0)
-            sideLength = max(1.8 * mouthWidth, 0.55 * Double(box.size.width) * width, 44.0)
+            sideLength = max(canonicalMouthScale * mouthWidth, 0.55 * Double(box.size.width) * width, 44.0)
         }
         let roll = max(-maxRoll, min(maxRoll, rawRoll))
 

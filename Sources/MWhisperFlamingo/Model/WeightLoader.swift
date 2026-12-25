@@ -7,6 +7,13 @@ public struct WeightLoadReport: Sendable {
     public let totalParams: Int
     public let dtypeCounts: [String: Int]
     public let skippedKeys: [String]
+
+    public init(tensorCount: Int, totalParams: Int, dtypeCounts: [String: Int], skippedKeys: [String]) {
+        self.tensorCount = tensorCount
+        self.totalParams = totalParams
+        self.dtypeCounts = dtypeCounts
+        self.skippedKeys = skippedKeys
+    }
 }
 
 public enum WeightLoaderError: Error, CustomStringConvertible {

@@ -13,26 +13,29 @@ public struct LiveSessionConfig: Sendable {
     public let language: String
     public let mode: DecodeMode
     public let cameraQuery: String?
-    public let d435PipePath: String?
+    public let d435ControlSocketPath: String?
     public let modelsDir: URL?
     public let includePreviewImage: Bool
+    public let beamSize: Int
 
     public init(
         weightsURL: URL,
         language: String = "en",
         mode: DecodeMode = .avsr,
         cameraQuery: String? = nil,
-        d435PipePath: String? = nil,
+        d435ControlSocketPath: String? = nil,
         modelsDir: URL? = nil,
-        includePreviewImage: Bool = true
+        includePreviewImage: Bool = true,
+        beamSize: Int = 1
     ) {
         self.weightsURL = weightsURL
         self.language = language
         self.mode = mode
         self.cameraQuery = cameraQuery
-        self.d435PipePath = d435PipePath
+        self.d435ControlSocketPath = d435ControlSocketPath
         self.modelsDir = modelsDir
         self.includePreviewImage = includePreviewImage
+        self.beamSize = max(1, beamSize)
     }
 
     fileprivate func replacing(
@@ -46,9 +49,10 @@ public struct LiveSessionConfig: Sendable {
             language: language ?? self.language,
             mode: mode ?? self.mode,
             cameraQuery: cameraQuery,
-            d435PipePath: d435PipePath,
+            d435ControlSocketPath: d435ControlSocketPath,
             modelsDir: modelsDir ?? self.modelsDir,
-            includePreviewImage: includePreviewImage
+            includePreviewImage: includePreviewImage,
+            beamSize: beamSize
         )
     }
 }
@@ -84,6 +88,7 @@ public final class LiveSessionController {
     public var onPartialResult: ((DecodeResult) -> Void)?
     public var onDecodeResult: ((DecodeResult) -> Void)?
     public var onUtteranceResult: ((_ result: DecodeResult, _ audioRmsDb: Float) -> Void)?
+    public var onUtteranceDiagnostics: ((_ result: DecodeResult, _ audio: AudioDiagnostics, _ sync: AVSyncDiagnostics) -> Void)?
     public var onStatusMessage: ((String) -> Void)?
 
     public var state: LiveSessionState { locked { _state } }
@@ -99,8 +104,8 @@ public final class LiveSessionController {
                     includePreviewImage: config.includePreviewImage
                 )
             }
-            if let pipePath = config.d435PipePath?.trimmingCharacters(in: .whitespacesAndNewlines), !pipePath.isEmpty {
-                let d435 = try LiveD435Capture(fifoPath: pipePath, includePreviewImage: config.includePreviewImage)
+            if let sockPath = config.d435ControlSocketPath?.trimmingCharacters(in: .whitespacesAndNewlines), !sockPath.isEmpty {
+                let d435 = try LiveD435Capture(controlSocketPath: sockPath, includePreviewImage: config.includePreviewImage)
                 self.persistentD435Source = d435
                 self.videoSource = d435
             } else {
@@ -302,12 +307,13 @@ public final class LiveSessionController {
         switch _state {
         case .idle:
             let started = Date()
+            let fenceNs = MonotonicClock.nowNs()
             _state = .recording(startedAt: started)
             recordingGeneration += 1
             let gen = recordingGeneration
             partialInFlight = false
-            videoSource?.beginUtterance()
-            audioCapture.beginUtterance()
+            videoSource?.beginUtterance(atNs: fenceNs)
+            audioCapture.beginUtterance(atNs: fenceNs)
             startStreamingTimerLocked(generation: gen)
             stateLock.unlock()
             onStateChange?(.recording(startedAt: started))
@@ -317,24 +323,36 @@ public final class LiveSessionController {
             _state = .decoding
             recordingGeneration += 1
             cancelStreamingTimerLocked()
-            let videoFrames = videoSource?.endUtterance() ?? []
-            let audioSamples = audioCapture.endUtterance()
+            let endFenceNs = MonotonicClock.nowNs()
+            let audio = audioCapture.endUtterance(atNs: endFenceNs)
+            let targetFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audio.samples.count)
+            let videoAligned = videoSource?.endUtterance(
+                audioStartNs: audio.startNs,
+                audioEndNs: audio.endNs,
+                targetFrameCount: targetFrames
+            ) ?? (
+                frames: [],
+                sync: AVSyncDiagnostics(
+                    startSkewMs: 0, rawFrameCount: 0, resampledFrameCount: 0, heldFrameCount: 0,
+                    maxInterFrameGapMs: 0, poseOkRatio: 0, warp3DRatio: 0, blurOkRatio: 0
+                )
+            )
             let language = config.language
             let mode = config.mode
+            let beamSize = config.beamSize
             let activeEngine = engine
             stateLock.unlock()
 
-            if audioSamples.count < Self.minimumAudioSamples {
+            if audio.samples.count < Self.minimumAudioSamples {
                 setState(.idle)
                 onStatusMessage?("Recording too short (<0.2s) — ignored.")
                 return false
             }
 
-            let (peak, rmsDb) = Self.measureAudioLevels(audioSamples)
-            if peak < 0.002 {
+            if audio.diagnostics.peak < 0.002 {
                 onStatusMessage?(String(
                     format: "Warning: recorded audio is nearly silent (%.0f dB) — check microphone selection.",
-                    rmsDb
+                    audio.diagnostics.rmsDb
                 ))
             }
 
@@ -343,10 +361,12 @@ public final class LiveSessionController {
                 guard let self else { return }
                 do {
                     let result = try Self.decode(
-                        activeEngine, audio: audioSamples, video: videoFrames, language: language, mode: mode
+                        activeEngine, audio: audio.samples, video: videoAligned.frames,
+                        language: language, mode: mode, beamSize: beamSize
                     )
                     self.setState(.idle)
-                    self.onUtteranceResult?(result, rmsDb)
+                    self.onUtteranceDiagnostics?(result, audio.diagnostics, videoAligned.sync)
+                    self.onUtteranceResult?(result, audio.diagnostics.rmsDb)
                     self.onDecodeResult?(result)
                 } catch {
                     self.setState(.idle)
@@ -404,7 +424,13 @@ public final class LiveSessionController {
             stateLock.unlock()
             return
         }
-        let videoSnapshot = videoSource?.currentRecordedFramesSnapshot() ?? []
+        let bounds = audioCapture.currentUtteranceBoundsNs()
+        let targetFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audioSnapshot.count)
+        let videoSnapshot = videoSource?.currentRecordedFramesSnapshot(
+            audioStartNs: bounds.startNs,
+            audioEndNs: bounds.endNs,
+            targetFrameCount: targetFrames
+        ) ?? []
         let language = config.language
         let mode = config.mode
         let activeEngine = engine
@@ -414,9 +440,13 @@ public final class LiveSessionController {
         decodeQueue.async { [weak self] in
             guard let self else { return }
             defer { self.locked { self.partialInFlight = false } }
-            // A failed partial is dropped; the final decode reports any fatal error.
+            // Cancel immediately when PTT stops so final utterance decode never stalls behind a partial.
+            let shouldCancel: @Sendable () -> Bool = { [weak self] in
+                !(self?.isRecording(generation: generation) ?? false)
+            }
             guard let result = try? Self.decode(
-                activeEngine, audio: audioSnapshot, video: videoSnapshot, language: language, mode: mode
+                activeEngine, audio: audioSnapshot, video: videoSnapshot,
+                language: language, mode: mode, beamSize: 1, shouldCancel: shouldCancel
             ), self.isRecording(generation: generation) else { return }
             self.onPartialResult?(result)
         }
@@ -427,26 +457,20 @@ public final class LiveSessionController {
         audio: [Float],
         video: [[Float]],
         language: String,
-        mode: DecodeMode
+        mode: DecodeMode,
+        beamSize: Int = 1,
+        shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> DecodeResult {
         try engine.decode(
             audioSamples16k: audio,
             normalizedVideoFrames88x88: mode == .avsr ? video : nil,
-            options: DecodeOptions(language: language, mode: mode)
+            options: DecodeOptions(
+                language: language,
+                mode: mode,
+                beamSize: beamSize,
+                shouldCancel: shouldCancel
+            )
         )
-    }
-
-    private static func measureAudioLevels(_ samples: [Float]) -> (peak: Float, rmsDb: Float) {
-        guard !samples.isEmpty else { return (0, -96.0) }
-        var peak: Float = 0
-        var sumSq = 0.0
-        for s in samples {
-            peak = max(peak, abs(s))
-            sumSq += Double(s) * Double(s)
-        }
-        let rms = Float((sumSq / Double(samples.count)).squareRoot())
-        let rmsDb: Float = rms > 1e-6 ? 20.0 * log10f(rms) : -96.0
-        return (peak, rmsDb)
     }
 
     private static func liveError(code: Int, _ message: String) -> NSError {

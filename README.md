@@ -8,21 +8,22 @@ Native Swift + MLX Apple Silicon inference engine and live macOS app (`MWhisperL
 ## Requirements
 
 - macOS 14+ on Apple Silicon (`arm64`)
-- Xcode / Swift 6.0+
+- Xcode 27 and [uv](https://docs.astral.sh/uv/) for the build
+- D435i tracking requires macOS 27+ and Apple Neural Engine
 - [`just`](https://github.com/casey/just)
 - Optional: Intel RealSense D435i (`sudo` is used only for the D435i USB capture helper)
 
 ## Build, Permissions & Tests
 
 ```bash
-just build      # Build Release binary, stage frameworks/face_landmarker.task, sign MWhisperLive.app
+just build      # Build Release binary, compile ANE models, sign MWhisperLive.app
 just register   # Register MWhisperLive.app and prompt for Camera & Microphone access
 just test       # Build and run the XCTest suite
 ```
 
 ## Model Paths & Conversion
 
-Both `.safetensors` weights and `face_landmarker.task` are discovered in priority order:
+The app looks for `.safetensors` weights in this order.
 
 1. `--models-dir <dir>` (CLI flag; supports `~`)
 2. `MWHISPER_MODELS_DIR` environment variable (supports `~` and `:`-separated directories)
@@ -30,7 +31,7 @@ Both `.safetensors` weights and `face_landmarker.task` are discovered in priorit
 4. `./models/` (and up to 4 parent directories from `MWhisperLive.app`)
 5. `~/mwhisper-models/`
 
-If `face_landmarker.task` is not found in `MWHISPER_MODELS_DIR`, `./models/`, or `~/mwhisper-models/`, `just build` downloads it from Google MediaPipe into `models/face_landmarker.task` and bundles it into `MWhisperLive.app/Contents/Resources/`.
+If `face_landmarker.task` is not found in `MWHISPER_MODELS_DIR`, `./models/`, or `~/mwhisper-models/`, `just build` downloads it from Google MediaPipe into `models/face_landmarker.task` and uses it as the source for `scripts/compile_ane.py`. The script requires the official float16 v1 task and runs in an isolated Python 3.14 environment. It bundles `face_landmarker_ane.task` for NPU detection and tracking, plus `face_blendshapes.aimodel` for the 52 expression scores through Core AI. Run `just build` after changing either model.
 
 ### Downloading Models
 
@@ -84,7 +85,7 @@ just live en avsr "" --headless                  # Terminal-only mode (Space/Ent
 - **Mic:** — select any CoreAudio input device live (with **Refresh Mics…**); inactive default inputs (such as Corsair `Capture Inactive`) are skipped automatically.
 - **Push-to-talk & streaming** — press `Space` or `Enter` (or click **Start Recording**) to record and stop; partial `LIVE:` captions stream every ~0.8 s alongside video FPS, pose/depth, mic dB, decode timing, RTF, and peak Metal memory metrics.
 
-## Offline Decoding
+## Offline Decoding & 4-Condition WER Evaluation
 
 ```bash
 just run                                         # Decode demo clip (checks ./models, MWHISPER_MODELS_DIR, ~/mwhisper-models)
@@ -93,5 +94,11 @@ just run                                         # Decode demo clip (checks ./mo
   --audio models/demo/muavic_en_aoGJP02CtPA_00002.wav \
   --video models/demo/muavic_en_aoGJP02CtPA_00002.mp4 \
   --lang en \
-  --mode avsr
+  --mode avsr \
+  --beam 5 \
+  --verify-visual
+just eval manifest.json ~/mwhisper-models/mwhisper-flamingo-small-fp16.safetensors en 5
 ```
+
+- **No `.vsr` mode on Whisper-Flamingo:** `mWhisper-Flamingo` supports `.asr` and `.avsr` only. Pure `0 dB` VSR hits an 11-viseme homophene ceiling (`17.6%–24.7%` LRS3, `47.0%–73.7%` WildVSR); for soft `30–50 dB SPL` whispered speech, live sessions stratify `voiced` vs `whispered` (HNR dB) and guard against PTT click dynamic-range compression.
+- **D435i macOS Signal Graph:** `mwhisper d435-stream --ctrl-sock <path>` runs minimal `UID 0` capture + `rs2::align` over an unlinked `0600` SHM SPSC ring (`AF_UNIX` `SCM_RIGHTS`), keeping MediaPipe, 3D pose (`/vision/face_pose_3d`), metric 3D lip landmarks (`/vision/landmarks_3d`), semantic depth/lip masks (`/vision/lip_mask`), and `25 fps` `/avsr/mouth_roi_88` unprivileged inside `MWhisperLive.app` with `CLOCK_UPTIME_RAW` alignment (`mHostTime` domain) and lazy mount pause (`0%` capture burn when paused).

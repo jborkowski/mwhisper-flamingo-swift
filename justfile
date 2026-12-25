@@ -72,7 +72,8 @@ build:
       fi
     fi
     if [[ -n "$face_task" ]]; then
-      cp "$face_task" "$app/Contents/Resources/face_landmarker.task"
+      uv run --script scripts/compile_ane.py "$face_task" models
+      cp -R models/face_landmarker_ane.task models/face_blendshapes.aimodel "$app/Contents/Resources/"
     fi
 
     cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -183,6 +184,17 @@ convert-all dir="":
       echo "No top-level *.pt files found in $target_dir."
     fi
 
+# Run 4-condition C1-C4 WER ablation and G1-G6 readiness gate evaluation
+eval manifest weights="" lang="en" beam="1" *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    expand_tilde() { if [[ "$1" == "~" ]]; then printf '%s\n' "$HOME"; else printf '%s\n' "${1/#\~\//$HOME/}"; fi; }
+    w="$(expand_tilde "{{weights}}")"
+    w_args=()
+    if [[ -n "$w" ]]; then w_args=(--weights "$w"); fi
+    extra=({{args}})
+    ./build/Release/mwhisper eval --manifest "$(expand_tilde "{{manifest}}")" "${w_args[@]+"${w_args[@]}"}" --lang "{{lang}}" --beam "{{beam}}" "${extra[@]+"${extra[@]}"}"
+
 # Run audio+video decode on a demo clip
 run audio="models/demo/muavic_en_aoGJP02CtPA_00002.wav" video="models/demo/muavic_en_aoGJP02CtPA_00002.mp4" lang="en" weights="models/mwhisper-flamingo-small-fp16.safetensors":
     #!/usr/bin/env bash
@@ -261,7 +273,7 @@ live lang="en" mode="avsr" weights="" *args:
     done
 
     app="$(pwd)/build/Release/MWhisperLive.app"
-    if [[ ! -d "$app" ]]; then
+    if [[ ! -f "$app/Contents/Resources/face_landmarker_ane.task" ]]; then
       just build
     fi
 
@@ -291,7 +303,8 @@ live lang="en" mode="avsr" weights="" *args:
       exec ./build/Release/mwhisper live "${model_args[@]+"${model_args[@]}"}" --lang "{{lang}}" --mode "{{mode}}" "${extra[@]+"${extra[@]}"}"
     fi
 
-    tmp_dir="$(mktemp -d)"
+    tmp_dir="$(mktemp -d /tmp/mw435.XXXXXX)"
+    chmod 700 "$tmp_dir"
     tmp_log="$tmp_dir/live.log"
     touch "$tmp_log"
     d435_pid=""
@@ -314,11 +327,10 @@ live lang="en" mode="avsr" weights="" *args:
     if [[ "$skip_d435" -eq 0 ]] && has_realsense; then
       authenticate_sudo_for_realsense
       if sudo -n true 2>/dev/null; then
-        fifo="$tmp_dir/d435.fifo"
+        sock="$tmp_dir/ctrl.sock"
         ready="$tmp_dir/d435.ready"
         d435_err="$tmp_dir/d435.err"
-        mkfifo "$fifo"
-        sudo -n "$app/Contents/MacOS/mwhisper" d435-stream --preview --out "$fifo" --ready "$ready" </dev/null 2>"$d435_err" &
+        sudo -n "$app/Contents/MacOS/mwhisper" d435-stream --ctrl-sock "$sock" --ready "$ready" </dev/null 2>"$d435_err" &
         d435_pid=$!
         for _ in $(seq 1 150); do
           [[ -f "$ready" ]] && break
@@ -326,7 +338,7 @@ live lang="en" mode="avsr" weights="" *args:
           sleep 0.1
         done
         if [[ -f "$ready" ]]; then
-          d435_args=(--d435-pipe "$fifo")
+          d435_args=(--d435-sock "$sock")
         else
           echo "D435i helper failed to start: $(tr '\n' ' ' < "$d435_err" 2>/dev/null); falling back to system camera." >&2
           d435_pid=""

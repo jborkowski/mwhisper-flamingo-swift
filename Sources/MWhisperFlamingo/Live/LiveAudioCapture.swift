@@ -34,6 +34,20 @@ public enum LiveAudioCaptureError: Error, CustomStringConvertible {
     }
 }
 
+public struct CapturedAudioUtterance: Sendable {
+    public let samples: [Float]
+    public let startNs: UInt64
+    public let endNs: UInt64
+    public let diagnostics: AudioDiagnostics
+
+    public init(samples: [Float], startNs: UInt64, endNs: UInt64, diagnostics: AudioDiagnostics) {
+        self.samples = samples
+        self.startNs = startNs
+        self.endNs = endNs
+        self.diagnostics = diagnostics
+    }
+}
+
 /// Captures live microphone audio via `AVAudioEngine` and converts it cleanly to 16 kHz mono Float32.
 public final class LiveAudioCapture {
     public static let maxDurationSec: Int = 30
@@ -44,6 +58,9 @@ public final class LiveAudioCapture {
     private var resampler: AudioResampler?
     private var isRecording = false
     private var samples: [Float] = []
+    private var utteranceStartNs: UInt64 = 0
+    private var firstBufferStartNs: UInt64?
+    private var lastBufferEndNs: UInt64 = 0
     private var tapInstalled = false
     private var isRunning = false
     private var explicitDeviceID: AudioDeviceID?
@@ -227,8 +244,8 @@ public final class LiveAudioCapture {
             tapInstalled = false
         }
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-            self?.handleTapBuffer(buffer)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, when in
+            self?.handleTapBuffer(buffer, when: when)
         }
         tapInstalled = true
 
@@ -271,21 +288,47 @@ public final class LiveAudioCapture {
         lock.unlock()
     }
 
-    public func beginUtterance() {
+    public func beginUtterance(atNs fenceNs: UInt64 = MonotonicClock.nowNs()) {
         lock.lock()
         samples.removeAll(keepingCapacity: true)
         resampler?.reset()
+        utteranceStartNs = fenceNs
+        firstBufferStartNs = nil
+        lastBufferEndNs = fenceNs
         isRecording = true
         lock.unlock()
     }
 
-    public func endUtterance() -> [Float] {
+    public func endUtterance(atNs fenceNs: UInt64) -> CapturedAudioUtterance {
         lock.lock()
         isRecording = false
-        let captured = samples
+        let flushed = resampler?.flush() ?? []
+        var captured = samples
+        if !flushed.isEmpty {
+            captured.append(contentsOf: flushed.prefix(max(0, Self.maxSamples - captured.count)))
+        }
+        let startNs = firstBufferStartNs ?? utteranceStartNs
+        let endNs = max(startNs, lastBufferEndNs > 0 ? lastBufferEndNs : fenceNs)
         samples.removeAll(keepingCapacity: true)
+        firstBufferStartNs = nil
+        lastBufferEndNs = 0
         lock.unlock()
-        return captured
+
+        let conditioned = AudioConditioner.conditionLiveUtterance(
+            samples: captured,
+            startNs: startNs,
+            endNs: endNs
+        )
+        return CapturedAudioUtterance(
+            samples: conditioned.samples,
+            startNs: conditioned.startNs,
+            endNs: conditioned.endNs,
+            diagnostics: conditioned.diagnostics
+        )
+    }
+
+    public func endUtterance() -> [Float] {
+        endUtterance(atNs: MonotonicClock.nowNs()).samples
     }
 
     public func currentSamplesSnapshot() -> [Float] {
@@ -294,19 +337,41 @@ public final class LiveAudioCapture {
         return samples
     }
 
+    public func currentUtteranceBoundsNs() -> (startNs: UInt64, endNs: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        let start = firstBufferStartNs ?? utteranceStartNs
+        let end = max(start, lastBufferEndNs > 0 ? lastBufferEndNs : MonotonicClock.nowNs())
+        return (start, end)
+    }
+
     public func currentRecordedSampleCount() -> Int {
         lock.lock()
         defer { lock.unlock() }
         return samples.count
     }
 
-    private func handleTapBuffer(_ buffer: AVAudioPCMBuffer) {
+    private func handleTapBuffer(_ buffer: AVAudioPCMBuffer, when: AVAudioTime?) {
+        let hostStartNs: UInt64
+        if let when, when.isHostTimeValid, when.hostTime > 0 {
+            hostStartNs = MonotonicClock.hostTicksToNs(when.hostTime)
+        } else {
+            hostStartNs = MonotonicClock.nowNs()
+        }
+        let bufferDurationNs = buffer.format.sampleRate > 0
+            ? UInt64(Double(buffer.frameLength) / buffer.format.sampleRate * 1_000_000_000.0)
+            : 0
+
         lock.lock()
         guard let resampler, let converted = try? resampler.convert(buffer) else {
             lock.unlock()
             return
         }
         if isRecording {
+            if firstBufferStartNs == nil {
+                firstBufferStartNs = hostStartNs
+            }
+            lastBufferEndNs = hostStartNs &+ bufferDurationNs
             samples.append(contentsOf: converted.prefix(max(0, Self.maxSamples - samples.count)))
         }
         let levelCallback = onLevel

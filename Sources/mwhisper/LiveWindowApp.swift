@@ -848,16 +848,17 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                 )
             }
         }
-        controller.onUtteranceResult = { [weak self] result, rmsDb in
+        controller.onUtteranceDiagnostics = { [weak self] result, audio, sync in
             guard let self else { return }
             self.utteranceIndex += 1
             let idx = self.utteranceIndex
             let peakMB = Double(result.peakMemoryBytes) / (1024.0 * 1024.0)
-            let dbStr = rmsDb <= -90 ? "silent" : String(format: "%.0f dB", rmsDb)
+            let dbStr = audio.rmsDb <= -90 ? "silent" : String(format: "%.0f dB", audio.rmsDb)
             let summary = String(
-                format: "[#%d] (%@/%@, %.2fs audio [%@], %df vid, enc %.2fs + dec %.2fs = %.2fs, RTF %.2f, %.0f MB Metal)\n%@\n",
+                format: "[#%d] (%@/%@, %.2fs audio [%@, %@, HNR %.1fdB], %df vid [held %df, skew %+.0fms], enc %.2fs + dec %.2fs = %.2fs, RTF %.2f, %.0f MB Metal)\n%@\n",
                 idx, result.effectiveMode.rawValue, result.language,
-                result.audioDurationSec, dbStr, result.videoFrames,
+                result.audioDurationSec, dbStr, audio.regime.rawValue, audio.hnrDb,
+                result.videoFrames, sync.heldFrameCount, sync.startSkewMs,
                 result.encodeTimeSec, result.decodeTimeSec, result.totalTimeSec,
                 result.rtf, peakMB, result.text
             )
@@ -867,8 +868,8 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                 self.liveCaptionLabel.isHidden = true
                 self.liveCaptionLabel.stringValue = ""
                 self.lastDecodeSummary = String(
-                    format: "%.2fs [%@] · %df · enc %.2fs · dec %.2fs · RTF %.2f · %.0f MB",
-                    result.audioDurationSec, dbStr, result.videoFrames,
+                    format: "%.2fs [%@ %@] · %df (held %d) · enc %.2fs · dec %.2fs · RTF %.2f · %.0f MB",
+                    result.audioDurationSec, dbStr, audio.regime.rawValue, result.videoFrames, sync.heldFrameCount,
                     result.encodeTimeSec, result.decodeTimeSec, result.rtf, peakMB
                 )
                 self.updateAudioDecodeMetricsLabel()

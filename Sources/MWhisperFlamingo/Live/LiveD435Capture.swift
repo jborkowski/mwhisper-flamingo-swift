@@ -1,4 +1,5 @@
 import AvsrMouthPipeline
+import CD435SignalBus
 import CoreGraphics
 import Darwin
 import Foundation
@@ -12,564 +13,47 @@ public enum LiveD435CaptureError: Error, CustomStringConvertible {
     public var description: String {
         switch self {
         case .faceLandmarkerModelNotFound(let searched):
-            return "face_landmarker.task not found (searched: \(searched.joined(separator: ", ")))"
+            return "face_landmarker_ane.task not found (searched: \(searched.joined(separator: ", ")))"
         case .pipelineInitFailed(let detail):
             return detail
         }
     }
 }
 
-/// Fixed little-endian binary wire protocol for streaming RealSense D435i frames
-/// from the root `mwhisper d435-stream` helper to the unprivileged `MWhisperLive.app` parent.
-public enum D435StreamProtocol {
-    public static let readyMagic: UInt32 = 0x4434_5244 // "D4RD"
-    public static let frameMagic: UInt32 = 0x4434_3335 // "D435"
-    public static let readyPacketBytes: Int = 8
-    public static let frameHeaderBytes: Int = 92
-
-    public static let flagHasEmitted: UInt32 = 1 << 0
-    public static let flagHasRoi: UInt32 = 1 << 1
-    public static let flagPoseOk: UInt32 = 1 << 2
-    public static let flagHasQuad3d: UInt32 = 1 << 3
-    public static let flagHasPreviewRGB: UInt32 = 1 << 4
-    public static let flagHasRoi96: UInt32 = 1 << 5
-
-    public struct Packet: Sendable, Equatable {
-        public var flags: UInt32
-        public var hostMonotonicNs: UInt64
-        public var warpMode: Int32
-        public var frameWidth: Int
-        public var frameHeight: Int
-        public var previewWidth: Int
-        public var previewHeight: Int
-        public var yawDeg: Float
-        public var pitchDeg: Float
-        public var noseDepthM: Float
-        public var quad3dPx: [Float] // exactly 8 floats
-        public var tensor88x88: [Float] // 0 or 7744 floats
-        public var roi96x96Gray: [UInt8] // 0 or 9216 bytes
-        public var previewRGB: [UInt8] // 0 or previewWidth * previewHeight * 3 bytes
-
-        public init(
-            flags: UInt32,
-            hostMonotonicNs: UInt64,
-            warpMode: Int32,
-            frameWidth: Int,
-            frameHeight: Int,
-            previewWidth: Int,
-            previewHeight: Int,
-            yawDeg: Float,
-            pitchDeg: Float,
-            noseDepthM: Float,
-            quad3dPx: [Float],
-            tensor88x88: [Float],
-            roi96x96Gray: [UInt8],
-            previewRGB: [UInt8]
-        ) {
-            self.flags = flags
-            self.hostMonotonicNs = hostMonotonicNs
-            self.warpMode = warpMode
-            self.frameWidth = frameWidth
-            self.frameHeight = frameHeight
-            self.previewWidth = previewWidth
-            self.previewHeight = previewHeight
-            self.yawDeg = yawDeg
-            self.pitchDeg = pitchDeg
-            self.noseDepthM = noseDepthM
-            self.quad3dPx = quad3dPx.count == 8 ? quad3dPx : [Float](repeating: 0, count: 8)
-            self.tensor88x88 = tensor88x88
-            self.roi96x96Gray = roi96x96Gray
-            self.previewRGB = previewRGB
-        }
-    }
-
-    public static func encodeReadyPacket(status: UInt32 = 0) -> [UInt8] {
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(readyPacketBytes)
-        appendUInt32LE(&bytes, readyMagic)
-        appendUInt32LE(&bytes, status)
-        return bytes
-    }
-
-    public static func decodeReadyPacket(_ bytes: [UInt8]) -> UInt32? {
-        guard bytes.count == readyPacketBytes else { return nil }
-        guard readUInt32LE(bytes, at: 0) == readyMagic else { return nil }
-        return readUInt32LE(bytes, at: 4)
-    }
-
-    public static func encodeHeader(for packet: Packet) -> [UInt8] {
-        let tensorByteCount = UInt32(packet.tensor88x88.count * MemoryLayout<Float>.size)
-        let roi96ByteCount = UInt32(packet.roi96x96Gray.count)
-        let previewByteCount = UInt32(packet.previewRGB.count)
-
-        var hdr: [UInt8] = []
-        hdr.reserveCapacity(frameHeaderBytes)
-        appendUInt32LE(&hdr, frameMagic)
-        appendUInt32LE(&hdr, packet.flags)
-        appendUInt64LE(&hdr, packet.hostMonotonicNs)
-        appendUInt32LE(&hdr, UInt32(bitPattern: packet.warpMode))
-        appendUInt32LE(&hdr, UInt32(max(0, packet.frameWidth)))
-        appendUInt32LE(&hdr, UInt32(max(0, packet.frameHeight)))
-        appendUInt32LE(&hdr, UInt32(max(0, packet.previewWidth)))
-        appendUInt32LE(&hdr, UInt32(max(0, packet.previewHeight)))
-        appendUInt32LE(&hdr, packet.yawDeg.bitPattern)
-        appendUInt32LE(&hdr, packet.pitchDeg.bitPattern)
-        appendUInt32LE(&hdr, packet.noseDepthM.bitPattern)
-        for i in 0..<8 {
-            let v: Float = i < packet.quad3dPx.count ? packet.quad3dPx[i] : 0
-            appendUInt32LE(&hdr, v.bitPattern)
-        }
-        appendUInt32LE(&hdr, tensorByteCount)
-        appendUInt32LE(&hdr, roi96ByteCount)
-        appendUInt32LE(&hdr, previewByteCount)
-        assert(hdr.count == frameHeaderBytes)
-        return hdr
-    }
-
-    public struct DecodedHeader: Sendable {
-        public let flags: UInt32
-        public let hostMonotonicNs: UInt64
-        public let warpMode: Int32
-        public let frameWidth: Int
-        public let frameHeight: Int
-        public let previewWidth: Int
-        public let previewHeight: Int
-        public let yawDeg: Float
-        public let pitchDeg: Float
-        public let noseDepthM: Float
-        public let quad3dPx: [Float]
-        public let tensorByteCount: Int
-        public let roi96ByteCount: Int
-        public let previewByteCount: Int
-    }
-
-    public static func decodeHeader(_ bytes: [UInt8]) -> DecodedHeader? {
-        guard bytes.count == frameHeaderBytes else { return nil }
-        guard readUInt32LE(bytes, at: 0) == frameMagic else { return nil }
-        let flags = readUInt32LE(bytes, at: 4)
-        let hostNs = readUInt64LE(bytes, at: 8)
-        let warpMode = Int32(bitPattern: readUInt32LE(bytes, at: 16))
-        let frameW = Int(readUInt32LE(bytes, at: 20))
-        let frameH = Int(readUInt32LE(bytes, at: 24))
-        let prevW = Int(readUInt32LE(bytes, at: 28))
-        let prevH = Int(readUInt32LE(bytes, at: 32))
-        let yaw = Float(bitPattern: readUInt32LE(bytes, at: 36))
-        let pitch = Float(bitPattern: readUInt32LE(bytes, at: 40))
-        let depth = Float(bitPattern: readUInt32LE(bytes, at: 44))
-        let quad = (0..<8).map { Float(bitPattern: readUInt32LE(bytes, at: 48 + $0 * 4)) }
-        let tensorBytes = Int(readUInt32LE(bytes, at: 80))
-        let roi96Bytes = Int(readUInt32LE(bytes, at: 84))
-        let previewBytes = Int(readUInt32LE(bytes, at: 88))
-        guard tensorBytes == 0 || tensorBytes == VideoPreprocessor.cropPixels * 4 else { return nil }
-        guard roi96Bytes == 0 || roi96Bytes == 96 * 96 else { return nil }
-        guard previewBytes <= 16 * 1024 * 1024 else { return nil }
-        return DecodedHeader(
-            flags: flags,
-            hostMonotonicNs: hostNs,
-            warpMode: warpMode,
-            frameWidth: frameW,
-            frameHeight: frameH,
-            previewWidth: prevW,
-            previewHeight: prevH,
-            yawDeg: yaw,
-            pitchDeg: pitch,
-            noseDepthM: depth,
-            quad3dPx: quad,
-            tensorByteCount: tensorBytes,
-            roi96ByteCount: roi96Bytes,
-            previewByteCount: previewBytes
-        )
-    }
-
-    public static func encodePacket(_ packet: Packet) -> Data {
-        let hdr = encodeHeader(for: packet)
-        let tensorBytes = packet.tensor88x88.count * 4
-        var data = Data()
-        data.reserveCapacity(hdr.count + tensorBytes + packet.roi96x96Gray.count + packet.previewRGB.count)
-        data.append(contentsOf: hdr)
-        for f in packet.tensor88x88 {
-            var le = f.bitPattern.littleEndian
-            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-        }
-        data.append(contentsOf: packet.roi96x96Gray)
-        data.append(contentsOf: packet.previewRGB)
-        return data
-    }
-
-    public static func decodePacket(_ data: Data) -> Packet? {
-        guard data.count >= frameHeaderBytes else { return nil }
-        let hdrBytes = [UInt8](data.prefix(frameHeaderBytes))
-        guard let hdr = decodeHeader(hdrBytes) else { return nil }
-        let expectedTotal = frameHeaderBytes + hdr.tensorByteCount + hdr.roi96ByteCount + hdr.previewByteCount
-        guard data.count == expectedTotal else { return nil }
-
-        var offset = data.startIndex + frameHeaderBytes
-        let tensorFloats = data[offset..<(offset + hdr.tensorByteCount)].withUnsafeBytes { decodeFloatsLE($0) }
-        offset += hdr.tensorByteCount
-
-        let roi96 = [UInt8](data[offset..<(offset + hdr.roi96ByteCount)])
-        offset += hdr.roi96ByteCount
-        let preview = [UInt8](data[offset..<(offset + hdr.previewByteCount)])
-
-        return Packet(
-            flags: hdr.flags,
-            hostMonotonicNs: hdr.hostMonotonicNs,
-            warpMode: hdr.warpMode,
-            frameWidth: hdr.frameWidth,
-            frameHeight: hdr.frameHeight,
-            previewWidth: hdr.previewWidth,
-            previewHeight: hdr.previewHeight,
-            yawDeg: hdr.yawDeg,
-            pitchDeg: hdr.pitchDeg,
-            noseDepthM: hdr.noseDepthM,
-            quad3dPx: hdr.quad3dPx,
-            tensor88x88: tensorFloats,
-            roi96x96Gray: roi96,
-            previewRGB: preview
-        )
-    }
-
-    static func writeAll(fd: Int32, bytes: UnsafeRawPointer, count: Int) -> Bool {
-        var written = 0
-        while written < count {
-            let n = Darwin.write(fd, bytes.advanced(by: written), count - written)
-            if n > 0 {
-                written += n
-            } else if n < 0 && errno == EINTR {
-                continue
-            } else {
-                return false
-            }
-        }
-        return true
-    }
-
-    static func readExact(fd: Int32, buffer: UnsafeMutableRawPointer, count: Int) -> Bool {
-        var total = 0
-        while total < count {
-            let n = Darwin.read(fd, buffer.advanced(by: total), count - total)
-            if n > 0 {
-                total += n
-            } else if n < 0 && errno == EINTR {
-                continue
-            } else {
-                return false
-            }
-        }
-        return true
-    }
-
-    static func decodeFloatsLE(_ raw: UnsafeRawBufferPointer) -> [Float] {
-        guard let base = raw.baseAddress else { return [] }
-        return (0..<raw.count / 4).map {
-            Float(bitPattern: UInt32(littleEndian: base.loadUnaligned(fromByteOffset: $0 * 4, as: UInt32.self)))
-        }
-    }
-
-    private static func appendUInt32LE(_ out: inout [UInt8], _ value: UInt32) {
-        let le = value.littleEndian
-        out.append(UInt8(truncatingIfNeeded: le))
-        out.append(UInt8(truncatingIfNeeded: le >> 8))
-        out.append(UInt8(truncatingIfNeeded: le >> 16))
-        out.append(UInt8(truncatingIfNeeded: le >> 24))
-    }
-
-    private static func appendUInt64LE(_ out: inout [UInt8], _ value: UInt64) {
-        appendUInt32LE(&out, UInt32(truncatingIfNeeded: value))
-        appendUInt32LE(&out, UInt32(truncatingIfNeeded: value >> 32))
-    }
-
-    private static func readUInt32LE(_ bytes: [UInt8], at idx: Int) -> UInt32 {
-        UInt32(bytes[idx])
-            | (UInt32(bytes[idx + 1]) << 8)
-            | (UInt32(bytes[idx + 2]) << 16)
-            | (UInt32(bytes[idx + 3]) << 24)
-    }
-
-    private static func readUInt64LE(_ bytes: [UInt8], at idx: Int) -> UInt64 {
-        UInt64(readUInt32LE(bytes, at: idx))
-            | (UInt64(readUInt32LE(bytes, at: idx + 4)) << 32)
-    }
-}
-
-extension D435StreamProtocol {
-    fileprivate static func writeAll<T>(fd: Int32, array: [T]) -> Bool {
-        array.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return true }
-            return writeAll(fd: fd, bytes: base, count: raw.count)
-        }
-    }
-
-    fileprivate static func readExact(fd: Int32, into array: inout [UInt8], count: Int) -> Bool {
-        guard count > 0 else { return true }
-        return array.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return false }
-            return readExact(fd: fd, buffer: base, count: count)
-        }
-    }
-
-    fileprivate static func readHandshakeOk(fd: Int32) -> Bool {
-        var bytes = [UInt8](repeating: 0, count: readyPacketBytes)
-        return readExact(fd: fd, into: &bytes, count: readyPacketBytes) && decodeReadyPacket(bytes) == 0
-    }
-}
-
-/// Pose/ROI state of one captured frame, whether it came from the in-process pipeline or the helper stream.
-private struct FrameSnapshot {
-    var hasRoi: Bool
-    var poseOk: Bool
-    var warpMode: WarpMode
-    var yawDeg: Float
-    var pitchDeg: Float
-    var depthM: Float
-    var quad: [Float]?
-    var roi96: [UInt8]?
-}
-
-extension FrameSnapshot {
-    init(_ step: PipelineStepResult) {
-        let emitted = step.emittedFrame
-        let diag = step.diagnostics
-        self.init(
-            hasRoi: emitted != nil || (diag?.hasRoi ?? false),
-            poseOk: emitted?.poseOk ?? diag?.poseOk ?? false,
-            warpMode: emitted?.warpMode ?? diag?.warpMode ?? .none,
-            yawDeg: emitted?.yawDeg ?? diag?.yawDeg ?? 0,
-            pitchDeg: emitted?.pitchDeg ?? diag?.pitchDeg ?? 0,
-            depthM: emitted?.noseDepthM ?? diag?.anchorDepthM.2 ?? 0,
-            quad: diag.flatMap { $0.hasQuad3d && $0.quad3dPx.count == 8 ? $0.quad3dPx : nil },
-            roi96: (emitted?.roi96x96Gray ?? diag?.roi96x96Gray).flatMap { $0.count == 96 * 96 ? $0 : nil }
-        )
-    }
-}
-
-private final class AtomicBool: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-
-    func setTrue() {
-        lock.withLock { value = true }
-    }
-
-    func get() -> Bool {
-        lock.withLock { value }
-    }
-}
-
-/// Runs inside `sudo -n <mwhisper> d435-stream` so only RealSense USB access runs as root
-/// while `MWhisperLive.app` runs as the logged-in user with full Microphone TCC access.
-public enum D435StreamHelper {
-    public static func run(
-        includePreview: Bool,
-        outputPath: String? = nil,
-        readyFilePath: String? = nil
-    ) -> Int32 {
-        signal(SIGPIPE, SIG_IGN)
-
-        // When streaming to stdout pipe, duplicate stdout onto a private fd and redirect
-        // stdout -> stderr before initializing RealSense / MediaPipe so logs never corrupt framing.
-        let pipeStdoutFd: Int32
-        if outputPath == nil {
-            pipeStdoutFd = dup(STDOUT_FILENO)
-            guard pipeStdoutFd >= 0 else {
-                fputs("ERROR: dup(STDOUT_FILENO) failed\n", stderr)
-                return 1
-            }
-            dup2(STDERR_FILENO, STDOUT_FILENO)
-        } else {
-            pipeStdoutFd = -1
-        }
-
-        let shouldStop = AtomicBool()
-        if outputPath == nil {
-            signal(SIGINT) { _ in }
-            let stdinWatch = Thread {
-                var byte: UInt8 = 0
-                while true {
-                    let n = Darwin.read(STDIN_FILENO, &byte, 1)
-                    if n > 0 || (n < 0 && errno == EINTR) { continue }
-                    shouldStop.setTrue()
-                    break
-                }
-            }
-            stdinWatch.qualityOfService = .utility
-            stdinWatch.start()
-        }
-
-        func fail(_ message: String) -> Int32 {
-            fputs("ERROR: \(message)\n", stderr)
-            fflush(stderr)
-            if pipeStdoutFd >= 0 { Darwin.close(pipeStdoutFd) }
-            return 1
-        }
-
-        guard let modelPath = LiveD435Capture.resolveFaceLandmarkerModelPath() else {
-            return fail("\(LiveD435CaptureError.faceLandmarkerModelNotFound(LiveD435Capture.candidateModelPaths()))")
-        }
-
-        let pipeline: AvsrMouthPipeline
-        do {
-            pipeline = try LiveD435Capture.makePipeline(modelPath: modelPath)
-        } catch {
-            return fail("\(error)")
-        }
-
-        if let readyPath = readyFilePath {
-            do {
-                try Data("OK\n".utf8).write(to: URL(fileURLWithPath: readyPath), options: .atomic)
-            } catch {
-                return fail("failed to write ready file \(readyPath): \(error.localizedDescription)")
-            }
-        }
-
-        let frameFd: Int32
-        if let outPath = outputPath {
-            frameFd = Darwin.open(outPath, O_WRONLY)
-            guard frameFd >= 0 else {
-                return fail("failed to open FIFO \(outPath): \(String(cString: strerror(errno)))")
-            }
-        } else {
-            frameFd = pipeStdoutFd
-        }
-        defer { Darwin.close(frameFd) }
-
-        guard D435StreamProtocol.writeAll(fd: frameFd, array: D435StreamProtocol.encodeReadyPacket(status: 0)) else {
-            return 0
-        }
-
-        var previewBuf: [UInt8] = []
-
-        while !shouldStop.get() {
-            do {
-                guard let (rawFrame, stepResult) = try pipeline.step(
-                    timeoutMs: 250,
-                    captureDiagnostics: includePreview
-                ) else {
-                    continue
-                }
-
-                let emitted = stepResult.emittedFrame
-                guard includePreview || emitted != nil else {
-                    continue
-                }
-
-                let snapshot = FrameSnapshot(stepResult)
-                var flags: UInt32 = 0
-                if emitted != nil { flags |= D435StreamProtocol.flagHasEmitted }
-                if snapshot.hasRoi { flags |= D435StreamProtocol.flagHasRoi }
-                if snapshot.poseOk { flags |= D435StreamProtocol.flagPoseOk }
-                if snapshot.quad != nil { flags |= D435StreamProtocol.flagHasQuad3d }
-                if snapshot.roi96 != nil { flags |= D435StreamProtocol.flagHasRoi96 }
-
-                var prevW = 0
-                var prevH = 0
-                if includePreview {
-                    (prevW, prevH) = downsampleRGB2x(
-                        src: rawFrame.rgbData,
-                        width: rawFrame.width,
-                        height: rawFrame.height,
-                        stride: rawFrame.rgbStride,
-                        dst: &previewBuf
-                    )
-                    if !previewBuf.isEmpty {
-                        flags |= D435StreamProtocol.flagHasPreviewRGB
-                    }
-                }
-
-                let packet = D435StreamProtocol.Packet(
-                    flags: flags,
-                    hostMonotonicNs: emitted?.hostMonotonicNs ?? rawFrame.hostMonotonicNs,
-                    warpMode: snapshot.warpMode.rawValue,
-                    frameWidth: rawFrame.width,
-                    frameHeight: rawFrame.height,
-                    previewWidth: prevW,
-                    previewHeight: prevH,
-                    yawDeg: snapshot.yawDeg,
-                    pitchDeg: snapshot.pitchDeg,
-                    noseDepthM: snapshot.depthM,
-                    quad3dPx: snapshot.quad ?? [Float](repeating: 0, count: 8),
-                    tensor88x88: emitted?.tensor88x88 ?? [],
-                    roi96x96Gray: snapshot.roi96 ?? [],
-                    previewRGB: previewBuf
-                )
-
-                var ok = D435StreamProtocol.writeAll(fd: frameFd, array: D435StreamProtocol.encodeHeader(for: packet))
-                if ok, let tensor = emitted?.tensor88x88 {
-                    ok = D435StreamProtocol.writeAll(fd: frameFd, array: tensor.map { $0.bitPattern.littleEndian })
-                }
-                if ok { ok = D435StreamProtocol.writeAll(fd: frameFd, array: snapshot.roi96 ?? []) }
-                if ok { ok = D435StreamProtocol.writeAll(fd: frameFd, array: previewBuf) }
-                if !ok { break }
-            } catch {
-                fputs("D435i stream error: \(error.localizedDescription)\n", stderr)
-                fflush(stderr)
-                return 1
-            }
-        }
-        return 0
-    }
-
-    private static func downsampleRGB2x(
-        src: UnsafePointer<UInt8>,
-        width: Int,
-        height: Int,
-        stride: Int,
-        dst: inout [UInt8]
-    ) -> (width: Int, height: Int) {
-        let w2 = width / 2
-        let h2 = height / 2
-        guard w2 > 0, h2 > 0 else {
-            dst.removeAll(keepingCapacity: true)
-            return (0, 0)
-        }
-        let needed = w2 * h2 * 3
-        if dst.count != needed {
-            dst = [UInt8](repeating: 0, count: needed)
-        }
-        dst.withUnsafeMutableBufferPointer { dstBuf in
-            guard let outBase = dstBuf.baseAddress else { return }
-            for y in 0..<h2 {
-                let row0 = src.advanced(by: (y * 2) * stride)
-                let row1 = src.advanced(by: (y * 2 + 1) * stride)
-                let outRow = outBase.advanced(by: y * w2 * 3)
-                for x in 0..<w2 {
-                    let sx = x * 6
-                    let dx = x * 3
-                    for c in 0..<3 {
-                        outRow[dx + c] = UInt8((Int(row0[sx + c]) + Int(row0[sx + c + 3]) + Int(row1[sx + c]) + Int(row1[sx + c + 3])) >> 2)
-                    }
-                }
-            }
-        }
-        return (w2, h2)
-    }
-}
-
-/// Captures RGB-D frames from Intel RealSense D435i via `AvsrMouthPipeline`.
-/// When running as a normal user (`geteuid() != 0`), it spawns `sudo -n <self> d435-stream`
-/// over an anonymous pipe so Microphone TCC remains owned by the logged-in user.
+/// Captures RGB-D frames from Intel RealSense D435i through the PipeWire-inspired
+/// macOS signal graph: minimal `UID 0` `Node 0` (`mwhisper d435-stream --ctrl-sock`)
+/// sends an unlinked `0600` SHM SPSC ring over `AF_UNIX` `SCM_RIGHTS`, while unprivileged
+/// `Node 1..4` run inside `MWhisperLive.app` with lazy mount activation.
 public final class LiveD435Capture: RecordingCaptureSource {
     public static let deviceID = "realsense-d435i"
     public let selectedCameraID: String = LiveD435Capture.deviceID
     public let selectedCameraName = "Intel RealSense D435i (RGB-D 3D, 25 fps)"
     public var onFrame: ((LiveVideoFrame) -> Void)?
 
-    private enum Mode {
-        case direct(AvsrMouthPipeline)
-        case helper(process: Process, stdinPipe: Pipe, stdoutPipe: Pipe, stderrPipe: Pipe)
-        case fifo(readFd: Int32)
+    private enum Transport {
+        case direct(source: RealSenseFrameSource)
+        case shmClient(
+            ctrlFd: Int32,
+            shmFd: Int32,
+            arena: UnsafeMutableRawPointer,
+            mappedBytes: Int,
+            layout: D435CaptureShmLayout,
+            process: Process?,
+            tempDir: URL?
+        )
     }
 
     private let includePreviewImage: Bool
-    private let mode: Mode
-    private let captureQueue = DispatchQueue(label: "mwhisper.live.d435", qos: .userInitiated)
+    private let graph: D435VisionGraphProcessor
+    private let mounts = D435MountRegistry()
+    private let transport: Transport
+    private var workerThread: Thread?
     private let loopGroup = DispatchGroup()
     private let lock = NSLock()
 
     private var isRunning = false
     private var isPaused = false
     private var streamEnded = false
-    private var fifoClosed = false
     public let recorder = UtteranceFrameRecorder()
     private let fps = RollingFPS()
 
@@ -577,12 +61,15 @@ public final class LiveD435Capture: RecordingCaptureSource {
         lock.withLock { isRunning && !streamEnded }
     }
 
-    private var paused: Bool {
-        lock.withLock { isPaused }
+    public var activeMountMask: UInt32 {
+        mounts.activeMask
     }
 
     public func setPaused(_ paused: Bool) {
+        let newMask = paused ? 0 : desiredMountMask()
+        mounts.setMask(newMask)
         lock.withLock { isPaused = paused }
+        sendSubscribe(mask: newMask)
         if paused {
             recorder.reset()
         } else {
@@ -591,9 +78,7 @@ public final class LiveD435Capture: RecordingCaptureSource {
     }
 
     public static func isRealSenseConnectedOnUSB() -> Bool {
-        guard let matching = IOServiceMatching("IOUSBHostDevice") else {
-            return false
-        }
+        guard let matching = IOServiceMatching("IOUSBHostDevice") else { return false }
         var iter: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else {
             return false
@@ -606,8 +91,7 @@ public final class LiveD435Capture: RecordingCaptureSource {
             defer { IOObjectRelease(service) }
 
             let vendorObj = IORegistryEntryCreateCFProperty(service, "idVendor" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
-            let vendorId = (vendorObj as? NSNumber)?.intValue ?? 0
-            guard vendorId == 0x8086 else { continue }
+            guard (vendorObj as? NSNumber)?.intValue == 0x8086 else { continue }
 
             let prodObj = (
                 IORegistryEntryCreateCFProperty(service, "USB Product Name" as CFString, kCFAllocatorDefault, 0)
@@ -621,7 +105,9 @@ public final class LiveD435Capture: RecordingCaptureSource {
     }
 
     public static func candidateModelPaths() -> [String] {
-        ModelPaths.candidateFaceLandmarkerPaths()
+        ModelPaths.candidateFaceLandmarkerPaths().map {
+            URL(fileURLWithPath: $0).deletingLastPathComponent().appendingPathComponent("face_landmarker_ane.task").path
+        }
     }
 
     public static func resolveFaceLandmarkerModelPath() -> String? {
@@ -629,97 +115,130 @@ public final class LiveD435Capture: RecordingCaptureSource {
         return candidateModelPaths().first { fm.fileExists(atPath: $0) }
     }
 
-    public init(fifoPath: String, includePreviewImage: Bool) throws {
-        let fd = Darwin.open(fifoPath, O_RDONLY)
-        guard fd >= 0 else {
-            throw LiveD435CaptureError.pipelineInitFailed(
-                "Failed to open D435i FIFO '\(fifoPath)': \(String(cString: strerror(errno)))"
-            )
-        }
-        guard D435StreamProtocol.readHandshakeOk(fd: fd) else {
-            Darwin.close(fd)
-            throw LiveD435CaptureError.pipelineInitFailed("D435i FIFO handshake failed")
-        }
-        self.includePreviewImage = includePreviewImage
-        self.mode = .fifo(readFd: fd)
+    public convenience init(controlSocketPath: String, includePreviewImage: Bool) throws {
+        try self.init(
+            controlSocketPath: controlSocketPath,
+            includePreviewImage: includePreviewImage,
+            process: nil,
+            tempDir: nil
+        )
     }
 
-    public init(includePreviewImage: Bool) throws {
+    public convenience init(includePreviewImage: Bool) throws {
         guard Self.isRealSenseConnectedOnUSB() else {
             throw LiveD435CaptureError.pipelineInitFailed("RealSense D435i not connected on USB")
         }
 
-        self.includePreviewImage = includePreviewImage
-
         if geteuid() == 0 {
-            let candidates = Self.candidateModelPaths()
-            guard let modelPath = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
-                throw LiveD435CaptureError.faceLandmarkerModelNotFound(candidates)
-            }
-
-            self.mode = .direct(try Self.makePipeline(modelPath: modelPath))
-        } else {
-            let execPath = Bundle.main.executablePath ?? CommandLine.arguments[0]
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-            var args = ["-n", execPath, "d435-stream"]
-            if includePreviewImage {
-                args.append("--preview")
-            }
-            proc.arguments = args
-
-            let stdinPipe = Pipe()
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            proc.standardInput = stdinPipe
-            proc.standardOutput = stdoutPipe
-            proc.standardError = stderrPipe
-
-            do {
-                try proc.run()
-            } catch {
-                throw LiveD435CaptureError.pipelineInitFailed("Failed to launch sudo d435-stream helper: \(error.localizedDescription)")
-            }
-
-            let stderrLock = NSLock()
-            var startupStderr = Data()
-            var pastHandshake = false
-            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                let chunk = handle.availableData
-                if chunk.isEmpty {
-                    handle.readabilityHandler = nil
-                    return
-                }
-                stderrLock.withLock {
-                    if !pastHandshake && startupStderr.count < 16 * 1024 {
-                        startupStderr.append(chunk)
-                    }
-                }
-            }
-
-            guard D435StreamProtocol.readHandshakeOk(fd: stdoutPipe.fileHandleForReading.fileDescriptor) else {
-                try? stdinPipe.fileHandleForWriting.close()
-                proc.waitUntilExit()
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-                let errText = stderrLock.withLock {
-                    String(data: startupStderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                }
-                if errText.lowercased().contains("password") {
-                    throw LiveD435CaptureError.pipelineInitFailed(
-                        "D435i USB capture needs sudo credentials (run 'just live' or 'sudo -v')"
-                    )
-                }
-                let detail = errText.isEmpty ? "helper exited with status \(proc.terminationStatus)" : errText
-                throw LiveD435CaptureError.pipelineInitFailed(detail)
-            }
-
-            stderrLock.withLock {
-                pastHandshake = true
-                startupStderr.removeAll(keepingCapacity: false)
-            }
-
-            self.mode = .helper(process: proc, stdinPipe: stdinPipe, stdoutPipe: stdoutPipe, stderrPipe: stderrPipe)
+            let (config, detector) = try Self.makeUnprivilegedGraphComponents()
+            let source = try RealSenseFrameSource(config: config)
+            self.init(
+                includePreviewImage: includePreviewImage,
+                graph: D435VisionGraphProcessor(config: config, detector: detector),
+                transport: .direct(source: source)
+            )
+            return
         }
+
+        // Spawn minimal `UID 0` Node 0 helper over a short 0700 AF_UNIX socket (sun_path <= 104).
+        let fm = FileManager.default
+        let sockDir = URL(fileURLWithPath: "/tmp/mw435.\(UUID().uuidString.prefix(8))")
+        try fm.createDirectory(at: sockDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let sockPath = sockDir.appendingPathComponent("ctrl.sock").path
+        let readyPath = sockDir.appendingPathComponent("ready").path
+
+        let execPath = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        proc.arguments = ["-n", execPath, "d435-stream", "--ctrl-sock", sockPath, "--ready", readyPath]
+        let stderrPipe = Pipe()
+        proc.standardError = stderrPipe
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+
+        do {
+            try proc.run()
+        } catch {
+            try? fm.removeItem(at: sockDir)
+            throw LiveD435CaptureError.pipelineInitFailed("Failed to launch sudo d435-stream helper: \(error.localizedDescription)")
+        }
+
+        let deadline = Date().addingTimeInterval(15.0)
+        while !fm.fileExists(atPath: readyPath) && proc.isRunning && Date() < deadline {
+            usleep(50_000)
+        }
+        guard fm.fileExists(atPath: readyPath) else {
+            let errData = (try? stderrPipe.fileHandleForReading.readToEnd()) ?? Data()
+            let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            try? fm.removeItem(at: sockDir)
+            if errText.lowercased().contains("password") {
+                throw LiveD435CaptureError.pipelineInitFailed(
+                    "D435i USB capture needs sudo credentials (run 'just live' or 'sudo -v')"
+                )
+            }
+            throw LiveD435CaptureError.pipelineInitFailed(errText.isEmpty ? "D435i helper failed to start" : errText)
+        }
+
+        try self.init(
+            controlSocketPath: sockPath,
+            includePreviewImage: includePreviewImage,
+            process: proc,
+            tempDir: sockDir
+        )
+    }
+
+    private init(
+        controlSocketPath: String,
+        includePreviewImage: Bool,
+        process: Process?,
+        tempDir: URL?
+    ) throws {
+        let (config, detector) = try Self.makeUnprivilegedGraphComponents()
+        let ctrlFd = d435_unix_connect(controlSocketPath)
+        guard ctrlFd >= 0 else {
+            if let tempDir { try? FileManager.default.removeItem(at: tempDir) }
+            throw LiveD435CaptureError.pipelineInitFailed(
+                "Failed to connect to D435i control socket '\(controlSocketPath)': \(String(cString: strerror(errno)))"
+            )
+        }
+
+        var shmFd: Int32 = -1
+        var pod = D435FormatPod()
+        var mappedBytes: UInt64 = 0
+        guard d435_recv_fd_with_pod(ctrlFd, &shmFd, &pod, &mappedBytes) == 0,
+              shmFd >= 0,
+              mappedBytes > 0,
+              let arena = d435_shm_map_fd(shmFd, Int(mappedBytes)) else {
+            Darwin.close(ctrlFd)
+            if shmFd >= 0 { Darwin.close(shmFd) }
+            if let tempDir { try? FileManager.default.removeItem(at: tempDir) }
+            throw LiveD435CaptureError.pipelineInitFailed("D435i SHM SCM_RIGHTS handshake failed")
+        }
+
+        let layout = D435CaptureShmLayout(colorWidth: Int(pod.width), colorHeight: Int(pod.height))
+        self.includePreviewImage = includePreviewImage
+        self.graph = D435VisionGraphProcessor(config: config, detector: detector)
+        self.transport = .shmClient(
+            ctrlFd: ctrlFd,
+            shmFd: shmFd,
+            arena: arena,
+            mappedBytes: Int(mappedBytes),
+            layout: layout,
+            process: process,
+            tempDir: tempDir
+        )
+        self.mounts.setMask(desiredMountMask())
+    }
+
+    private init(
+        includePreviewImage: Bool,
+        graph: D435VisionGraphProcessor,
+        transport: Transport
+    ) {
+        self.includePreviewImage = includePreviewImage
+        self.graph = graph
+        self.transport = transport
+        self.mounts.setMask(desiredMountMask())
     }
 
     deinit {
@@ -732,51 +251,76 @@ public final class LiveD435Capture: RecordingCaptureSource {
             return isRunning
         }
         if alreadyRunning { return }
+        sendSubscribe(mask: mounts.activeMask)
 
         loopGroup.enter()
-        captureQueue.async { [weak self] in
+        let thread = Thread { [weak self] in
             defer { self?.loopGroup.leave() }
             guard let self else { return }
             defer { self.lock.withLock { self.streamEnded = true } }
-            switch self.mode {
-            case .direct(let pipeline):
-                self.runDirectLoop(pipeline: pipeline)
-            case .helper(_, _, let stdoutPipe, _):
-                self.runHelperLoop(readFd: stdoutPipe.fileHandleForReading.fileDescriptor)
-            case .fifo(let readFd):
-                self.runHelperLoop(readFd: readFd)
+            switch self.transport {
+            case .direct(let source):
+                self.runDirectLoop(source: source)
+            case .shmClient(_, _, let arena, _, let layout, _, _):
+                self.runShmClientLoop(arena: arena, layout: layout)
+            }
+        }
+        thread.name = "mwhisper.live.d435"
+        thread.qualityOfService = .userInitiated
+        // Dedicated 8 MB stack avoids macOS GCD's 544 KB worker stack limit during MediaPipe/Metal calls.
+        thread.stackSize = 8 * 1024 * 1024
+        lock.withLock { workerThread = thread }
+        thread.start()
+    }
+
+    public func stop() {
+        let wasRunning = lock.withLock {
+            defer { isRunning = false }
+            return isRunning
+        }
+        recorder.reset()
+
+        if case .shmClient(let ctrlFd, _, _, _, _, _, _) = transport {
+            var shutdown = D435CtrlMsg(
+                magic: D435_CTRL_MAGIC,
+                type: D435_CTRL_SHUTDOWN.rawValue,
+                arg0: 0, arg1: 0, f0: 0, f1: 0, reserved: 0
+            )
+            _ = d435_send_ctrl(ctrlFd, &shutdown)
+        }
+        if wasRunning { loopGroup.wait() }
+        lock.withLock { workerThread = nil }
+
+        if case .shmClient(let ctrlFd, let shmFd, let arena, let mappedBytes, _, let proc, let tempDir) = transport {
+            d435_shm_unmap(arena, mappedBytes)
+            Darwin.close(shmFd)
+            Darwin.close(ctrlFd)
+            if let proc {
+                let deadline = Date().addingTimeInterval(2.0)
+                while proc.isRunning && Date() < deadline {
+                    usleep(20_000)
+                }
+            }
+            if let tempDir {
+                try? FileManager.default.removeItem(at: tempDir)
             }
         }
     }
 
-    public func stop() {
-        let (wasRunning, shouldCloseFifo) = lock.withLock {
-            defer {
-                isRunning = false
-                if case .fifo = mode { fifoClosed = true }
-            }
-            return (isRunning, !fifoClosed)
-        }
-        recorder.reset()
+    private func desiredMountMask() -> UInt32 {
+        includePreviewImage
+            ? (D435MountURI.defaultAVSRMask | D435MountURI.bit(D435_MOUNT_VIDEO_RGB))
+            : D435MountURI.defaultAVSRMask
+    }
 
-        switch mode {
-        case .fifo(let readFd):
-            if shouldCloseFifo { Darwin.close(readFd) }
-        case .helper(_, let stdinPipe, let stdoutPipe, _):
-            // Closing stdin signals EOF to the root helper so it shuts down cleanly without cross-UID signals.
-            try? stdinPipe.fileHandleForWriting.close()
-            try? stdoutPipe.fileHandleForReading.close()
-        case .direct:
-            break
-        }
-        if wasRunning { loopGroup.wait() }
-
-        if case .helper(let proc, _, _, let stderrPipe) = mode {
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-            let deadline = Date().addingTimeInterval(2.0)
-            while proc.isRunning && Date() < deadline {
-                usleep(20_000)
-            }
+    private func sendSubscribe(mask: UInt32) {
+        if case .shmClient(let ctrlFd, _, _, _, _, _, _) = transport {
+            var msg = D435CtrlMsg(
+                magic: D435_CTRL_MAGIC,
+                type: D435_CTRL_SUBSCRIBE.rawValue,
+                arg0: mask, arg1: 0, f0: 0, f1: 0, reserved: 0
+            )
+            _ = d435_send_ctrl(ctrlFd, &msg)
         }
     }
 
@@ -784,95 +328,94 @@ public final class LiveD435Capture: RecordingCaptureSource {
         lock.withLock { isRunning }
     }
 
-    private func runHelperLoop(readFd: Int32) {
-        var hdrBytes = [UInt8](repeating: 0, count: D435StreamProtocol.frameHeaderBytes)
-        var tensorRaw = [UInt8](repeating: 0, count: VideoPreprocessor.cropPixels * 4)
-        var roi96Buf = [UInt8](repeating: 0, count: 96 * 96)
-        var previewBuf: [UInt8] = []
+    private func runShmClientLoop(arena: UnsafeMutableRawPointer, layout: D435CaptureShmLayout) {
+        let ringHdr = arena.assumingMemoryBound(to: D435SpscRingHeader.self)
+        var skipped: UInt32 = 0
 
         while shouldContinue() {
-            guard D435StreamProtocol.readExact(fd: readFd, into: &hdrBytes, count: D435StreamProtocol.frameHeaderBytes),
-                  let hdr = D435StreamProtocol.decodeHeader(hdrBytes)
-            else { break }
-
-            if previewBuf.count != hdr.previewByteCount {
-                previewBuf = [UInt8](repeating: 0, count: hdr.previewByteCount)
+            let mask = mounts.activeMask
+            if mask == 0 {
+                usleep(20_000)
+                continue
             }
-            guard D435StreamProtocol.readExact(fd: readFd, into: &tensorRaw, count: hdr.tensorByteCount),
-                  D435StreamProtocol.readExact(fd: readFd, into: &roi96Buf, count: hdr.roi96ByteCount),
-                  D435StreamProtocol.readExact(fd: readFd, into: &previewBuf, count: hdr.previewByteCount)
-            else { break }
+            let slotIdx = d435_spsc_peek_latest_read_slot(ringHdr, &skipped)
+            if slotIdx < 0 {
+                usleep(2_000)
+                continue
+            }
 
-            if paused { continue }
-
-            let tensorFloats: [Float]? = hdr.tensorByteCount > 0
-                ? tensorRaw.withUnsafeBytes {
-                    D435StreamProtocol.decodeFloatsLE(UnsafeRawBufferPointer(rebasing: $0.prefix(hdr.tensorByteCount)))
-                }
+            let slotBase = arena.advanced(by: layout.slotOffset(Int(slotIdx)))
+            let meta = slotBase.load(as: D435RawCaptureSlotMeta.self)
+            let rgbPtr = slotBase.advanced(by: Int(meta.rgb_offset)).assumingMemoryBound(to: UInt8.self)
+            let z16Ptr: UnsafePointer<UInt16>? = meta.has_aligned_z16 != 0
+                ? UnsafePointer(slotBase.advanced(by: Int(meta.aligned_z16_offset)).assumingMemoryBound(to: UInt16.self))
+                : nil
+            let intr: CameraIntrinsics? = meta.fx > 1.0
+                ? CameraIntrinsics(
+                    fx: meta.fx, fy: meta.fy, ppx: meta.ppx, ppy: meta.ppy,
+                    width: Int(meta.width), height: Int(meta.height)
+                )
                 : nil
 
-            let stride = hdr.previewWidth * 3
-            let rgbImage = includePreviewImage && hdr.previewByteCount == stride * hdr.previewHeight
-                ? Self.makeRGBCGImage(data: Data(previewBuf), width: hdr.previewWidth, height: hdr.previewHeight, stride: stride)
-                : nil
-
-            let snapshot = FrameSnapshot(
-                hasRoi: (hdr.flags & D435StreamProtocol.flagHasRoi) != 0,
-                poseOk: (hdr.flags & D435StreamProtocol.flagPoseOk) != 0,
-                warpMode: WarpMode(rawValue: hdr.warpMode) ?? .none,
-                yawDeg: hdr.yawDeg,
-                pitchDeg: hdr.pitchDeg,
-                depthM: hdr.noseDepthM,
-                quad: (hdr.flags & D435StreamProtocol.flagHasQuad3d) != 0 ? hdr.quad3dPx : nil,
-                roi96: hdr.roi96ByteCount == roi96Buf.count ? roi96Buf : nil
-            )
-            publish(
-                snapshot,
-                cameraImage: rgbImage,
-                normalized88x88: tensorFloats,
-                frameWidth: hdr.frameWidth,
-                frameHeight: hdr.frameHeight,
-                recordedCount: recorder.append(tensorFloats)
-            )
+            do {
+                let out = try graph.process(
+                    rgb: rgbPtr,
+                    width: Int(meta.width),
+                    height: Int(meta.height),
+                    rgbStride: Int(meta.rgb_stride),
+                    z16: z16Ptr,
+                    z16StrideBytes: Int(meta.z16_stride_bytes),
+                    depthScale: meta.depth_scale,
+                    intrinsics: intr,
+                    hostUptimeNs: meta.meta.host_uptime_ns,
+                    colorTimestampMs: meta.meta.hw_color_ts_ms,
+                    depthTimestampMs: meta.meta.hw_depth_ts_ms,
+                    colorDomain: TimestampDomain(rawValue: meta.meta.ts_domain_color) ?? .unknown,
+                    depthDomain: TimestampDomain(rawValue: meta.meta.ts_domain_depth) ?? .unknown,
+                    emitterEnabled: (meta.meta.quality_flags & D435_QFLAG_EMITTER_ON.rawValue) != 0,
+                    rateDiff: meta.meta.rate_diff,
+                    exposureMs: meta.meta.exposure_ms,
+                    activeMountMask: mask
+                )
+                d435_spsc_release_read(ringHdr)
+                if let out { publish(out) }
+            } catch {
+                d435_spsc_release_read(ringHdr)
+                fputs("D435i graph error: \(error.localizedDescription)\n", stderr)
+                fflush(stderr)
+                break
+            }
         }
     }
 
-    private func runDirectLoop(pipeline: AvsrMouthPipeline) {
+    private func runDirectLoop(source: RealSenseFrameSource) {
         while shouldContinue() {
+            let mask = mounts.activeMask
+            if mask == 0 {
+                usleep(20_000)
+                continue
+            }
             do {
-                guard let (rawFrame, stepResult) = try pipeline.step(
-                    timeoutMs: 1000,
-                    captureDiagnostics: includePreviewImage
-                ) else {
-                    continue
+                guard let raw = try source.grabFrame(timeoutMs: 250) else { continue }
+                if let out = try graph.process(
+                    rgb: raw.rgbData,
+                    width: raw.width,
+                    height: raw.height,
+                    rgbStride: raw.rgbStride,
+                    z16: raw.z16Data,
+                    z16StrideBytes: raw.z16StrideBytes,
+                    depthScale: raw.depthScale,
+                    intrinsics: raw.intrinsics.fx > 1.0 ? raw.intrinsics : nil,
+                    hostUptimeNs: raw.hostMonotonicNs,
+                    colorTimestampMs: raw.colorTimestampMs,
+                    depthTimestampMs: raw.depthTimestampMs,
+                    colorDomain: raw.colorTimestampDomain,
+                    depthDomain: raw.depthTimestampDomain,
+                    emitterEnabled: raw.emitterEnabled,
+                    activeMountMask: mask
+                ) {
+                    publish(out)
                 }
-
-                if paused { continue }
-
-                let emitted = stepResult.emittedFrame
-                let recordedCount = recorder.append(emitted?.tensor88x88)
-
-                guard includePreviewImage || emitted != nil else {
-                    continue
-                }
-
-                let rgbImage = includePreviewImage
-                    ? Self.makeRGBCGImage(
-                        data: Data(bytes: rawFrame.rgbData, count: rawFrame.height * rawFrame.rgbStride),
-                        width: rawFrame.width,
-                        height: rawFrame.height,
-                        stride: rawFrame.rgbStride
-                    )
-                    : nil
-
-                publish(
-                    FrameSnapshot(stepResult),
-                    cameraImage: rgbImage,
-                    normalized88x88: emitted?.tensor88x88,
-                    frameWidth: rawFrame.width,
-                    frameHeight: rawFrame.height,
-                    recordedCount: recordedCount
-                )
             } catch {
                 fputs("D435i capture error: \(error.localizedDescription)\n", stderr)
                 fflush(stderr)
@@ -881,65 +424,91 @@ public final class LiveD435Capture: RecordingCaptureSource {
         }
     }
 
-    fileprivate static func makePipeline(modelPath: String) throws -> AvsrMouthPipeline {
+    private func publish(_ out: D435VisionGraphOutput) {
+        guard !lock.withLock({ isPaused }) else { return }
+        let poseOk = (out.clockMeta.quality_flags & D435_QFLAG_POSE_OK.rawValue) != 0
+        let blurOk = (out.clockMeta.quality_flags & D435_QFLAG_BLUR_OK.rawValue) != 0
+        let is3D = out.warpMode == .homography3D
+        let lipApertureM = out.lipAperture3DM
+        let tensorFloats = out.emittedTensor88x88
+        let recordedCount = recorder.append(
+            tensorFloats,
+            timestampNs: out.clockMeta.host_uptime_ns,
+            poseOk: poseOk,
+            is3DWarp: is3D,
+            blurOk: blurOk,
+            lipApertureM: lipApertureM
+        )
+
+        let fpsSnapshot = fps.tick()
+        let yaw = out.facePose3D?.yaw_deg ?? 0
+        let pitch = out.facePose3D?.pitch_deg ?? 0
+        let depthM = out.facePose3D?.plane_center_z_m ?? 0
+        let status: MouthTrackingStatus = !out.hasRoi
+            ? .lost
+            : (out.heldFromPreviousQuad ? .fallback(missedFrames: 1) : (poseOk ? .tracked : .fallback(missedFrames: 0)))
+
+        var quadOverlay: [(x: Double, y: Double)]?
+        if var pose = out.facePose3D, out.hasRoi {
+            let quad = withUnsafeBytes(of: &pose.quad_3d_px) { Array($0.bindMemory(to: Float.self)) }
+            if quad.contains(where: { $0 != 0 }) {
+                quadOverlay = stride(from: 0, to: 8, by: 2).map { (x: Double(quad[$0]), y: Double(quad[$0 + 1])) }
+            }
+        }
+
+        let crop = MouthCropResult(
+            normalized88x88: tensorFloats ?? MouthCropper.neutralNormalized,
+            grayscale88x88: out.roi96x96Gray.flatMap(D435VisionGraphProcessor.centerCrop96To88) ?? MouthCropper.neutralGrayscale,
+            roi: nil,
+            status: status,
+            frameWidth: out.frameWidth,
+            frameHeight: out.frameHeight
+        )
+        onFrame?(LiveVideoFrame(
+            cameraImage: out.previewImage,
+            crop: crop,
+            recordedFrameCount: recordedCount,
+            hostMonotonicNs: out.clockMeta.host_uptime_ns,
+            quadOverlayPx: quadOverlay,
+            poseSummary: Self.formatPoseSummary(
+                hasRoi: out.hasRoi,
+                poseOk: poseOk,
+                blurOk: blurOk,
+                held: out.heldFromPreviousQuad,
+                warpMode: out.warpMode,
+                yawDeg: yaw,
+                pitchDeg: pitch,
+                depthM: depthM,
+                fps: fpsSnapshot
+            ),
+            poseOk: out.hasRoi ? poseOk : false,
+            videoFPS: fpsSnapshot,
+            yawDeg: out.hasRoi ? yaw : nil,
+            pitchDeg: out.hasRoi ? pitch : nil,
+            noseDepthM: out.hasRoi ? depthM : nil,
+            warpModeLabel: Self.warpModeLabel(out.warpMode),
+            blurOk: blurOk,
+            lipApertureM: lipApertureM
+        ))
+    }
+
+    private static func makeUnprivilegedGraphComponents() throws -> (AvsrPipelineConfig, AcceleratedFaceLandmarkDetector) {
+        guard let modelPath = resolveFaceLandmarkerModelPath() else {
+            throw LiveD435CaptureError.faceLandmarkerModelNotFound(candidateModelPaths())
+        }
         var config = AvsrPipelineConfig()
         config.targetOutputFps = VideoPreprocessor.defaultVideoFPS
         config.emitterEnabled = true
         config.slabGatingEnabled = true
         config.poseGatePolicy = .annotateOnly
         do {
-            let source = try RealSenseFrameSource(config: config)
-            let detector = try MediaPipeLandmarkDetector(modelPath: modelPath)
-            return AvsrMouthPipeline(config: config, source: source, detector: detector)
+            let detector = try AcceleratedFaceLandmarkDetector(modelPath: modelPath)
+            print("Vision Landmarker: Apple Neural Engine (478 landmarks, 52 blendshapes)")
+            fflush(stdout)
+            return (config, detector)
         } catch {
             throw LiveD435CaptureError.pipelineInitFailed(error.localizedDescription)
         }
-    }
-
-    private func publish(
-        _ snapshot: FrameSnapshot,
-        cameraImage: CGImage?,
-        normalized88x88: [Float]?,
-        frameWidth: Int,
-        frameHeight: Int,
-        recordedCount: Int
-    ) {
-        let fpsSnapshot = fps.tick()
-        let status: MouthTrackingStatus = !snapshot.hasRoi ? .lost : (snapshot.poseOk ? .tracked : .fallback(missedFrames: 0))
-        let crop = MouthCropResult(
-            normalized88x88: normalized88x88 ?? MouthCropper.neutralNormalized,
-            grayscale88x88: snapshot.roi96.flatMap(Self.centerCrop96To88) ?? MouthCropper.neutralGrayscale,
-            roi: nil,
-            status: status,
-            frameWidth: frameWidth,
-            frameHeight: frameHeight
-        )
-        let hasRoi = snapshot.hasRoi
-        onFrame?(LiveVideoFrame(
-            cameraImage: cameraImage,
-            crop: crop,
-            recordedFrameCount: recordedCount,
-            quadOverlayPx: snapshot.quad.map(Self.quadOverlay),
-            poseSummary: Self.formatPoseSummary(
-                hasRoi: hasRoi,
-                poseOk: snapshot.poseOk,
-                warpMode: snapshot.warpMode,
-                yawDeg: snapshot.yawDeg,
-                pitchDeg: snapshot.pitchDeg,
-                depthM: snapshot.depthM,
-                fps: fpsSnapshot
-            ),
-            poseOk: hasRoi ? snapshot.poseOk : false,
-            videoFPS: fpsSnapshot,
-            yawDeg: hasRoi ? snapshot.yawDeg : nil,
-            pitchDeg: hasRoi ? snapshot.pitchDeg : nil,
-            noseDepthM: hasRoi ? snapshot.depthM : nil,
-            warpModeLabel: Self.warpModeLabel(snapshot.warpMode)
-        ))
-    }
-
-    private static func quadOverlay(_ quad: [Float]) -> [(x: Double, y: Double)] {
-        stride(from: 0, to: 8, by: 2).map { (x: Double(quad[$0]), y: Double(quad[$0 + 1])) }
     }
 
     private static func warpModeLabel(_ warpMode: WarpMode) -> String {
@@ -954,6 +523,8 @@ public final class LiveD435Capture: RecordingCaptureSource {
     private static func formatPoseSummary(
         hasRoi: Bool,
         poseOk: Bool,
+        blurOk: Bool,
+        held: Bool,
         warpMode: WarpMode,
         yawDeg: Float,
         pitchDeg: Float,
@@ -961,41 +532,10 @@ public final class LiveD435Capture: RecordingCaptureSource {
         fps: Double?
     ) -> String {
         let fpsPart = fps.map { String(format: " · %.1f fps", $0) } ?? ""
-        guard hasRoi else {
-            return "D435i\(fpsPart) · no face"
-        }
+        guard hasRoi else { return "D435i\(fpsPart) · no face" }
         let modeTag = warpModeLabel(warpMode)
         let depthPart = depthM > 0.01 ? String(format: " · %.0fcm", depthM * 100.0) : ""
-        let state = poseOk ? "pose OK" : "off-axis"
+        let state = held ? "held" : (poseOk ? (blurOk ? "pose OK" : "blur") : "off-axis")
         return String(format: "D435i (%@)%@ · %@ · yaw %+.0f° pitch %+.0f°%@", modeTag, fpsPart, state, yawDeg, pitchDeg, depthPart)
-    }
-
-    private static func centerCrop96To88(_ roi96: [UInt8]) -> [UInt8]? {
-        guard roi96.count == 96 * 96 else { return nil }
-        var out = [UInt8](repeating: 0, count: 88 * 88)
-        for y in 0..<88 {
-            let srcStart = (y + 4) * 96 + 4
-            let dstStart = y * 88
-            out.replaceSubrange(dstStart..<(dstStart + 88), with: roi96[srcStart..<(srcStart + 88)])
-        }
-        return out
-    }
-
-    private static func makeRGBCGImage(data: Data, width: Int, height: Int, stride: Int) -> CGImage? {
-        guard !data.isEmpty, width > 0, height > 0, stride >= width * 3 else { return nil }
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-        return CGImage(
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bitsPerPixel: 24,
-            bytesPerRow: stride,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: true,
-            intent: .defaultIntent
-        )
     }
 }
