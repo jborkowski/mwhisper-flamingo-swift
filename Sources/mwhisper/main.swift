@@ -8,6 +8,7 @@ private func usage() -> Never {
           mwhisper convert --input <ckpt.pt> --output <model.safetensors> [--fp16] [--manifest <path.json>]
           mwhisper decode --weights <model.safetensors> --audio <clip_16k.wav> [--video <mouth_96x96.mp4>] --lang <en|pl|...> --mode <avsr|asr> [--verify-visual]
           mwhisper live [--weights <model.safetensors>] [--models-dir <dir>] [--lang <en|pl|...>] [--mode <avsr|asr>] [--camera <substring>] [--headless]
+          mwhisper download <small|medium|large-v2|large-v2-clean|en-x-large|face-landmarker|all|--list> [--dir <dir>] [--no-convert] [--remove-pt]
           mwhisper permissions [--open-settings] [--always-open-settings]
         \n
         """,
@@ -16,9 +17,10 @@ private func usage() -> Never {
     exit(1)
 }
 
-private func parseArgs(_ args: [String]) -> (flags: Set<String>, options: [String: String]) {
+private func parseArgs(_ args: [String]) -> (flags: Set<String>, options: [String: String], positional: [String]) {
     var flags = Set<String>()
     var options: [String: String] = [:]
+    var positional: [String] = []
     var i = 0
     while i < args.count {
         let arg = args[i]
@@ -32,10 +34,11 @@ private func parseArgs(_ args: [String]) -> (flags: Set<String>, options: [Strin
                 i += 1
             }
         } else {
+            positional.append(arg)
             i += 1
         }
     }
-    return (flags, options)
+    return (flags, options, positional)
 }
 
 private func formatStats(_ s: TensorStats) -> String {
@@ -58,7 +61,7 @@ if let first = arguments.first {
 } else {
     usage()
 }
-let (flags, options) = parseArgs(restArgs)
+let (flags, options, positional) = parseArgs(restArgs)
 
 do {
     switch subcommand {
@@ -141,6 +144,100 @@ do {
             print("  " + formatStats(d.firstStepLogits))
             if let maxD = d.logitMaxAbsDiffVsZeroVideo, let meanD = d.logitMeanAbsDiffVsZeroVideo {
                 print(String(format: "  real_vs_zero_video_logits: max_abs_diff=%.6f mean_abs_diff=%.6f", maxD, meanD))
+            }
+        }
+
+    case "download":
+        let explicitDir: URL? = options["dir"].flatMap { raw in
+            let expanded = ModelPaths.expandTilde(raw)
+            return expanded.isEmpty ? nil : URL(fileURLWithPath: expanded).standardizedFileURL
+        }
+        let targetDir = ModelCatalog.defaultDownloadDirectory(explicitDir: explicitDir)
+        var requested = positional
+        if let modelOpt = options["model"] {
+            requested.append(modelOpt)
+        }
+        let shouldList = flags.contains("list")
+            || requested.isEmpty
+            || (requested.count == 1 && requested[0].lowercased() == "list")
+        if shouldList {
+            print("Models directory: \(targetDir.path)")
+            for entry in ModelCatalog.entries {
+                let sizeGB = Double(entry.expectedBytes) / 1_000_000_000.0
+                let sizeStr = entry.expectedBytes >= 1_000_000_000
+                    ? String(format: "%5.2f GB", sizeGB)
+                    : String(format: "%5.1f MB", Double(entry.expectedBytes) / 1_000_000.0)
+                let installed = ModelDownloader.installedURL(for: entry, in: targetDir) != nil
+                    || ModelPaths.searchDirectories(explicitDir: explicitDir).contains {
+                        ModelDownloader.installedURL(for: entry, in: $0) != nil
+                    }
+                let status = installed ? "installed" : "available"
+                print(String(format: "  %-16@ %@  %-9@  %@", entry.id, sizeStr, status, entry.title))
+            }
+            break
+        }
+
+        let convertToFP16 = !flags.contains("no-convert")
+        let removeSourcePt = flags.contains("remove-pt")
+        var entriesToFetch: [ModelCatalogEntry] = []
+        for rawName in requested {
+            if rawName.lowercased() == "all" {
+                for id in ModelCatalog.allBundleIDs {
+                    if let entry = ModelCatalog.entry(named: id), !entriesToFetch.contains(entry) {
+                        entriesToFetch.append(entry)
+                    }
+                }
+                continue
+            }
+            guard let entry = ModelCatalog.entry(named: rawName) else {
+                throw ModelDownloaderError.unknownModel(rawName)
+            }
+            if !entriesToFetch.contains(entry) {
+                entriesToFetch.append(entry)
+            }
+        }
+
+        let isTTY = isatty(STDOUT_FILENO) != 0
+        var lastLinePrintTime: CFAbsoluteTime = 0
+        for entry in entriesToFetch {
+            _ = try ModelDownloader.download(
+                entry,
+                to: targetDir,
+                convertToFP16: convertToFP16,
+                removeSourcePt: removeSourcePt
+            ) { event in
+                switch event {
+                case .alreadyInstalled(let e, let url):
+                    print("[\(e.id)] Already installed: \(url.path)")
+                    fflush(stdout)
+                case .downloading(let e, let got, let total, let bps):
+                    let gotMB = Double(got) / (1024.0 * 1024.0)
+                    let totalMB = total > 0 ? Double(total) / (1024.0 * 1024.0) : 0
+                    let pct = total > 0 ? (Double(got) * 100.0 / Double(total)) : 0
+                    let speedMBs = bps / (1024.0 * 1024.0)
+                    let line = total > 0
+                        ? String(format: "[%@] %.1f / %.1f MB (%.1f%%) · %.1f MB/s", e.id, gotMB, totalMB, pct, speedMBs)
+                        : String(format: "[%@] %.1f MB · %.1f MB/s", e.id, gotMB, speedMBs)
+                    if isTTY {
+                        print("\r\(line)   ", terminator: "")
+                        fflush(stdout)
+                    } else {
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if now - lastLinePrintTime >= 2.0 || (total > 0 && got >= total) {
+                            lastLinePrintTime = now
+                            print(line)
+                            fflush(stdout)
+                        }
+                    }
+                case .converting(let e, let inputURL, let outputURL):
+                    if isTTY { print("") }
+                    print("[\(e.id)] Converting \(inputURL.lastPathComponent) -> \(outputURL.lastPathComponent) (FP16)...")
+                    fflush(stdout)
+                case .finished(let e, let url):
+                    if isTTY { print("") }
+                    print("[\(e.id)] Ready: \(url.path)")
+                    fflush(stdout)
+                }
             }
         }
 

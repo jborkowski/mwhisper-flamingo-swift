@@ -387,4 +387,49 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertTrue(discovered.contains(smallInA.standardizedFileURL))
         XCTAssertEqual(Set(discovered.map(\.path)).count, discovered.count)
     }
+
+    func testModelCatalogAndDownloaderOfflineBehavior() throws {
+        // Lookup by id, alias, and filenames.
+        let small = try XCTUnwrap(ModelCatalog.entry(named: "small"))
+        XCTAssertEqual(ModelCatalog.entry(named: "large")?.id, "large-v2")
+        XCTAssertEqual(ModelCatalog.entry(named: small.sourceFilename)?.id, "small")
+        XCTAssertEqual(ModelCatalog.entry(named: try XCTUnwrap(small.safetensorsFilename))?.id, "small")
+        XCTAssertNil(ModelCatalog.entry(named: "nonexistent-model"))
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("mwhisper-dl-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // Skips download when converted .safetensors already exists.
+        let stURL = tempDir.appendingPathComponent(try XCTUnwrap(small.safetensorsFilename))
+        try Data([1, 2, 3, 4]).write(to: stURL)
+        var gotAlreadyInstalled = false
+        let returnedExisting = try ModelDownloader.download(small, to: tempDir, convertToFP16: true) { event in
+            if case .alreadyInstalled(let entry, let url) = event {
+                gotAlreadyInstalled = (entry.id == "small" && url.standardizedFileURL == stURL.standardizedFileURL)
+            }
+        }
+        XCTAssertTrue(gotAlreadyInstalled)
+        XCTAssertEqual(returnedExisting.standardizedFileURL, stURL.standardizedFileURL)
+
+        // Promotes a complete .dl_parts/*.part file atomically without hitting the network.
+        let syntheticEntry = ModelCatalogEntry(
+            id: "synthetic",
+            title: "Synthetic",
+            url: URL(string: "http://127.0.0.1:1/unreachable")!,
+            sourceFilename: "synthetic.task",
+            safetensorsFilename: nil,
+            expectedBytes: 8
+        )
+        let partsDir = tempDir.appendingPathComponent(".dl_parts")
+        try fm.createDirectory(at: partsDir, withIntermediateDirectories: true)
+        let payload = Data([10, 20, 30, 40, 50, 60, 70, 80])
+        let partURL = partsDir.appendingPathComponent("synthetic.task.part")
+        try payload.write(to: partURL)
+        let promotedURL = try ModelDownloader.download(syntheticEntry, to: tempDir, convertToFP16: false)
+        XCTAssertEqual(promotedURL.standardizedFileURL, tempDir.appendingPathComponent("synthetic.task").standardizedFileURL)
+        XCTAssertEqual(try Data(contentsOf: promotedURL), payload)
+        XCTAssertFalse(fm.fileExists(atPath: partURL.path))
+    }
 }

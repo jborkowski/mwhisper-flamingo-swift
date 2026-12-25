@@ -120,6 +120,32 @@ build:
 convert input="models/whisper-flamingo_multi-all_small.pt" output="models/mwhisper-flamingo-small-fp16.safetensors":
     ./build/Release/mwhisper convert --input "{{input}}" --output "{{output}}" --fp16
 
+# List or download and convert mWhisper-Flamingo models (e.g. just download small [~/mwhisper-models])
+download model="list" dir="" *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! -x ./build/Release/mwhisper ]]; then
+      just build
+    fi
+    expand_tilde() {
+      local p="$1"
+      if [[ "$p" == "~" ]]; then
+        printf '%s\n' "$HOME"
+      elif [[ "$p" == "~/"* ]]; then
+        printf '%s\n' "$HOME/${p#~/}"
+      else
+        printf '%s\n' "$p"
+      fi
+    }
+    dir_args=()
+    if [[ -n "{{dir}}" ]]; then
+      dir_args=(--dir "$(expand_tilde "{{dir}}")")
+    elif [[ -n "${MWHISPER_MODELS_DIR:-}" ]]; then
+      dir_args=(--dir "$(expand_tilde "${MWHISPER_MODELS_DIR%%:*}")")
+    fi
+    extra=({{args}})
+    ./build/Release/mwhisper download "{{model}}" "${dir_args[@]+"${dir_args[@]}"}" "${extra[@]+"${extra[@]}"}"
+
 # Convert every complete top-level *.pt checkpoint in a models directory into FP16 safetensors
 convert-all dir="":
     #!/usr/bin/env bash

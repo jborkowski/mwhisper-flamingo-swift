@@ -311,6 +311,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     private var statusLabel: NSTextField!
     private var modelPopup: NSPopUpButton!
     private var modelURLs: [URL] = []
+    private var isDownloadingModel = false
     private var langPopup: NSPopUpButton!
     private var langOptions: [String] = []
     private var modePopup: NSPopUpButton!
@@ -577,6 +578,30 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             }
         }
         modelPopup.menu?.addItem(NSMenuItem.separator())
+        let downloadSubmenu = NSMenu(title: "Download Model")
+        let searchDirs = ModelPaths.searchDirectories(
+            explicitDir: controller.config.modelsDir,
+            weightsURL: currentURL
+        )
+        for entry in ModelCatalog.entries where entry.safetensorsFilename != nil {
+            let sizeGB = Double(entry.expectedBytes) / 1_000_000_000.0
+            let installed = searchDirs.contains { ModelDownloader.installedURL(for: entry, in: $0) != nil }
+            let prefix = installed ? "✓ " : ""
+            let item = NSMenuItem(
+                title: String(format: "%@%@ (%.2f GB)", prefix, entry.title, sizeGB),
+                action: #selector(handleDownloadModelItem(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = entry.id
+            item.isEnabled = !isDownloadingModel
+            downloadSubmenu.addItem(item)
+        }
+        let downloadItem = NSMenuItem(title: "Download Model", action: nil, keyEquivalent: "")
+        downloadItem.tag = -3
+        downloadItem.submenu = downloadSubmenu
+        modelPopup.menu?.addItem(downloadItem)
+
         let chooseItem = NSMenuItem(title: "Choose Models Folder…", action: nil, keyEquivalent: "")
         chooseItem.tag = -1
         modelPopup.menu?.addItem(chooseItem)
@@ -588,6 +613,70 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             modelPopup.select(selectedItem)
         } else if let first = modelPopup.itemArray.first(where: { $0.tag >= 0 }) {
             modelPopup.select(first)
+        }
+    }
+
+    @objc private func handleDownloadModelItem(_ sender: NSMenuItem) {
+        guard !isDownloadingModel,
+              let id = sender.representedObject as? String,
+              let entry = ModelCatalog.entry(named: id) else {
+            reloadModelMenu()
+            return
+        }
+        let targetDir = controller.config.modelsDir
+            ?? ModelPaths.savedModelsDir
+            ?? controller.config.weightsURL.deletingLastPathComponent()
+
+        isDownloadingModel = true
+        reloadModelMenu()
+        statusLabel.stringValue = "Preparing download: \(entry.id)…"
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            do {
+                let resultURL = try ModelDownloader.download(
+                    entry,
+                    to: targetDir,
+                    convertToFP16: true
+                ) { event in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        switch event {
+                        case .alreadyInstalled:
+                            break
+                        case .downloading(let e, let got, let total, let bps):
+                            let gotMB = Double(got) / (1024.0 * 1024.0)
+                            let totalMB = total > 0 ? Double(total) / (1024.0 * 1024.0) : 0
+                            let pct = total > 0 ? (Double(got) * 100.0 / Double(total)) : 0
+                            let speedMBs = bps / (1024.0 * 1024.0)
+                            self.statusLabel.stringValue = total > 0
+                                ? String(format: "Downloading %@: %.0f / %.0f MB (%.1f%%) · %.1f MB/s", e.id, gotMB, totalMB, pct, speedMBs)
+                                : String(format: "Downloading %@: %.0f MB · %.1f MB/s", e.id, gotMB, speedMBs)
+                        case .converting(let e, _, _):
+                            self.statusLabel.stringValue = "Converting \(e.id) to FP16…"
+                        case .finished:
+                            break
+                        }
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isDownloadingModel = false
+                    self.reloadModelMenu()
+                    print("Model ready: \(resultURL.path)")
+                    fflush(stdout)
+                    self.statusLabel.stringValue = "Ready: \(resultURL.lastPathComponent)"
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isDownloadingModel = false
+                    self.reloadModelMenu()
+                    let msg = "Download failed (\(entry.id)): \(error)"
+                    fputs("\(msg)\n", stderr)
+                    fflush(stderr)
+                    self.statusLabel.stringValue = msg
+                }
+            }
         }
     }
 

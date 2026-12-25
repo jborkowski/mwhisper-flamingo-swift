@@ -32,6 +32,20 @@ Both `.safetensors` weights and `face_landmarker.task` are discovered in priorit
 
 If `face_landmarker.task` is not found in `MWHISPER_MODELS_DIR`, `./models/`, or `~/mwhisper-models/`, `just build` downloads it from Google MediaPipe into `models/face_landmarker.task` and bundles it into `MWhisperLive.app/Contents/Resources/`.
 
+### Downloading Models
+
+Download official MIT CSAIL checkpoints (resumable via `.dl_parts/`) with automatic FP16 `.safetensors` conversion:
+
+```bash
+just download                                    # List available models and install status
+just download small                              # Download & convert small (651M multilingual)
+just download medium ~/mwhisper-models           # Download & convert medium into ~/mwhisper-models
+just download large-v2 --remove-pt               # Download & convert large-v2 (English), drop source .pt
+just download all                                # Download small, medium, large-v2, and face-landmarker
+```
+
+You can also download directly from the live app via **Model → Download Model** (downloads into the active models folder and converts to FP16 in the background).
+
 ### Converting PyTorch Checkpoints
 
 Convert every complete `*.pt` checkpoint in a directory to FP16 `.safetensors` (skips already-converted files and incomplete downloads):
