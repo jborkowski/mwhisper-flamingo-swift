@@ -10,7 +10,7 @@ struct Live: ParsableCommand {
     @OptionGroup var options: InferenceOptions
     @Option var mode = DecodeMode.avsr
     @Option var camera: String?
-    @Option(name: [.customLong("d435-sock"), .customLong("d435-pipe")]) var d435Sock: String?
+    @Option(help: "Read frames from the D435i helper's ring file.") var d435Ring: String?
     @Flag var headless = false
 
     func validate() throws {
@@ -20,13 +20,13 @@ struct Live: ParsableCommand {
     }
 
     @MainActor
-    private func resolveWeights() throws -> URL {
-        let weightsURL = options.weightsURL(for: mode)
-        guard FileManager.default.fileExists(atPath: weightsURL.path) else {
+    private func resolveWeights() throws -> ModelWeights {
+        let weights = options.resolveWeights(for: mode)
+        guard FileManager.default.fileExists(atPath: weights.url.path) else {
             if mode == .vsr { throw RecognitionError.requiresUSR }
             let searched = ModelPaths.searchDirectories(explicitDir: options.modelsDir).map(\.path)
             let msg = """
-            Weights file not found: \(weightsURL.path)
+            Weights file not found: \(weights.url.path)
             Searched model directories: \(searched.joined(separator: ", "))
             Set \(ModelPaths.envKey), pass --models-dir <dir>, or place models in ~/mwhisper-models/
             """
@@ -42,14 +42,14 @@ struct Live: ParsableCommand {
             }
             throw ExitCode.failure
         }
-        return weightsURL
+        return weights
     }
 
     @MainActor
     private func makeController() throws -> LiveSessionController {
-        let weightsURL = try resolveWeights()
+        let weights = try resolveWeights()
         let tLoad0 = CFAbsoluteTimeGetCurrent()
-        let engine = try LiveRecognizer(weightsURL: weightsURL)
+        let engine = try LiveRecognizer(weights: weights)
         let effectiveMode = engine.visualOnly ? .vsr : mode
         print(engine.loadReport.summary(seconds: CFAbsoluteTimeGetCurrent() - tLoad0))
         print("Config: \(engine.summary)")
@@ -57,11 +57,11 @@ struct Live: ParsableCommand {
         fflush(stdout)
 
         let config = LiveSessionConfig(
-            weightsURL: weightsURL,
+            weightsURL: weights.url,
             language: options.lang,
             mode: effectiveMode,
             cameraQuery: camera,
-            d435ControlSocketPath: d435Sock,
+            d435RingPath: d435Ring,
             modelsDir: options.modelsDir,
             includePreviewImage: !headless,
             beamSize: options.beam
@@ -70,10 +70,23 @@ struct Live: ParsableCommand {
     }
 
     @MainActor
-    func launch() throws {
+    func launch() async throws {
         let controller = try autoreleasepool(invoking: makeController)
-        try controller.startCapture()
+        if headless {
+            await Self.startCapture(controller)
+            Self.runHeadless(controller: controller)
+        } else {
+            LiveWindowApp.run(controller: controller)
+        }
+    }
 
+    static func startCapture(_ controller: LiveSessionController) async {
+        do {
+            try await controller.startCapture()
+        } catch {
+            controller.stopCapture()
+            exit(withError: error)
+        }
         let effectiveMode = controller.config.mode
         print(effectiveMode == .vsr ? "Microphone off (VSR)" : "Audio: \(controller.audioCapture.inputDescription)")
         if let camera = controller.videoSource {
@@ -81,14 +94,8 @@ struct Live: ParsableCommand {
         } else {
             print("Camera: disabled (asr headless)")
         }
-        print("Mode: \(effectiveMode.rawValue) | Language: \(options.lang)")
+        print("Mode: \(effectiveMode.rawValue) | Language: \(controller.config.language)")
         fflush(stdout)
-
-        if headless {
-            Self.runHeadless(controller: controller)
-        } else {
-            LiveWindowApp.run(controller: controller)
-        }
     }
 
     private static func printReadyPrompt() {

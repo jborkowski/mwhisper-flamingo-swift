@@ -18,7 +18,7 @@ struct MWhisper: AsyncParsableCommand {
             // Enter AppKit before the first suspension. A nested run loop inside a main-queue job starves UI callbacks.
             var command = try parseAsRoot()
             if let live = command as? Live {
-                try live.launch()
+                try await live.launch()
             } else if var asynchronous = command as? any AsyncParsableCommand {
                 try await asynchronous.run()
             } else {
@@ -51,8 +51,8 @@ struct InferenceOptions: ParsableArguments {
     @Option var lang = "en"
     @Option var beam = 1
 
-    func weightsURL(for mode: DecodeMode) -> URL {
-        weights ?? ModelPaths.resolveDefaultWeightsURL(explicitDir: modelsDir, mode: mode)
+    func resolveWeights(for mode: DecodeMode) -> ModelWeights {
+        ModelPaths.resolveWeights(explicit: weights, explicitDir: modelsDir, mode: mode)
     }
 }
 
@@ -89,10 +89,10 @@ struct Decode: ParsableCommand {
     }
 
     func run() throws {
-        let weights = options.weightsURL(for: mode)
+        let weights = options.resolveWeights(for: mode)
         if mode == .vsr, let video {
-            guard FileManager.default.fileExists(atPath: weights.path) else { throw RecognitionError.requiresUSR }
-            let engine = try USR2Engine(weightsURL: weights)
+            guard FileManager.default.fileExists(atPath: weights.url.path) else { throw RecognitionError.requiresUSR }
+            let engine = try USR2Engine(weights: weights)
             let result = try engine.decode(videoURL: video)
             print("\(engine.variant.name) | English VSR | \(result.videoFrames) frames | greedy")
             print("Generated tokens: \(result.generatedTokens)")
@@ -103,7 +103,7 @@ struct Decode: ParsableCommand {
         }
         guard let audio else { throw ValidationError("Missing --audio.") }
         let tLoad0 = CFAbsoluteTimeGetCurrent()
-        let engine = try MWhisperFlamingoEngine(weightsURL: weights)
+        let engine = try MWhisperFlamingoEngine(weights: weights)
         let loadSec = CFAbsoluteTimeGetCurrent() - tLoad0
 
         print(engine.loadReport.summary(seconds: loadSec))
@@ -245,7 +245,7 @@ struct Eval: ParsableCommand {
     func run() throws {
         let manifestData = try Data(contentsOf: manifest)
         let entries = try JSONDecoder().decode([BenchmarkManifestEntry].self, from: manifestData)
-        let engine = try MWhisperFlamingoEngine(weightsURL: options.weightsURL(for: .avsr))
+        let engine = try MWhisperFlamingoEngine(weights: options.resolveWeights(for: .avsr))
         let report = try WERBenchmarkRunner.run(
             entries: entries, engine: engine, language: options.lang, beamSize: options.beam
         )
@@ -273,11 +273,11 @@ struct D435Stream: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "d435-stream", abstract: "Run the D435i capture helper."
     )
-    @Option var ctrlSock: String
+    @Option(help: "Create the D435i frame ring at this path.") var ring: String
     @Option var ready: String?
 
     func run() throws {
-        let status = D435CaptureNode0.run(controlSocketPath: ctrlSock, readyFilePath: ready)
+        let status = D435CaptureNode0.run(ringPath: ring, readyFilePath: ready)
         if status != 0 { throw ExitCode(status) }
     }
 }

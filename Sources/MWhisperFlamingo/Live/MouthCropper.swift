@@ -148,11 +148,12 @@ public final class MouthCropper {
         pixelBuffer: CVPixelBuffer,
         anchors: [LandmarkPoint],
         dtSec: Float = 0.04,
-        status: MouthTrackingStatus = .tracked
+        status: MouthTrackingStatus = .tracked,
+        includePreview: Bool = true
     ) -> MouthCropResult {
         let width = CVPixelBufferGetWidth(pixelBuffer), height = CVPixelBufferGetHeight(pixelBuffer)
         let neutral = MouthCropResult(
-            normalized88x88: Self.neutralNormalized, grayscale88x88: Self.neutralGrayscale,
+            normalized88x88: Self.neutralNormalized, grayscale88x88: includePreview ? Self.neutralGrayscale : [],
             quadOverlayPx: nil, status: status, frameWidth: width, frameHeight: height
         )
         guard anchors.count == 3,
@@ -181,8 +182,10 @@ public final class MouthCropper {
         }
         guard let output, output.result.has_roi != 0, output.result.scale_2d > 1e-4 else { return neutral }
         return MouthCropResult(
-            normalized88x88: output.tensor88x88, grayscale88x88: VideoPreprocessor.centerCrop(output.roi96x96Gray),
-            quadOverlayPx: Self.quadCorners(from: output), status: status, frameWidth: width, frameHeight: height
+            normalized88x88: output.tensor88x88,
+            grayscale88x88: includePreview ? VideoPreprocessor.centerCrop(output.roi96x96Gray) : [],
+            quadOverlayPx: includePreview ? Self.quadCorners(from: output) : nil,
+            status: status, frameWidth: width, frameHeight: height
         )
     }
 
@@ -203,15 +206,16 @@ public final class MouthCropper {
         }
     }
 
-    public func process(pixelBuffer: CVPixelBuffer) -> MouthCropResult {
+    public func process(pixelBuffer: CVPixelBuffer, includePreview: Bool = true) -> MouthCropResult {
         let (anchors, status) = updateAnchors(detectAnchors(in: pixelBuffer))
         guard let anchors else {
             return MouthCropResult(
-                normalized88x88: Self.neutralNormalized, grayscale88x88: Self.neutralGrayscale, quadOverlayPx: nil,
+                normalized88x88: Self.neutralNormalized, grayscale88x88: includePreview ? Self.neutralGrayscale : [], quadOverlayPx: nil,
                 status: status, frameWidth: CVPixelBufferGetWidth(pixelBuffer),
                 frameHeight: CVPixelBufferGetHeight(pixelBuffer)
             )
         }
-        return crop(pixelBuffer: pixelBuffer, anchors: anchors, dtSec: status == .tracked ? 0.04 : 0, status: status)
+        return crop(pixelBuffer: pixelBuffer, anchors: anchors, dtSec: status == .tracked ? 0.04 : 0,
+                    status: status, includePreview: includePreview)
     }
 }

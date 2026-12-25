@@ -82,9 +82,9 @@ public final class LiveAudioCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
         return active.first(where: \.isDefault) ?? active.first ?? devices.first
     }
 
-    public func start() throws {
+    public func start() async throws {
         if session.isRunning { return }
-        guard isCaptureAccessGranted(for: .audio) else { throw LiveAudioCaptureError.permissionDenied }
+        guard await AVCaptureDevice.requestAccess(for: .audio) else { throw LiveAudioCaptureError.permissionDenied }
         guard let device = Self.preferredDevice(in: Self.listInputDevices(), selectedID: selectedDeviceID) else {
             throw LiveAudioCaptureError.invalidInputFormat("No microphone found")
         }

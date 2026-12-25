@@ -23,15 +23,43 @@ private extension NDArray {
 }
 #endif
 
-private func frameHash(_ frame: [Float]) -> Int {
-    var hasher = Hasher()
-    frame.withUnsafeBytes { hasher.combine(bytes: $0) }
-    return hasher.finalize()
+private struct EncoderWindow {
+    private var frames: [(pixels: [Float], hash: Int, half: [Float16]?)] = []
+
+    mutating func advance(to next: ArraySlice<[Float]>) -> Int {
+        let overlap = frames.dropFirst().elementsEqual(next.dropLast()) { prior, current in
+            prior.pixels.withUnsafeBufferPointer { previous in
+                current.withUnsafeBufferPointer { $0.baseAddress == previous.baseAddress }
+            }
+        }
+        if overlap {
+            frames.removeFirst()
+        } else {
+            frames.removeAll(keepingCapacity: true)
+        }
+        for frame in next.dropFirst(frames.count) {
+            var hasher = Hasher()
+            frame.withUnsafeBytes { hasher.combine(bytes: $0) }
+            frames.append((frame, hasher.finalize(), nil))
+        }
+        return frames.map(\.hash).hashValue
+    }
+
+    mutating func stack() -> [Float16] {
+        var result = [Float16]()
+        result.reserveCapacity(5 * VideoPreprocessor.cropPixels)
+        for index in frames.indices {
+            let half = frames[index].half ?? vDSP.floatToFloat16(frames[index].pixels)
+            frames[index].half = half
+            result.append(contentsOf: half)
+        }
+        return result
+    }
 }
 
 public final class LiveANEResEncoderCache: @unchecked Sendable {
     private let lock = NSLock()
-    private let jobs: AsyncStream<@Sendable () async -> Void>.Continuation
+    private let jobs: AsyncStream<@Sendable (inout EncoderWindow) async -> Void>.Continuation
     private let pending = DispatchGroup()
     private let maxEntries: Int
     private var entries: [Int: [Float16]] = [:]
@@ -42,10 +70,11 @@ public final class LiveANEResEncoderCache: @unchecked Sendable {
 
     public init(maxEntries: Int = 1024) {
         self.maxEntries = max(16, maxEntries)
-        let (stream, continuation) = AsyncStream<@Sendable () async -> Void>.makeStream()
+        let (stream, continuation) = AsyncStream<@Sendable (inout EncoderWindow) async -> Void>.makeStream()
         jobs = continuation
         Task(priority: .userInitiated) {
-            for await job in stream { await job() }
+            var window = EncoderWindow()
+            for await job in stream { await job(&window) }
         }
     }
 
@@ -92,12 +121,12 @@ public final class LiveANEResEncoderCache: @unchecked Sendable {
               fiveFrames.allSatisfy({ $0.count == VideoPreprocessor.cropPixels }) else { return }
         let current = lock.withLock { generation }
         pending.enter()
-        jobs.yield { [weak self, pending] in
+        jobs.yield { [weak self, pending] window in
             defer { pending.leave() }
             guard let self else { return }
-            let key = fiveFrames.map(frameHash)[...].hashValue
+            let key = window.advance(to: fiveFrames[...])
             guard lock.withLock({ generation == current && entries[key] == nil }) else { return }
-            let frames = fiveFrames.flatMap { vDSP.floatToFloat16($0) }
+            let frames = window.stack()
             if let embedding = try? await encoder.run(frames[...]) {
                 store(embedding, for: key, liveGeneration: current)
             }
@@ -343,7 +372,7 @@ public final class ANEResEncoder: Sendable {
             videoTensor.reshaped(count, plane).asType(.float16),
             widths: [IntOrPair((2, 2)), IntOrPair(0)]
         ).asArray(Float16.self)
-        return try encodePadded(half, count: count, hashes: nil, cache: cache, shouldCancel: shouldCancel)
+        return try encodePadded(.half(half), count: count, shouldCancel: shouldCancel)
     }
 
     public func encodeSequence(
@@ -359,37 +388,51 @@ public final class ANEResEncoder: Sendable {
         guard frames88x88.allSatisfy({ $0.count == plane }) else {
             throw CocoaError(.coderInvalidValue)
         }
-        let hashes = cache == nil ? nil : frames88x88.map(frameHash)
+        if let cache {
+            let blank = [Float](repeating: 0, count: plane)
+            let frames = [blank, blank] + frames88x88 + [blank, blank]
+            return try encodePadded(.cached(frames, cache), count: count, shouldCancel: shouldCancel)
+        }
         var half = [Float16](repeating: 0, count: 2 * plane)
         half.reserveCapacity((count + 4) * plane)
         for frame in frames88x88 {
             half.append(contentsOf: vDSP.floatToFloat16(frame))
         }
         half.append(contentsOf: repeatElement(0, count: 2 * plane))
-        return try encodePadded(half, count: count, hashes: hashes, cache: cache, shouldCancel: shouldCancel)
+        return try encodePadded(.half(half), count: count, shouldCancel: shouldCancel)
+    }
+
+    private enum PaddedInput {
+        case half([Float16])
+        case cached([[Float]], LiveANEResEncoderCache)
     }
 
     private func encodePadded(
-        _ half: [Float16],
+        _ input: PaddedInput,
         count: Int,
-        hashes: [Int]?,
-        cache: LiveANEResEncoderCache?,
         shouldCancel: (@Sendable () -> Bool)?
     ) throws -> MLXArray {
         let plane = VideoPreprocessor.cropPixels
         let values = try waitForResult { [run] in
             var out = [Float16]()
             out.reserveCapacity(count * Self.embeddingDim)
+            var window = EncoderWindow()
             for index in 0..<count {
                 if shouldCancel?() == true { throw CancellationError() }
-                let key = index >= 2 && index + 2 < count ? hashes?[(index - 2)...(index + 2)].hashValue : nil
-                if let key, let cached = cache?.lookup(key) {
-                    out.append(contentsOf: cached)
-                    continue
+                switch input {
+                case .half(let half):
+                    out.append(contentsOf: try await run(half[index * plane..<(index + 5) * plane]))
+                case .cached(let frames, let cache):
+                    let key = window.advance(to: frames[index..<(index + 5)])
+                    let interior = index >= 2 && index + 2 < count
+                    if interior, let cached = cache.lookup(key) {
+                        out.append(contentsOf: cached)
+                        continue
+                    }
+                    let embedding = try await run(window.stack()[...])
+                    if interior { cache.store(embedding, for: key) }
+                    out.append(contentsOf: embedding)
                 }
-                let embedding = try await run(half[index * plane..<(index + 5) * plane])
-                if let key { cache?.store(embedding, for: key) }
-                out.append(contentsOf: embedding)
             }
             return out
         }

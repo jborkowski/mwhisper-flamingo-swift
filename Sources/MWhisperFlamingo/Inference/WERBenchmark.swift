@@ -1,4 +1,5 @@
 import Foundation
+import MLX
 
 public enum WhisperTextNormalizer {
     public static func normalize(_ text: String) -> [String] {
@@ -168,15 +169,25 @@ public enum WERBenchmarkRunner {
                 audio: encoded,
                 options: DecodeOptions(language: language, mode: .asr, beamSize: beamSize)
             )
+            var realLogits: MLXArray?
+            var zeroLogits: MLXArray?
             let avsr = try engine.decode(
                 audio: encoded, videoURL: videoURL,
-                options: DecodeOptions(language: language, mode: .avsr, verifyVisualPath: true, beamSize: beamSize)
-            )
+                options: DecodeOptions(language: language, mode: .avsr, beamSize: beamSize)
+            ) { realLogits = $0 }
             let zeroVideo = try engine.decode(
                 audio: encoded,
                 options: DecodeOptions(language: language, mode: .avsr, beamSize: beamSize, zeroVideo: true),
                 aneResCache: zeroVideoCache
-            )
+            ) { zeroLogits = $0 }
+
+            var maxDiff: Float?
+            if avsr.videoFrames > 0, let realLogits, let zeroLogits {
+                // A short MP4 needs a matching baseline. C3 spans the full audio.
+                let baseline = avsr.videoFrames == zeroVideo.videoFrames ? zeroLogits
+                    : engine.zeroVideoLogits(xa: encoded.features, frames: avsr.videoFrames, prompt: avsr.promptTokens)
+                maxDiff = abs(realLogits - baseline).max().item(Float.self)
+            }
 
             clipResults.append(BenchmarkClipResult(
                 id: entry.id,
@@ -190,7 +201,7 @@ public enum WERBenchmarkRunner {
                 c1Metrics: WERCalculator.compute(reference: entry.reference, hypothesis: asr.text),
                 c2Metrics: WERCalculator.compute(reference: entry.reference, hypothesis: avsr.text),
                 c3Metrics: WERCalculator.compute(reference: entry.reference, hypothesis: zeroVideo.text),
-                logitMaxAbsDiffVsZeroVideo: avsr.diagnostics?.logitMaxAbsDiffVsZeroVideo,
+                logitMaxAbsDiffVsZeroVideo: maxDiff,
                 c2CompressionRatio: avsr.compressionRatio,
                 c2NoSpeechProb: avsr.noSpeechProb,
                 avSync: entry.avSync

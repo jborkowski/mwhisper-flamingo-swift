@@ -128,4 +128,4 @@ just eval manifest.json ~/mwhisper-models/mwhisper-flamingo-small-fp16.safetenso
 ```
 
 - **Recognition modes** — Flamingo handles ASR and AVSR. USR 2.0 handles English VSR. A 0 dB SNR test still includes speech audio.
-- **D435i capture** — The privileged helper aligns RGB and depth and publishes the latest frame through a private, memory-mapped ring file. The app unlinks the file after opening it and runs depth gating, face tracking and 25 fps mouth cropping through `AvsrMouthPipeline`. The existing `d435-stream --ctrl-sock` and `live --d435-sock` options now take the ring file path.
+- **D435i capture** — The privileged helper aligns RGB and depth and publishes the latest frame through a private, memory-mapped ring file. Pass the same path to `d435-stream --ring` and `live --d435-ring`. The app unlinks the file after opening it and runs depth gating, face tracking and 25 fps mouth cropping through `AvsrMouthPipeline`.

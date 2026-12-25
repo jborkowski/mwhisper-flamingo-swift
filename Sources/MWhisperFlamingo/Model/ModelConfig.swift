@@ -119,84 +119,36 @@ public struct WhisperFlamingoConfig: Sendable, Equatable {
             "n_video_layer": String(nVideoLayer),
             "video_feature_dim": String(videoFeatureDim),
             "video_layer_norm_dim": String(videoLayerNormDim),
-            "layer_norm_first": layerNormFirst ? "true" : "false",
+            "layer_norm_first": layerNormFirst ? "true" : "false"
         ]
     }
 
-    /// Infers full Whisper-Flamingo architecture dimensions from checkpoint tensor shapes
-    /// (supporting both PyTorch NCHW/OIK and exported MLX OHWI/OKI layouts).
+    /// Infers Whisper-Flamingo architecture dimensions from MLX-layout checkpoint shapes and metadata.
     public static func infer(
         fromTensorShapes shapes: [String: [Int]],
-        metadata: [String: String] = [:],
-        isPyTorchLayout: Bool = false
+        metadata: [String: String] = [:]
     ) throws -> WhisperFlamingoConfig {
-        let conv1Name = "encoder.conv1.weight"
-        let conv1Expected = isPyTorchLayout ? "[nAudioState, nMels, 3]" : "[nAudioState, 3, nMels]"
-        let conv1Shape = try requireShape(shapes, conv1Name, rank: 3, expected: conv1Expected)
-        let (kernelAxis, melsAxis) = isPyTorchLayout ? (2, 1) : (1, 2)
-        guard conv1Shape[kernelAxis] == 3 else {
-            throw ModelConfigError.invalidTensorShape(tensor: conv1Name, shape: conv1Shape, expected: conv1Expected)
+        let conv1 = try requireShape(shapes, "encoder.conv1.weight", rank: 3, expected: "[nAudioState, 3, nMels]")
+        guard conv1[1] == 3 else {
+            throw ModelConfigError.invalidTensorShape(
+                tensor: "encoder.conv1.weight", shape: conv1, expected: "[nAudioState, 3, nMels]"
+            )
         }
-        let nMels = conv1Shape[melsAxis]
-
-        let encPosShape = try requireShape(
-            shapes, "encoder.positional_embedding", rank: 2, expected: "[nAudioCtx, nAudioState]")
-        let nAudioCtx = encPosShape[0]
-        let nAudioState = encPosShape[1]
-
-        let nAudioLayer = countLayerIndices(in: shapes, prefix: "encoder.blocks.")
-        guard nAudioLayer > 0 else {
-            throw ModelConfigError.missingRequiredTensor("encoder.blocks.0.*")
-        }
-        let nAudioHead = try resolveHeads(
-            state: nAudioState,
-            metadata: metadata,
-            keys: ["n_audio_head", "hp.n_audio_head"],
-            label: "nAudioHead"
-        )
-
-        let tokEmbShape = try requireShape(
-            shapes, "decoder.token_embedding.weight", rank: 2, expected: "[nVocab, nTextState]")
-        let nVocab = tokEmbShape[0]
-        let nTextState = tokEmbShape[1]
-
-        let decPosShape = try requireShape(
-            shapes, "decoder.positional_embedding", rank: 2, expected: "[nTextCtx, nTextState]")
-        let nTextCtx = decPosShape[0]
-
-        let nTextLayer = countLayerIndices(in: shapes, prefix: "decoder.blocks.")
-        guard nTextLayer > 0 else {
-            throw ModelConfigError.missingRequiredTensor("decoder.blocks.0.*")
-        }
-        let nTextHead = try resolveHeads(
-            state: nTextState,
-            metadata: metadata,
-            keys: ["n_text_head", "hp.n_text_head"],
-            label: "nTextHead"
-        )
-
-        let nestedVideoPrefix = "encoder.video_model.w2v_model."
-        let videoPrefix = shapes.keys.contains(where: { $0.hasPrefix(nestedVideoPrefix) })
-            ? nestedVideoPrefix
-            : "encoder.video_model."
+        let encPos = try requireShape(shapes, "encoder.positional_embedding", rank: 2,
+                                      expected: "[nAudioCtx, nAudioState]")
+        let tokEmb = try requireShape(shapes, "decoder.token_embedding.weight", rank: 2,
+                                      expected: "[nVocab, nTextState]")
+        let decPos = try requireShape(shapes, "decoder.positional_embedding", rank: 2,
+                                      expected: "[nTextCtx, nTextState]")
+        let nAudioLayer = try requireLayers(shapes, prefix: "encoder.blocks.")
+        let nTextLayer = try requireLayers(shapes, prefix: "decoder.blocks.")
+        let videoPrefix = "encoder.video_model."
+        let nVideoLayer = try requireLayers(shapes, prefix: videoPrefix + "encoder.layers.")
         guard let nVideoState =
             dimension(shapes, videoPrefix + "encoder.layer_norm.weight", rank: 1, axis: 0)
             ?? dimension(shapes, videoPrefix + "encoder.layers.0.self_attn.q_proj.weight", rank: 2, axis: 0)
             ?? dimension(shapes, "encoder.video_projection.weight", rank: 2, axis: 1)
-        else {
-            throw ModelConfigError.missingRequiredTensor(videoPrefix + "encoder.layer_norm.weight")
-        }
-
-        let nVideoLayer = countLayerIndices(in: shapes, prefix: videoPrefix + "encoder.layers.")
-        guard nVideoLayer > 0 else {
-            throw ModelConfigError.missingRequiredTensor(videoPrefix + "encoder.layers.0.*")
-        }
-        let nVideoHead = try resolveHeads(
-            state: nVideoState,
-            metadata: metadata,
-            keys: ["n_video_head", "hp.n_video_head"],
-            label: "nVideoHead"
-        )
+        else { throw ModelConfigError.missingRequiredTensor(videoPrefix + "encoder.layer_norm.weight") }
 
         let videoFeatureDim =
             dimension(shapes, videoPrefix + "feature_extractor_video.proj.weight", rank: 2, axis: 0) ?? nVideoState
@@ -204,35 +156,23 @@ public struct WhisperFlamingoConfig: Sendable, Equatable {
             dimension(shapes, videoPrefix + "layer_norm.weight", rank: 1, axis: 0)
             ?? dimension(shapes, videoPrefix + "post_extract_proj.weight", rank: 2, axis: 1)
             ?? videoFeatureDim * 2
-
-        let layerNormFirst = (metadata["layer_norm_first"] ?? metadata["hp.layer_norm_first"]).flatMap(parseBool)
-            ?? (nVideoLayer >= 24)
-
+        let layerNormFirst = metadata["layer_norm_first"].flatMap(parseBool) ?? (nVideoLayer >= 24)
         return WhisperFlamingoConfig(
-            nMels: nMels,
-            nAudioCtx: nAudioCtx,
-            nAudioState: nAudioState,
-            nAudioHead: nAudioHead,
-            nAudioLayer: nAudioLayer,
-            nVocab: nVocab,
-            nTextCtx: nTextCtx,
-            nTextState: nTextState,
-            nTextHead: nTextHead,
-            nTextLayer: nTextLayer,
-            nVideoState: nVideoState,
-            nVideoHead: nVideoHead,
-            nVideoLayer: nVideoLayer,
-            videoFeatureDim: videoFeatureDim,
-            videoLayerNormDim: videoLayerNormDim,
-            layerNormFirst: layerNormFirst
+            nMels: conv1[2], nAudioCtx: encPos[0], nAudioState: encPos[1],
+            nAudioHead: try resolveHeads(state: encPos[1], metadata: metadata,
+                                         key: "n_audio_head", label: "nAudioHead"),
+            nAudioLayer: nAudioLayer, nVocab: tokEmb[0], nTextCtx: decPos[0], nTextState: tokEmb[1],
+            nTextHead: try resolveHeads(state: tokEmb[1], metadata: metadata, key: "n_text_head", label: "nTextHead"),
+            nTextLayer: nTextLayer, nVideoState: nVideoState,
+            nVideoHead: try resolveHeads(state: nVideoState, metadata: metadata,
+                                         key: "n_video_head", label: "nVideoHead"),
+            nVideoLayer: nVideoLayer, videoFeatureDim: videoFeatureDim,
+            videoLayerNormDim: videoLayerNormDim, layerNormFirst: layerNormFirst
         )
     }
 
     private static func requireShape(
-        _ shapes: [String: [Int]],
-        _ key: String,
-        rank: Int,
-        expected: String
+        _ shapes: [String: [Int]], _ key: String, rank: Int, expected: String
     ) throws -> [Int] {
         guard let shape = shapes[key] else { throw ModelConfigError.missingRequiredTensor(key) }
         guard shape.count == rank else {
@@ -241,32 +181,27 @@ public struct WhisperFlamingoConfig: Sendable, Equatable {
         return shape
     }
 
-    private static func dimension(_ shapes: [String: [Int]], _ key: String, rank: Int, axis: Int) -> Int? {
-        shapes[key].flatMap { $0.count == rank ? $0[axis] : nil }
-    }
-
-    private static func countLayerIndices(in shapes: [String: [Int]], prefix: String) -> Int {
-        Set(shapes.keys.compactMap { key -> Int? in
+    private static func requireLayers(_ shapes: [String: [Int]], prefix: String) throws -> Int {
+        let count = Set(shapes.keys.compactMap { key -> Int? in
             guard key.hasPrefix(prefix) else { return nil }
             let remainder = key.dropFirst(prefix.count)
             return remainder.firstIndex(of: ".").flatMap { Int(remainder[..<$0]) }
         }).count
+        guard count > 0 else { throw ModelConfigError.missingRequiredTensor(prefix + "0.*") }
+        return count
+    }
+
+    private static func dimension(_ shapes: [String: [Int]], _ key: String, rank: Int, axis: Int) -> Int? {
+        shapes[key].flatMap { $0.count == rank ? $0[axis] : nil }
     }
 
     private static func resolveHeads(
-        state: Int,
-        metadata: [String: String],
-        keys: [String],
-        label: String
+        state: Int, metadata: [String: String], key: String, label: String
     ) throws -> Int {
-        if let heads = keys.lazy.compactMap({ metadata[$0].flatMap(Int.init) }).first(where: { $0 > 0 && state % $0 == 0 }) {
-            return heads
-        }
+        if let heads = metadata[key].flatMap(Int.init), heads > 0, state % heads == 0 { return heads }
         guard state % 64 == 0, state > 0 else {
             throw ModelConfigError.invalidTensorShape(
-                tensor: label,
-                shape: [state],
-                expected: "positive multiple of 64 (or explicit metadata)"
+                tensor: label, shape: [state], expected: "positive multiple of 64 (or explicit metadata)"
             )
         }
         return state / 64

@@ -62,7 +62,7 @@ public protocol LiveVideoCaptureSource: AnyObject {
     var selectedCameraName: String { get }
     var recorder: UtteranceFrameRecorder { get }
     var onFrame: (@Sendable (LiveVideoFrame) -> Void)? { get set }
-    func start() throws
+    func start() async throws
     func stop()
 }
 
@@ -243,16 +243,6 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
     }
 }
 
-func isCaptureAccessGranted(for mediaType: AVMediaType) -> Bool {
-    let status = AVCaptureDevice.authorizationStatus(for: mediaType)
-    guard status == .notDetermined else { return status == .authorized }
-
-    let answered = DispatchSemaphore(value: 0)
-    AVCaptureDevice.requestAccess(for: mediaType) { _ in answered.signal() }
-    answered.wait()
-    return AVCaptureDevice.authorizationStatus(for: mediaType) == .authorized
-}
-
 /// Frames-per-second over a rolling half-second window.
 final class RollingFPS: @unchecked Sendable {
     private let lock = NSLock()
@@ -308,7 +298,6 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
     private var configured = false
 
     public init(cameraQuery: String? = nil, includePreviewImage: Bool) throws {
-        try Self.ensurePermission()
         let candidates = try Self.selectCameras(matching: cameraQuery)
         self.candidateDevices = candidates
         self.selectedCameraID = candidates[0].uniqueID
@@ -321,8 +310,8 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
         stop()
     }
 
-    public static func ensurePermission() throws {
-        guard isCaptureAccessGranted(for: .video) else {
+    public static func ensurePermission() async throws {
+        guard await AVCaptureDevice.requestAccess(for: .video) else {
             throw LiveCameraCaptureError.permissionDenied
         }
     }
@@ -369,7 +358,8 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
         return ordered
     }
 
-    public func start() throws {
+    public func start() async throws {
+        try await Self.ensurePermission()
         if !configured {
             try configureSession()
             configured = true

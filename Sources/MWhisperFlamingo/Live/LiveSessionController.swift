@@ -27,7 +27,7 @@ public struct LiveSessionConfig: Sendable {
     public var language: String
     public var mode: DecodeMode
     public let cameraQuery: String?
-    public let d435ControlSocketPath: String?
+    public let d435RingPath: String?
     public var modelsDir: URL?
     public let includePreviewImage: Bool
     public let beamSize: Int
@@ -37,7 +37,7 @@ public struct LiveSessionConfig: Sendable {
         language: String = "en",
         mode: DecodeMode = .avsr,
         cameraQuery: String? = nil,
-        d435ControlSocketPath: String? = nil,
+        d435RingPath: String? = nil,
         modelsDir: URL? = nil,
         includePreviewImage: Bool = true,
         beamSize: Int = 1
@@ -46,14 +46,14 @@ public struct LiveSessionConfig: Sendable {
         self.language = language
         self.mode = mode
         self.cameraQuery = cameraQuery
-        self.d435ControlSocketPath = d435ControlSocketPath
+        self.d435RingPath = d435RingPath
         self.modelsDir = modelsDir
         self.includePreviewImage = includePreviewImage
         self.beamSize = max(1, beamSize)
     }
 }
 
-// The state lock protects session snapshots. Only decodeQueue runs inference or replaces devices and models.
+// The loading state excludes recording while a device or model switch awaits permission.
 public final class LiveSessionController: @unchecked Sendable {
     public static let minimumAudioSamples: Int = 3_200 // 0.2 s at 16 kHz
     public static let minimumStreamingSamples: Int = 8_000 // 0.5 s at 16 kHz
@@ -114,8 +114,8 @@ public final class LiveSessionController: @unchecked Sendable {
     }
 
     private static func makeInitialSource(_ config: LiveSessionConfig) throws -> any LiveVideoCaptureSource {
-        if let path = config.d435ControlSocketPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
-            return try LiveD435Capture(controlSocketPath: path, includePreviewImage: config.includePreviewImage)
+        if let path = config.d435RingPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            return try LiveD435Capture(ringPath: path, includePreviewImage: config.includePreviewImage)
         }
         let query = config.cameraQuery?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let wantsD435 = query.contains("d435") || query.contains("realsense")
@@ -130,9 +130,9 @@ public final class LiveSessionController: @unchecked Sendable {
         }
     }
 
-    public func startCapture() throws {
-        if !engine.visualOnly { try audioCapture.start() }
-        do { try videoSource?.start() } catch { audioCapture.stop(); throw error }
+    public func startCapture() async throws {
+        if !engine.visualOnly { try await audioCapture.start() }
+        do { try await videoSource?.start() } catch { audioCapture.stop(); throw error }
     }
 
     public func stopCapture() {
@@ -177,12 +177,12 @@ public final class LiveSessionController: @unchecked Sendable {
         if let activeName = decision.activeName { return completion(.success(activeName)) }
         onStateChange?(.loading(device.name))
 
-        decodeQueue.async { [weak self] in
+        Task { [weak self] in
             guard let self else { return }
             let (previous, parked) = stateLock.withLock { (currentSource, persistentD435Source) }
             if let parked, previous === parked { parked.setPaused(true) } else { previous?.stop() }
             do {
-                let next = try Self.openVideoDevice(device, parked: parked, includePreview: decision.includePreview)
+                let next = try await Self.openVideoDevice(device, parked: parked, includePreview: decision.includePreview)
                 stateLock.withLock {
                     previous?.onFrame = nil; previous?.recorder.onFiveFrameWindow = nil
                     next.onFrame = frameHandler; currentSource = next
@@ -191,7 +191,7 @@ public final class LiveSessionController: @unchecked Sendable {
                 setState(.idle); completion(.success(next.selectedCameraName))
             } catch {
                 if let parked, previous === parked, parked.isStreamAlive { parked.setPaused(false) } else {
-                    try? previous?.start()
+                    try? await previous?.start()
                 }
                 setState(.idle); completion(.failure(error))
             }
@@ -200,7 +200,7 @@ public final class LiveSessionController: @unchecked Sendable {
 
     private static func openVideoDevice(
         _ device: VideoInputDevice, parked: LiveD435Capture?, includePreview: Bool
-    ) throws -> any LiveVideoCaptureSource {
+    ) async throws -> any LiveVideoCaptureSource {
         switch device.kind {
         case .d435i:
             if let parked, parked.isStreamAlive { parked.setPaused(false); return parked }
@@ -209,7 +209,7 @@ public final class LiveSessionController: @unchecked Sendable {
             return d435
         case .avCamera(let uniqueID):
             let cam = try LiveCameraCapture(cameraQuery: uniqueID, includePreviewImage: includePreview)
-            try cam.start()
+            try await cam.start()
             return cam
         }
     }
@@ -233,6 +233,15 @@ public final class LiveSessionController: @unchecked Sendable {
         mode: DecodeMode? = nil,
         completion: @escaping @Sendable (Result<(engine: LiveRecognizer, loadSec: Double), Error>) -> Void
     ) {
+        switchModel(weights: ModelWeights(weightsURL), mode: mode, completion: completion)
+    }
+
+    package func switchModel(
+        weights: sending ModelWeights,
+        mode: DecodeMode? = nil,
+        completion: @escaping @Sendable (Result<(engine: LiveRecognizer, loadSec: Double), Error>) -> Void
+    ) {
+        let weightsURL = weights.url
         let label = weightsURL.deletingPathExtension().lastPathComponent
         let accepted = stateLock.withLock {
             guard _state == .idle else { return false }
@@ -244,17 +253,17 @@ public final class LiveSessionController: @unchecked Sendable {
         }
         onStateChange?(.loading(label))
 
-        decodeQueue.async { [weak self] in
+        Task { [weak self] in
             guard let self else { return }
             do {
                 let start = CFAbsoluteTimeGetCurrent()
-                let newEngine = try LiveRecognizer(weightsURL: weightsURL)
+                let newEngine = try LiveRecognizer(weights: weights)
                 if let mode, (mode == .vsr) != newEngine.visualOnly { throw RecognitionError.requiresUSR }
                 if newEngine.visualOnly {
                     guard videoSource != nil else { throw RecognitionError.noVideo }
                     audioCapture.stop()
                 } else if engine.visualOnly {
-                    do { try audioCapture.start() } catch { audioCapture.stop(); throw error }
+                    do { try await audioCapture.start() } catch { audioCapture.stop(); throw error }
                 }
                 let loadSec = CFAbsoluteTimeGetCurrent() - start
                 stateLock.withLock {

@@ -26,26 +26,22 @@ public final class USR2Engine {
     private let vocabulary: USR2Vocabulary
 
     public static func variant(at url: URL) throws -> USR2Variant? {
-        try variant(in: MLX.loadArraysAndMetadata(url: url))
-    }
-
-    fileprivate static func variant(in checkpoint: WeightLoader.Checkpoint) -> USR2Variant? {
-        checkpoint.metadata["architecture"].flatMap(USR2Variant.init(rawValue:))
+        try ModelWeights(url).usr2Variant()
     }
 
     public convenience init(weightsURL: URL) throws {
-        try self.init(weightsURL: weightsURL, checkpoint: MLX.loadArraysAndMetadata(url: weightsURL))
+        try self.init(weights: ModelWeights(weightsURL))
     }
 
-    fileprivate init(weightsURL: URL, checkpoint: WeightLoader.Checkpoint, live: Bool = false) throws {
-        guard let variant = Self.variant(in: checkpoint) else {
+    package init(weights: ModelWeights, live: Bool = false) throws {
+        guard let variant = try weights.usr2Variant() else {
             throw RecognitionError.requiresUSR
         }
         self.variant = variant
         model = USR2Model(variant)
         vocabulary = try USR2Vocabulary()
-        loadReport = try WeightLoader.applyWeights(checkpoint.arrays, into: model)
-        encoders = ANEEncoders(for: weightsURL, visualOnly: true, live: live)
+        loadReport = try WeightLoader.applyWeights(weights.load().arrays, into: model)
+        encoders = ANEEncoders(for: weights.url, visualOnly: true, live: live)
     }
 
     public func decode(videoURL: URL) throws -> DecodeResult {
@@ -88,8 +84,7 @@ public final class USR2Engine {
             encodeTimeSec: encoded - start, decodeTimeSec: end - encoded, totalTimeSec: end - start,
             rtf: (end - start) * VideoPreprocessor.defaultVideoFPS / Double(count),
             peakMemoryBytes: MLX.Memory.peakMemory, gateTanhValues: [], diagnostics: nil,
-            beamSize: 1, noSpeechProb: .nan, avgLogProb: .nan,
-            compressionRatio: MWhisperFlamingoEngine.compressionRatio(of: text)
+            beamSize: 1, noSpeechProb: .nan, avgLogProb: .nan
         )
     }
 }
@@ -99,11 +94,14 @@ public enum LiveRecognizer {
     case usr2(USR2Engine)
 
     public init(weightsURL: URL) throws {
-        let checkpoint: WeightLoader.Checkpoint = try MLX.loadArraysAndMetadata(url: weightsURL)
-        if USR2Engine.variant(in: checkpoint) != nil {
-            self = .usr2(try USR2Engine(weightsURL: weightsURL, checkpoint: checkpoint, live: true))
+        try self.init(weights: ModelWeights(weightsURL))
+    }
+
+    package init(weights: ModelWeights) throws {
+        if try weights.usr2Variant() != nil {
+            self = .usr2(try USR2Engine(weights: weights, live: true))
         } else {
-            self = .flamingo(try MWhisperFlamingoEngine(weightsURL: weightsURL, checkpoint: checkpoint, live: true))
+            self = .flamingo(try MWhisperFlamingoEngine(weights: weights, live: true))
         }
     }
 

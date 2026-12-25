@@ -141,12 +141,12 @@ final class D435FrameRing {
 }
 
 public enum D435CaptureNode0 {
-    public static func run(controlSocketPath: String, readyFilePath: String? = nil) -> Int32 {
+    public static func run(ringPath: String, readyFilePath: String? = nil) -> Int32 {
         do {
             var config = AvsrPipelineConfig()
             config.slabGatingEnabled = false
             let source = try RealSenseFrameSource(config: config)
-            let ring = try D435FrameRing(path: controlSocketPath, producer: true)
+            let ring = try D435FrameRing(path: ringPath, producer: true)
             if let readyFilePath {
                 try Data("OK\n".utf8).write(to: URL(fileURLWithPath: readyFilePath), options: .withoutOverwriting)
             }

@@ -21,7 +21,12 @@ final class ConverterTests: XCTestCase {
             XCTAssertEqual(conv.dtype, fp16 ? .float16 : .float32)
             XCTAssertEqual(conv.shape, [64, 3, 2])
             XCTAssertEqual(conv.asArray(Float.self), (3..<387).map(Float.init))
-            for key in ["encoder.video_projection_scalar", "decoder.blocks.0.ff_gate", "encoder.video_model.bn1.running_mean"] {
+            let fp32Keys = [
+                "encoder.video_projection_scalar",
+                "decoder.blocks.0.ff_gate",
+                "encoder.video_model.bn1.running_mean"
+            ]
+            for key in fp32Keys {
                 XCTAssertEqual(weights[key]?.dtype, .float32)
             }
             let prefix = "encoder.video_model."
@@ -70,65 +75,28 @@ final class ConverterTests: XCTestCase {
         ]
 
         for (expected, label) in cases {
-            let pyShapes = makeMinimalShapes(for: expected, isPyTorchLayout: true)
-            let inferredPy = try WhisperFlamingoConfig.infer(
-                fromTensorShapes: pyShapes,
-                isPyTorchLayout: true
+            let shapes = makeMinimalShapes(for: expected)
+            XCTAssertEqual(
+                try WhisperFlamingoConfig.infer(fromTensorShapes: shapes, metadata: expected.metadataDictionary()),
+                expected, "Metadata layout mismatch for \(label)"
             )
-            XCTAssertEqual(inferredPy, expected, "PyTorch layout mismatch for \(label)")
-
-            let mlxShapes = makeMinimalShapes(for: expected, isPyTorchLayout: false)
-            let inferredMlx = try WhisperFlamingoConfig.infer(
-                fromTensorShapes: mlxShapes,
-                metadata: expected.metadataDictionary(),
-                isPyTorchLayout: false
+            XCTAssertEqual(
+                try WhisperFlamingoConfig.infer(fromTensorShapes: shapes),
+                expected, "Default head inference mismatch for \(label)"
             )
-            XCTAssertEqual(inferredMlx, expected, "MLX layout mismatch for \(label)")
         }
 
-        // Verify metadata override works for non-standard layerNormFirst.
-        let smallShapes = makeMinimalShapes(for: .small, isPyTorchLayout: true)
+        let smallShapes = makeMinimalShapes(for: .small)
         let overrideCfg = try WhisperFlamingoConfig.infer(
             fromTensorShapes: smallShapes,
-            metadata: ["hp.layer_norm_first": "false"],
-            isPyTorchLayout: true
+            metadata: ["layer_norm_first": "false"]
         )
         XCTAssertFalse(overrideCfg.layerNormFirst)
     }
 
-    func testW2VModelNestedPrefixLargeV2Inference() throws {
-        var rawShapes: [String: [Int]] = [
-            "encoder.conv1.weight": [1280, 80, 3],
-            "encoder.positional_embedding": [1500, 1280],
-            "decoder.token_embedding.weight": [51865, 1280],
-            "decoder.positional_embedding": [448, 1280],
-            "encoder.video_projection.weight": [1280, 1024],
-            "encoder.video_model.w2v_model.feature_extractor_video.proj.weight": [1024, 512],
-            "encoder.video_model.w2v_model.layer_norm.weight": [2048],
-            "encoder.video_model.w2v_model.post_extract_proj.weight": [1024, 2048],
-            "encoder.video_model.w2v_model.encoder.layer_norm.weight": [1024]
-        ]
-        for layer in 0..<32 {
-            rawShapes["encoder.blocks.\(layer).attn.query.weight"] = [1280, 1280]
-            rawShapes["decoder.blocks.\(layer).attn.query.weight"] = [1280, 1280]
-        }
-        for layer in 0..<24 {
-            rawShapes["encoder.video_model.w2v_model.encoder.layers.\(layer).self_attn.q_proj.weight"] = [1024, 1024]
-        }
-
-        let inferredRaw = try WhisperFlamingoConfig.infer(fromTensorShapes: rawShapes, isPyTorchLayout: true)
-        XCTAssertEqual(inferredRaw, .largeV2)
-        XCTAssertEqual(inferredRaw.nVocab, 51865)
-    }
-
-    private func makeMinimalShapes(
-        for cfg: WhisperFlamingoConfig,
-        isPyTorchLayout: Bool
-    ) -> [String: [Int]] {
+    private func makeMinimalShapes(for cfg: WhisperFlamingoConfig) -> [String: [Int]] {
         var shapes: [String: [Int]] = [
-            "encoder.conv1.weight": isPyTorchLayout
-                ? [cfg.nAudioState, cfg.nMels, 3]
-                : [cfg.nAudioState, 3, cfg.nMels],
+            "encoder.conv1.weight": [cfg.nAudioState, 3, cfg.nMels],
             "encoder.positional_embedding": [cfg.nAudioCtx, cfg.nAudioState],
             "decoder.token_embedding.weight": [cfg.nVocab, cfg.nTextState],
             "decoder.positional_embedding": [cfg.nTextCtx, cfg.nTextState],
@@ -145,7 +113,8 @@ final class ConverterTests: XCTestCase {
             shapes["decoder.blocks.\(layer).attn.query.weight"] = [cfg.nTextState, cfg.nTextState]
         }
         for layer in 0..<cfg.nVideoLayer {
-            shapes["encoder.video_model.encoder.layers.\(layer).self_attn.q_proj.weight"] = [cfg.nVideoState, cfg.nVideoState]
+            let key = "encoder.video_model.encoder.layers.\(layer).self_attn.q_proj.weight"
+            shapes[key] = [cfg.nVideoState, cfg.nVideoState]
         }
         return shapes
     }

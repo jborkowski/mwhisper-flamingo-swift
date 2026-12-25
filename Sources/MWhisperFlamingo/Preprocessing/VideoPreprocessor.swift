@@ -63,16 +63,6 @@ public enum VideoPreprocessor {
         return values
     }
 
-    static func grayscale(_ bgra: inout vImage_Buffer) -> [UInt8] {
-        var gray = [UInt8](repeating: 0, count: cropPixels)
-        gray.withUnsafeMutableBytes { bytes in
-            var output = vImage_Buffer(data: bytes.baseAddress, height: bgra.height, width: bgra.width, rowBytes: cropSize)
-            let bt601: [Int16] = [114, 587, 299, 0]
-            _ = vImageMatrixMultiply_ARGB8888ToPlanar8(&bgra, &output, bt601, 1000, nil, 0, 0)
-        }
-        return gray
-    }
-
     /// Reads a 25 fps MP4 mouth clip via AVFoundation, converts to grayscale, center-crops `88x88`,
     /// normalizes `(gray / 255.0 - 0.421) / 0.165`, trims to `targetFrameCount`, and returns `[1, T_v, 88, 88, 1]`.
     public static func loadVideoMP4(url: URL, targetFrameCount: Int? = nil) throws -> MLXArray? {
@@ -80,9 +70,7 @@ public enum VideoPreprocessor {
     }
 
     static func loadFrames(url: URL, targetFrameCount: Int?) throws -> [[Float]] {
-        try waitForResult {
-            try await readFrames(url: url, targetFrameCount: targetFrameCount)
-        }
+        try waitForResult { try await readFrames(url: url, targetFrameCount: targetFrameCount) }
     }
 
     private static func readFrames(url: URL, targetFrameCount: Int?) async throws -> [[Float]] {
@@ -90,49 +78,49 @@ public enum VideoPreprocessor {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw VideoPreprocessorError.noVideoTrack(url)
         }
-
         let reader = try AVAssetReader(asset: asset)
-        let outputSettings: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
-        ]
-        let trackOutput = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
+        let settings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)]
+        let trackOutput = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
         trackOutput.alwaysCopiesSampleData = false
         reader.add(trackOutput)
-
         guard reader.startReading() else {
             throw VideoPreprocessorError.readerFailed(reader.error?.localizedDescription ?? "Unknown start error")
         }
 
         var frames: [[Float]] = []
-
+        let bt601: [Int16] = [114, 587, 299, 0]
         while reader.status == .reading, frames.count < (targetFrameCount ?? .max) {
             guard let sampleBuffer = trackOutput.copyNextSampleBuffer() else { break }
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { continue }
-
             CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
-            let width = CVPixelBufferGetWidth(pixelBuffer)
-            let height = CVPixelBufferGetHeight(pixelBuffer)
+            let width = CVPixelBufferGetWidth(pixelBuffer), height = CVPixelBufferGetHeight(pixelBuffer)
             let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-            guard let basePtr = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else { continue }
-            guard width >= cropSize && height >= cropSize else {
-                throw VideoPreprocessorError.invalidFrameDimensions("Frame \(width)x\(height) smaller than \(cropSize)x\(cropSize)")
+            guard let basePtr = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else {
+                continue
             }
-
-            let dx = (width - cropSize + 1) / 2
-            let dy = (height - cropSize + 1) / 2
-            var crop = vImage_Buffer(
-                data: basePtr.advanced(by: dy * bytesPerRow + dx * 4),
+            guard width >= cropSize && height >= cropSize else {
+                let message = "Frame \(width)x\(height) smaller than \(cropSize)x\(cropSize)"
+                throw VideoPreprocessorError.invalidFrameDimensions(message)
+            }
+            let offsetX = (width - cropSize + 1) / 2, offsetY = (height - cropSize + 1) / 2
+            var bgra = vImage_Buffer(
+                data: basePtr.advanced(by: offsetY * bytesPerRow + offsetX * 4),
                 height: vImagePixelCount(cropSize), width: vImagePixelCount(cropSize), rowBytes: bytesPerRow
             )
-            frames.append(normalize(grayscale(&crop)))
+            var gray = [UInt8](repeating: 0, count: cropPixels)
+            gray.withUnsafeMutableBytes { bytes in
+                var output = vImage_Buffer(
+                    data: bytes.baseAddress, height: bgra.height, width: bgra.width, rowBytes: cropSize
+                )
+                _ = vImageMatrixMultiply_ARGB8888ToPlanar8(&bgra, &output, bt601, 1000, nil, 0, 0)
+            }
+            frames.append(normalize(gray))
         }
-
         if reader.status == .failed {
             throw VideoPreprocessorError.readerFailed(reader.error?.localizedDescription ?? "Unknown read error")
         }
-
         return frames
     }
 }

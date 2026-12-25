@@ -26,8 +26,6 @@ void *d435_write_slot(D435Ring *ring);
 void d435_publish(D435Ring *ring);
 const void *d435_read_latest(D435Ring *ring);
 
-float d435_laplacian_variance_96x96(const uint8_t *gray);
-
 #ifdef __cplusplus
 }
 #endif

@@ -1,3 +1,4 @@
+import Accelerate
 import AvsrMouthPipeline
 import CD435SignalBus
 import CoreGraphics
@@ -22,13 +23,9 @@ public enum LiveD435CaptureError: Error, CustomStringConvertible {
 }
 
 final class TrackedFace: FaceLandmarkDetecting {
-    private static let outerLip = [
-        61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146
-    ]
     private let detector: FaceLandmarkDetecting
     private(set) var missed = 0
     private var points: [LandmarkPoint] = []
-    private var depths: [Float] = []
     private var previousCenter: (point: SIMD3<Float>, ns: UInt64)?
 
     init(_ detector: FaceLandmarkDetecting) { self.detector = detector }
@@ -53,35 +50,26 @@ final class TrackedFace: FaceLandmarkDetecting {
         return FaceDetectionOutput(landmarks: points)
     }
 
-    func isSharp(_ frame: MouthRoiFrame, raw: RawRgbdFrame, config: AvsrPipelineConfig) -> Bool {
-        let variance = d435_laplacian_variance_96x96(frame.roi96x96Gray)
+    func isSharp(_ frame: MouthRoiFrame, raw: RawRgbdFrame) -> Bool {
+        let gray = vDSP.integerToFloatingPoint(frame.roi96x96Gray, floatingPointType: Float.self)
+        var lap = [Float](repeating: 0, count: 96 * 96)
+        vDSP_imgfir(gray, 96, 96, [0, 1, 0, 1, -4, 1, 0, 1, 0], &lap, 3, 3)
+        let count: Float = 94 * 94
+        let mean = vDSP.sum(lap) / count
+        let variance = vDSP.sumOfSquares(lap) / count - mean * mean
         let sharp = variance == 0 || variance >= 18
         let intr = raw.intrinsics
-        guard missed == 0, let depth = raw.z16Data, intr.fx > 1, intr.fy > 1 else { return sharp }
-        var sum = SIMD3<Float>.zero
-        var count: Float = 0
-        for index in Self.outerLip where index < points.count {
-            let point = points[index]
-            let pixelX = min(raw.width - 1, max(0, Int((point.x * Float(raw.width)).rounded())))
-            let pixelY = min(raw.height - 1, max(0, Int((point.y * Float(raw.height)).rounded())))
-            depths.removeAll(keepingCapacity: true)
-            for row in max(0, pixelY - 1)...min(raw.height - 1, pixelY + 1) {
-                for col in max(0, pixelX - 1)...min(raw.width - 1, pixelX + 1) {
-                    let meters = Float(depth[row * raw.z16StrideBytes / 2 + col]) * raw.depthScale
-                    if (config.slabMinM...config.slabMaxM).contains(meters) { depths.append(meters) }
-                }
-            }
-            guard !depths.isEmpty else { continue }
-            depths.sort()
-            let ray = SIMD3((Float(pixelX) - intr.ppx) / intr.fx, (Float(pixelY) - intr.ppy) / intr.fy, 1)
-            sum += ray * depths[depths.count / 2]
-            count += 1
-        }
-        guard count > 0 else {
+        guard missed == 0, points.count > 4, frame.noseDepthM > 0, intr.fx > 1, intr.fy > 1 else {
             previousCenter = nil
             return sharp
         }
-        let center = sum / count
+        let nose = points[4]
+        let ray = SIMD3(
+            (nose.x * Float(raw.width) - intr.ppx) / intr.fx,
+            (nose.y * Float(raw.height) - intr.ppy) / intr.fy,
+            1
+        )
+        let center = ray * frame.noseDepthM
         defer { previousCenter = (center, raw.hostMonotonicNs) }
         guard let previousCenter, raw.hostMonotonicNs > previousCenter.ns else { return sharp }
         let elapsed = Float(raw.hostMonotonicNs - previousCenter.ns) / 1e9
@@ -132,7 +120,9 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
             if service == 0 { break }
             defer { IOObjectRelease(service) }
 
-            let vendorObj = IORegistryEntryCreateCFProperty(service, "idVendor" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+            let vendorObj = IORegistryEntryCreateCFProperty(
+                service, "idVendor" as CFString, kCFAllocatorDefault, 0
+            )?.takeRetainedValue()
             guard (vendorObj as? NSNumber)?.intValue == 0x8086 else { continue }
 
             let prodObj = (
@@ -153,12 +143,12 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
     }
 
     public static func resolveFaceLandmarkerModelPath() -> String? {
-        let fm = FileManager.default
-        return candidateModelPaths().first { fm.fileExists(atPath: $0) }
+        let files = FileManager.default
+        return candidateModelPaths().first { files.fileExists(atPath: $0) }
     }
 
-    public convenience init(controlSocketPath: String, includePreviewImage: Bool) throws {
-        try self.init(source: D435FrameRing.Reader(path: controlSocketPath), includePreviewImage: includePreviewImage)
+    public convenience init(ringPath: String, includePreviewImage: Bool) throws {
+        try self.init(source: D435FrameRing.Reader(path: ringPath), includePreviewImage: includePreviewImage)
     }
 
     public convenience init(includePreviewImage: Bool) throws {
@@ -170,29 +160,29 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
             return
         }
 
-        let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent("mw435.\(UUID().uuidString)")
-        try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: dir) }
+        let files = FileManager.default
+        let dir = files.temporaryDirectory.appendingPathComponent("mw435.\(UUID().uuidString)")
+        try files.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: dir) }
         let path = dir.appendingPathComponent("capture.ring").path
         let ready = dir.appendingPathComponent("ready").path
         let execPath = Bundle.main.executablePath ?? CommandLine.arguments[0]
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        process.arguments = ["-n", execPath, "d435-stream", "--ctrl-sock", path, "--ready", ready]
+        process.arguments = ["-n", execPath, "d435-stream", "--ring", path, "--ready", ready]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         try process.run()
         let deadline = Date().addingTimeInterval(15)
-        while !fm.fileExists(atPath: ready) && process.isRunning && Date() < deadline {
+        while !files.fileExists(atPath: ready) && process.isRunning && Date() < deadline {
             usleep(50_000)
         }
-        guard fm.fileExists(atPath: ready) else {
+        guard files.fileExists(atPath: ready) else {
             throw LiveD435CaptureError.pipelineInitFailed(
                 "D435i helper failed to start. USB capture needs sudo credentials (run 'just live' or 'sudo -v')."
             )
         }
-        try self.init(controlSocketPath: path, includePreviewImage: includePreviewImage)
+        try self.init(ringPath: path, includePreviewImage: includePreviewImage)
     }
 
     private init(source: RgbdFrameSource, includePreviewImage: Bool) throws {
@@ -270,7 +260,7 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
         let frame = step.emittedFrame
         let held = frame != nil && face.missed > 0
         let poseOk = !held && frame?.poseOk == true
-        let blurOk = frame.map { face.isSharp($0, raw: raw, config: pipeline.config) } ?? false
+        let blurOk = frame.map { face.isSharp($0, raw: raw) } ?? false
         let recordedCount = recorder.append(
             frame?.tensor88x88, timestampNs: raw.hostMonotonicNs,
             poseOk: poseOk, is3DWarp: frame?.warpMode == .homography3D, blurOk: blurOk
@@ -285,9 +275,10 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
                 (Double(info.quad3dPx[$0]), Double(info.quad3dPx[$0 + 1]))
             }
         }
+        let grayscale = frame.map { VideoPreprocessor.centerCrop($0.roi96x96Gray) } ?? MouthCropper.neutralGrayscale
         let crop = MouthCropResult(
             normalized88x88: frame?.tensor88x88 ?? MouthCropper.neutralNormalized,
-            grayscale88x88: frame.map { VideoPreprocessor.centerCrop($0.roi96x96Gray) } ?? MouthCropper.neutralGrayscale,
+            grayscale88x88: grayscale,
             quadOverlayPx: quad, status: status, frameWidth: raw.width, frameHeight: raw.height
         )
         onFrame(LiveVideoFrame(

@@ -22,14 +22,15 @@ final class CLIParserTests: XCTestCase {
         XCTAssertThrowsError(try Live.parse(["--mode", "vsr", "--lang", "pl"]))
     }
 
-    func testLiveHelperArguments() throws {
-        let live = try Live.parse(["--headless", "--d435-sock", "ring", "--models-dir", "models"])
+    func testLiveAndHelperShareTheFrameRing() throws {
+        let live = try Live.parse(["--headless", "--d435-ring", "capture.ring", "--models-dir", "models"])
         XCTAssertTrue(live.headless)
-        XCTAssertEqual(live.d435Sock, "ring")
+        XCTAssertEqual(live.d435Ring, "capture.ring")
         XCTAssertEqual(live.options.modelsDir?.lastPathComponent, "models")
-        let args = ["d435-stream", "--ctrl-sock", "ring", "--ready", "ready"]
+        let args = ["d435-stream", "--ring", "capture.ring", "--ready", "ready"]
         let helper = try XCTUnwrap(MWhisper.parseAsRoot(args) as? D435Stream)
-        XCTAssertEqual(helper.ctrlSock, "ring")
+        XCTAssertEqual(helper.ring, live.d435Ring)
         XCTAssertEqual(helper.ready, "ready")
+        XCTAssertThrowsError(try D435Stream.parse(["--ready", "ready"]))
     }
 }

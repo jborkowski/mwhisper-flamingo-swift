@@ -11,13 +11,13 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
     var micDb: Float = -96
     var status = "Ready — press Space or Enter to record"
     var caption = ""
-    var transcript: [String] = []
     var lastDecode = "—"
+    var cameraName = ""
+    var micName = ""
+    var transcript: [String] = []
     var models: [URL] = []
     var cameras: [VideoInputDevice] = []
     var mics: [AudioInputDevice] = []
-    var cameraName = ""
-    var micName = ""
     var downloading = false
 
     private var previousModel: URL?
@@ -42,6 +42,13 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
         appMenu.addItem(withTitle: "Quit mwhisper", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = appMenu
         NSApp.mainMenu = menu
+        Task {
+            await Live.startCapture(controller)
+            showWindow()
+        }
+    }
+
+    private func showWindow() {
         refreshModels(); refreshCameras(); refreshMics(); bindCallbacks()
         let window = NSWindow(contentViewController: NSHostingController(rootView: LiveView(session: self)))
         window.isReleasedWhenClosed = false
@@ -130,16 +137,17 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
             controller.setMode(mode); config = controller.config; report("Mode: \(mode.rawValue)"); return
         }
         refreshModels()
-        guard let url = ModelPaths.preferredWeights(for: mode, in: models, previous: previousModel) else {
+        guard let weights = ModelPaths.preferredModel(for: mode, in: models, previous: previousModel) else {
             status = "Install \(mode == .vsr ? "USR 2.0" : "Flamingo") from Model → Download Model."
             return
         }
-        switchModel(to: url, mode: mode)
+        switchModel(to: weights, mode: mode)
     }
 
-    func switchModel(to url: URL, mode: DecodeMode? = nil) {
+    func switchModel(to weights: sending ModelWeights, mode: DecodeMode? = nil) {
+        let url = weights.url
         guard url != config.weightsURL else { return }
-        controller.switchModel(weightsURL: url, mode: mode) { [weak self] result in
+        controller.switchModel(weights: weights, mode: mode) { [weak self] result in
             let loaded = result.map { engine, time in
                 let text = engine.loadReport.summary(seconds: time)
                     + " | Config: \(engine.summary) | Compute: \(engine.acceleratorSummary)"
@@ -245,7 +253,7 @@ private struct LiveView: View {
         let decibels = session.micDb <= -90 ? "silent" : String(format: "%.0f dB", session.micDb)
         let mic = session.visualOnly ? "Mic off · VSR" : "Mic: \(session.micName) (\(decibels))"
         VStack(spacing: 8) {
-            CameraPreview(session: session)
+            preview
             VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(session.frame?.metrics(camera: session.cameraName) ?? "Video: waiting for frames…")
@@ -299,7 +307,7 @@ private struct LiveView: View {
                 Text("Model")
                 Menu(modelName(session.config.weightsURL)) {
                     ForEach(session.models, id: \.self) { url in
-                        Button(modelName(url)) { session.switchModel(to: url) }
+                        Button(modelName(url)) { session.switchModel(to: ModelWeights(url)) }
                     }
                     Divider()
                     Menu("Download Model") {
@@ -366,12 +374,7 @@ private struct LiveView: View {
         }
         return USR2Variant.allCases.first { $0.filename == url.lastPathComponent }.map { "\($0.name) · VSR" } ?? stem
     }
-}
-
-private struct CameraPreview: View {
-    let session: LiveWindowApp
-
-    var body: some View {
+    private var preview: some View {
         ZStack {
             Color(white: 0.08)
             if let frame = session.frame, let image = frame.cameraImage {
