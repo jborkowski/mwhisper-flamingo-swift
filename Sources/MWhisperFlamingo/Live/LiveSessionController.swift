@@ -152,6 +152,15 @@ public final class LiveSessionController: @unchecked Sendable {
         do { try await videoSource?.start() } catch { audioCapture.stop(); throw error }
     }
 
+    package func setMediaPipeZ(_ enabled: Bool) throws {
+        guard state == .idle, let source = videoSource else { throw RecognitionError.noVideo }
+        if let camera = source as? LiveCameraCapture {
+            try camera.setMediaPipeZ(enabled)
+        } else if let camera = source as? LiveD435Capture {
+            camera.setMediaPipeZ(enabled)
+        }
+    }
+
     public func stopCapture() {
         stopStreamingTimer()
         let (current, parked) = stateLock.withLock { (currentSource, persistentD435Source) }
@@ -378,10 +387,12 @@ public final class LiveSessionController: @unchecked Sendable {
         decodeQueue.async { [weak self] in
             guard let self else { return }
             func deliverRecording(_ hypothesis: String) {
-                guard video.frames.count == targetFrames, let depth = video.sync.lipDepthMM,
-                      depth.contains(where: { $0 != nil }), USR2Engine.hasChangingFrames(video.frames) else { return }
+                guard video.frames.count == targetFrames,
+                      let depth = LipDepthSignals(lipDepthMM: video.sync.lipDepthMM, mediaPipeZ: video.sync.mediaPipeZ,
+                                                  count: targetFrames),
+                      depth.validCount > 0, USR2Engine.hasChangingFrames(video.frames) else { return }
                 onLipDepthRecording?(LipDepthRecording(
-                    frames: video.frames, audio: audio?.samples, depthMM: depth, hypothesis: hypothesis,
+                    frames: video.frames, audio: audio?.samples, depth: depth, hypothesis: hypothesis,
                     language: config.language, mode: config.mode, headPose: video.sync.headPose
                 ))
             }
@@ -389,7 +400,7 @@ public final class LiveSessionController: @unchecked Sendable {
                 let options = DecodeOptions(language: config.language, mode: config.mode, beamSize: config.beamSize)
                 let result = try engine.decode(
                     audio: audio?.samples ?? [], video: video.frames, lipDepthMM: video.sync.lipDepthMM,
-                    options: options, aneResCache: aneWindowCache
+                    mediaPipeZ: video.sync.mediaPipeZ, options: options, aneResCache: aneWindowCache
                 )
                 deliverRecording(result.text)
                 setState(.idle)
@@ -426,7 +437,7 @@ extension LiveSessionController {
             try await withCheckedThrowingContinuation { continuation in
                 decodeQueue.async { [self] in
                     let training = LipDepthTraining(
-                        engine: engine, modelURL: config.weightsURL, progress: progress,
+                        engine: engine, config: config, progress: progress,
                         cancelled: { cancelled.withLock { $0 } }
                     )
                     continuation.resume(with: Result { try training.run(recordings) })
@@ -486,7 +497,8 @@ extension LiveSessionController {
         }
         let config = currentConfig
         let video = config.mode == .asr ? nil : currentSource?.recorder.snapshotForDecode(
-            startNs: bounds.startNs, count: targetFrames, includeDepth: currentEngine.hasDepthAdapter
+            startNs: bounds.startNs, count: targetFrames,
+            includeDepth: LipDepthSource.allCases.contains(where: currentEngine.hasAdapter(for:))
         )
         partialInFlight = true
         stateLock.unlock()
@@ -504,6 +516,7 @@ extension LiveSessionController {
             options.collectGates = false
             guard let result = try? engine.decode(
                 audio: bounds.samples, video: video?.frames ?? [], lipDepthMM: video?.sync.lipDepthMM,
+                mediaPipeZ: video?.sync.mediaPipeZ,
                 options: options, aneResCache: aneWindowCache
             ), isRecording(generation: generation) else { return }
             onPartialResult?(result)

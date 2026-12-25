@@ -21,7 +21,7 @@ public struct MouthCropResult: Sendable {
 
 /// Vision 3-anchor mouth detector backed by `AvsrMouthPipeline.MouthGeometryEngine`.
 public final class MouthCropper {
-    // Exact lower-face coordinates from 20words_mean_face.npy (256x256 canvas) used by CAvsrMouthMath.
+    /// Exact lower-face coordinates from 20words_mean_face.npy (256x256 canvas) used by CAvsrMouthMath.
     private static let meanAnchors: [(x: Double, y: Double)] = [
         (107.168, 157.196), (152.193, 156.987), (128.870, 137.303)
     ]
@@ -48,7 +48,7 @@ public final class MouthCropper {
         self.maxFallbackFrames = maxFallbackFrames
         var config = AvsrPipelineConfig()
         config.anchorEmaTauSec = anchorEmaTauSec
-        self.geometry = MouthGeometryEngine(config: config)
+        geometry = MouthGeometryEngine(config: config)
     }
 
     public func reset() {
@@ -122,7 +122,8 @@ public final class MouthCropper {
         let roll: Double
         if let leftEye = landmarks.leftEye.flatMap({ centroid(pixels($0)) }),
            let rightEye = landmarks.rightEye.flatMap({ centroid(pixels($0)) }),
-           hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y) > 8.0 {
+           hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y) > 8.0
+        {
             let (first, second) = leftEye.x <= rightEye.x ? (leftEye, rightEye) : (rightEye, leftEye)
             roll = atan2(second.y - first.y, second.x - first.x)
         } else {
@@ -207,10 +208,28 @@ public final class MouthCropper {
     }
 
     public func process(pixelBuffer: CVPixelBuffer, includePreview: Bool = true) -> MouthCropResult {
-        let (anchors, status) = updateAnchors(detectAnchors(in: pixelBuffer))
+        process(pixelBuffer, detected: detectAnchors(in: pixelBuffer), includePreview: includePreview)
+    }
+
+    func process(
+        _ buffer: CVPixelBuffer, detector: AcceleratedFaceLandmarkDetector,
+        timestampNs: UInt64, includePreview: Bool
+    ) throws -> (MouthCropResult, Float?) {
+        let points = try detector.detect(buffer, timestampNs: timestampNs)
+        let anchors = points.count == LipDepthSampler.faceLandmarkCount ? [points[61], points[291], points[4]] : nil
+        let crop = process(buffer, detected: anchors, includePreview: includePreview)
+        let relativeZ = LipDepthSampler.mediaPipeZ(points, width: crop.frameWidth, height: crop.frameHeight)
+        return (crop, crop.status == .tracked ? relativeZ : nil)
+    }
+
+    private func process(
+        _ pixelBuffer: CVPixelBuffer, detected: [LandmarkPoint]?, includePreview: Bool
+    ) -> MouthCropResult {
+        let (anchors, status) = updateAnchors(detected)
         guard let anchors else {
             return MouthCropResult(
-                normalized88x88: Self.neutralNormalized, grayscale88x88: includePreview ? Self.neutralGrayscale : [], quadOverlayPx: nil,
+                normalized88x88: Self.neutralNormalized, grayscale88x88: includePreview ? Self.neutralGrayscale : [],
+                quadOverlayPx: nil,
                 status: status, frameWidth: CVPixelBufferGetWidth(pixelBuffer),
                 frameHeight: CVPixelBufferGetHeight(pixelBuffer)
             )

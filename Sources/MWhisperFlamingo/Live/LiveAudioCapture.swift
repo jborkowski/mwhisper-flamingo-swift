@@ -16,11 +16,11 @@ public enum LiveAudioCaptureError: Error, CustomStringConvertible {
     public var description: String {
         switch self {
         case .permissionDenied:
-            return "Microphone access denied. Enable it in System Settings > Privacy & Security > Microphone."
-        case .invalidInputFormat(let detail):
-            return "Invalid microphone input format: \(detail)"
-        case .deviceSwitchFailed(let detail):
-            return "Could not switch audio input device: \(detail)"
+            "Microphone access denied. Enable it in System Settings > Privacy & Security > Microphone."
+        case let .invalidInputFormat(detail):
+            "Invalid microphone input format: \(detail)"
+        case let .deviceSwitchFailed(detail):
+            "Could not switch audio input device: \(detail)"
         }
     }
 }
@@ -152,26 +152,35 @@ public final class LiveAudioCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
     }
 
     public func captureOutput(
-        _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
+        _: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from _: AVCaptureConnection
     ) {
         receive(sampleBuffer)
     }
 
     func receive(_ sampleBuffer: CMSampleBuffer) {
-        guard onAudioStats != nil || lock.withLock({ isRecording && samples.count < Self.maxSamples }) else { return }
-        guard let format = sampleBuffer.formatDescription?.audioStreamBasicDescription,
-              format.mSampleRate == Double(AudioPreprocessor.sampleRate), format.mChannelsPerFrame == 1,
-              format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
-              let buffer = sampleBuffer.dataBuffer, sampleBuffer.numSamples > 0,
-              buffer.dataLength == sampleBuffer.numSamples * MemoryLayout<Float>.size else { return }
-        var values = [Float](repeating: 0, count: sampleBuffer.numSamples)
-        let status = CMBlockBufferCopyDataBytes(buffer, atOffset: 0, dataLength: buffer.dataLength, destination: &values)
-        guard status == noErr else { return }
+        guard onAudioStats != nil || lock.withLock({ isRecording && samples.count < Self.maxSamples }),
+              let values = Self.monoSamples(sampleBuffer) else { return }
         var time = sampleBuffer.presentationTimeStamp
         if let clock = session.synchronizationClock {
             time = CMSyncConvertTime(time, from: clock, to: CMClockGetHostTimeClock())
         }
         receive(values, at: MonotonicClock.cmTimeToUptimeNs(time))
+    }
+
+    static func monoSamples(_ sampleBuffer: CMSampleBuffer) -> [Float]? {
+        guard let format = sampleBuffer.formatDescription?.audioStreamBasicDescription,
+              format.mSampleRate == Double(AudioPreprocessor.sampleRate), format.mChannelsPerFrame == 1,
+              format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              let buffer = sampleBuffer.dataBuffer, sampleBuffer.numSamples > 0,
+              buffer.dataLength == sampleBuffer.numSamples * MemoryLayout<Float>.size else { return nil }
+        var values = [Float](repeating: 0, count: sampleBuffer.numSamples)
+        let status = CMBlockBufferCopyDataBytes(
+            buffer,
+            atOffset: 0,
+            dataLength: buffer.dataLength,
+            destination: &values
+        )
+        return status == noErr ? values : nil
     }
 
     func receive(_ values: [Float], at timestamp: UInt64) {

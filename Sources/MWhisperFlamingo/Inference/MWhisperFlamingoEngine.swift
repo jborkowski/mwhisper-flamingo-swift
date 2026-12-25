@@ -120,7 +120,7 @@ public final class MWhisperFlamingoEngine {
     public let tokenizer: WhisperTokenizer
     public let loadReport: WeightLoadReport
     private let encoders: ANEEncoders
-    let depthAdapter: LipDepthAdapter?
+    let depthAdapters: [LipDepthSource: LipDepthAdapter]
     public var aneResEncoder: ANEResEncoder? { encoders.visual }
     public var aneAudioEncoder: ANEAudioEncoder? { encoders.audio }
 
@@ -140,7 +140,7 @@ public final class MWhisperFlamingoEngine {
         model = loaded.model
         self.tokenizer = try tokenizer ?? WhisperTokenizer()
         loadReport = loaded.report
-        depthAdapter = LipDepthAdapter.load(for: weights.url)
+        depthAdapters = LipDepthAdapter.loadAll(for: weights.url)
         encoders = ANEEncoders(for: weights.url, visualOnly: false, live: live)
     }
 
@@ -154,7 +154,7 @@ public final class MWhisperFlamingoEngine {
         self.model = model
         self.tokenizer = tokenizer
         self.loadReport = loadReport
-        depthAdapter = nil
+        depthAdapters = [:]
         encoders = ANEEncoders(visual: aneResEncoder, audio: aneAudioEncoder)
     }
 
@@ -162,6 +162,7 @@ public final class MWhisperFlamingoEngine {
         audioSamples16k: [Float],
         normalizedVideoFrames88x88: [[Float]]?,
         lipDepthMM: [Float?]? = nil,
+        mediaPipeZ: [Float?]? = nil,
         options: DecodeOptions = DecodeOptions(),
         aneResCache: LiveANEResEncoderCache? = nil
     ) throws -> DecodeResult {
@@ -169,7 +170,9 @@ public final class MWhisperFlamingoEngine {
         return try runDecode(
             audio: encodeAudio(audioSamples16k),
             options: options,
-            lipDepthMM: lipDepthMM?.count == normalizedVideoFrames88x88?.count ? lipDepthMM : nil,
+            depth: options.zeroVideo ? nil : LipDepthSignals(
+                lipDepthMM: lipDepthMM, mediaPipeZ: mediaPipeZ, count: normalizedVideoFrames88x88?.count ?? 0
+            ),
             rawFramesProvider: { targetFrames in
                 guard let frames = normalizedVideoFrames88x88, !frames.isEmpty else { return nil }
                 return Array(frames.prefix(targetFrames))
@@ -247,7 +250,7 @@ public final class MWhisperFlamingoEngine {
     private func runDecode(
         audio: EncodedAudio,
         options: DecodeOptions,
-        lipDepthMM: [Float?]? = nil,
+        depth: LipDepthSignals? = nil,
         rawFramesProvider: ((_ targetFrames: Int) -> [[Float]]?)? = nil,
         aneResCache: LiveANEResEncoderCache? = nil,
         onFirstLogits: ((MLXArray) -> Void)? = nil,
@@ -291,9 +294,8 @@ public final class MWhisperFlamingoEngine {
         )
         let usedVideoFrames = frontend?.dim(1) ?? 0
         var visualFeatures = frontend.map { features in
-            let depth = options.zeroVideo || depthAdapter == nil ? nil : lipDepthMM
-                .map { Array($0.prefix(usedVideoFrames)) }
-            return model.encodeVideoFromResNet(depthAdapter?(features, depthMM: depth) ?? features)
+            let adapted = depth.flatMap { depthAdapters[$0.source]?(features, depth: $0) }
+            return model.encodeVideoFromResNet(adapted ?? features)
         }
         if options.visualGateScale != 1.0, let currentXv = visualFeatures {
             visualFeatures = currentXv * options.visualGateScale
@@ -509,7 +511,7 @@ extension MWhisperFlamingoEngine {
 }
 
 extension MWhisperFlamingoEngine {
-    func trainingExample(_ clip: LipDepthRecording) throws -> LipDepthExample {
+    func trainingExample(_ clip: LipDepthRecording, beamSize: Int) throws -> LipDepthExample {
         guard clip.mode == .avsr, let samples = clip.audio,
               VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: samples.count) == clip.frames.count,
               let reference = clip.transcript?.trimmingCharacters(in: .whitespacesAndNewlines), !reference.isEmpty,
@@ -517,7 +519,7 @@ extension MWhisperFlamingoEngine {
         else {
             throw LipDepthTrainingError("Flamingo requires synchronized AVSR audio, video and a reviewed transcript.")
         }
-        let options = DecodeOptions(language: clip.language, mode: .avsr)
+        let options = DecodeOptions(language: clip.language, mode: .avsr, beamSize: beamSize)
         let tokens = tokenizer.encode(reference)
         guard !tokens.isEmpty, tokens.count <= min(options.maxNewTokens, model.config.nTextCtx - prompt.count) else {
             throw LipDepthTrainingError("The reviewed transcript must fit in one Whisper utterance.")

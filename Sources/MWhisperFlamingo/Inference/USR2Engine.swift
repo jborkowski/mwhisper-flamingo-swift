@@ -21,7 +21,7 @@ public final class USR2Engine {
     public let variant: USR2Variant
     public let loadReport: WeightLoadReport
     private let encoders: ANEEncoders
-    let depthAdapter: LipDepthAdapter?
+    let depthAdapters: [LipDepthSource: LipDepthAdapter]
     public var aneResEncoder: ANEResEncoder? { encoders.visual }
     private let model: USR2Model
     private let vocabulary: USR2Vocabulary
@@ -42,7 +42,7 @@ public final class USR2Engine {
         model = USR2Model(variant)
         vocabulary = try USR2Vocabulary()
         loadReport = try WeightLoader.applyWeights(weights.load().arrays, into: model)
-        depthAdapter = LipDepthAdapter.load(for: weights.url)
+        depthAdapters = LipDepthAdapter.loadAll(for: weights.url)
         encoders = ANEEncoders(for: weights.url, visualOnly: true, live: live)
     }
 
@@ -95,13 +95,16 @@ public final class USR2Engine {
     public func decode(
         frames88x88: [[Float]],
         lipDepthMM: [Float?]? = nil,
+        mediaPipeZ: [Float?]? = nil,
         cache: LiveANEResEncoderCache? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> DecodeResult {
         let start = CFAbsoluteTimeGetCurrent()
         let count = frames88x88.count
         let frontend = try extractFeatures(frames88x88, cache: cache, shouldCancel: shouldCancel)
-        let memory = model.encodeFromFrontend(depthAdapter?(frontend, depthMM: lipDepthMM) ?? frontend)
+        let depth = LipDepthSignals(lipDepthMM: lipDepthMM, mediaPipeZ: mediaPipeZ, count: count)
+        let adapted = depth.flatMap { depthAdapters[$0.source]?(frontend, depth: $0) }
+        let memory = model.encodeFromFrontend(adapted ?? frontend)
         eval(memory)
         let encoded = CFAbsoluteTimeGetCurrent()
         let tokens = try model.decode(memory, shouldCancel: shouldCancel)
@@ -142,10 +145,10 @@ public enum LiveRecognizer {
         }
     }
 
-    package var hasDepthAdapter: Bool {
+    package func hasAdapter(for source: LipDepthSource) -> Bool {
         switch self {
-        case let .flamingo(engine): engine.depthAdapter != nil
-        case let .usr2(engine): engine.depthAdapter != nil
+        case let .flamingo(engine): engine.depthAdapters[source] != nil
+        case let .usr2(engine): engine.depthAdapters[source] != nil
         case .none: false
         }
     }
@@ -200,6 +203,7 @@ public enum LiveRecognizer {
         audio: [Float],
         video: [[Float]],
         lipDepthMM: [Float?]? = nil,
+        mediaPipeZ: [Float?]? = nil,
         options: DecodeOptions,
         aneResCache: LiveANEResEncoderCache? = nil
     ) throws -> DecodeResult {
@@ -208,14 +212,14 @@ public enum LiveRecognizer {
             try engine.decode(
                 audioSamples16k: audio,
                 normalizedVideoFrames88x88: video,
-                lipDepthMM: lipDepthMM,
+                lipDepthMM: lipDepthMM, mediaPipeZ: mediaPipeZ,
                 options: options,
                 aneResCache: aneResCache
             )
         case let .usr2(engine):
             try engine.decode(
                 frames88x88: video,
-                lipDepthMM: lipDepthMM,
+                lipDepthMM: lipDepthMM, mediaPipeZ: mediaPipeZ,
                 cache: aneResCache,
                 shouldCancel: options.shouldCancel
             )

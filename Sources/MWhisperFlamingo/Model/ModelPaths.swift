@@ -11,7 +11,9 @@ package final class ModelWeights {
         if let checkpoint { return checkpoint }
         let loaded: WeightLoader.Checkpoint = try MLX.loadArraysAndMetadata(url: url)
         guard loaded.metadata["architecture"] != LipDepthAdapter.architecture,
-              loaded.arrays["lipDepth"] == nil || loaded.arrays["frames"] == nil else {
+              loaded
+                  .arrays["frames"] == nil || (loaded.arrays["lipDepth"] == nil && loaded.arrays["mediaPipeZ"] == nil)
+        else {
             throw CocoaError(.coderInvalidValue, userInfo: [
                 NSLocalizedDescriptionKey: "\(url.lastPathComponent) contains lip depth data, not recognition weights."
             ])
@@ -88,7 +90,7 @@ public enum ModelPaths {
 
         if Bundle.main.bundlePath.hasSuffix(".app") {
             var dir = Bundle.main.bundleURL.deletingLastPathComponent()
-            for _ in 0..<4 {
+            for _ in 0 ..< 4 {
                 candidates.append(dir.appendingPathComponent("models"))
                 let parent = dir.deletingLastPathComponent()
                 if parent.path == dir.path { break }
@@ -110,7 +112,8 @@ public enum ModelPaths {
     ) -> [URL] {
         let fm = FileManager.default
         var candidates = searchDirectories(explicitDir: explicitDir, weightsURL: weightsURL).flatMap { dir in
-            ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
+            ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ??
+                [])
                 .filter { $0.pathExtension.lowercased() == "safetensors" }
         }
 
@@ -164,7 +167,7 @@ public enum ModelPaths {
     }
 
     public static func candidateFaceLandmarkerPaths(explicitDir: URL? = nil) -> [String] {
-        let dirs = [Bundle.main.resourceURL].compactMap { $0 } + searchDirectories(explicitDir: explicitDir)
+        let dirs = [Bundle.main.resourceURL].compactMap(\.self) + searchDirectories(explicitDir: explicitDir)
         var seen = Set<String>()
         return dirs.map { $0.appendingPathComponent("face_landmarker.task").path }
             .filter { seen.insert($0).inserted }

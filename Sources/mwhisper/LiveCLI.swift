@@ -13,10 +13,20 @@ struct Live: ParsableCommand {
     @Option(help: "Read frames from the D435i helper's ring file.") var d435Ring: String?
     @Flag(name: .long, help: "Require Intel RealSense D435i camera.") var d435 = false
     @Flag(name: .long, help: "Measure D435i lip protrusion depth without speech inference.") var lipDepth = false
-    @Flag(help: "Guide D435i recordings, train a depth adapter and compare held-out clips.") var fineTune = false
+    @Flag(name: .customLong("mediapipe-z"), help: "Use relative landmark depth for VSR or AVSR.") var mediaPipeZ = false
+    @Flag(help: "Combine calibrated D435i depth and MediaPipe Z in the live window.") var fusion = false
+    @Flag(help: "Guide recordings, train a depth adapter and compare held-out clips.") var fineTune = false
     @Flag var headless = false
 
+    private var requireD435: Bool { d435 || fusion || (fineTune && !mediaPipeZ) }
+
     func validate() throws {
+        if fusion && (lipDepth || headless || mode == .asr) {
+            throw ValidationError("--fusion needs the VSR or AVSR window for D435i calibration.")
+        }
+        if mediaPipeZ && (lipDepth || mode == .asr) {
+            throw ValidationError("--mediapipe-z requires VSR or AVSR without the standalone --lip-depth spike.")
+        }
         if fineTune && (lipDepth || headless || mode == .asr || options.lang != "en") {
             throw ValidationError("--fine-tune needs the English VSR or AVSR window without --lip-depth.")
         }
@@ -26,7 +36,7 @@ struct Live: ParsableCommand {
         if let trimmedCamera = camera?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedCamera.isEmpty {
             let lowered = trimmedCamera.lowercased()
             let isD435Query = lowered.contains("d435") || lowered.contains("realsense")
-            if d435 || fineTune, !isD435Query {
+            if requireD435, !isD435Query {
                 throw ValidationError("--d435 requires a D435i/RealSense camera (got '--camera \(trimmedCamera)').")
             }
             if lipDepth, !isD435Query {
@@ -64,7 +74,7 @@ struct Live: ParsableCommand {
     @MainActor
     private func makeController() throws -> LiveSessionController {
         let trimmedCamera = camera?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cameraQuery = (trimmedCamera?.isEmpty == false) ? trimmedCamera : (d435 || fineTune ? "d435" : nil)
+        let cameraQuery = (trimmedCamera?.isEmpty == false) ? trimmedCamera : (requireD435 ? "d435" : nil)
 
         if lipDepth {
             let engine = LiveRecognizer.none
@@ -113,11 +123,22 @@ struct Live: ParsableCommand {
     @MainActor
     func launch() async throws {
         let controller = try autoreleasepool(invoking: makeController)
+        if mediaPipeZ || fusion {
+            try controller.setMediaPipeZ(true)
+            let source: LipDepthSource = fusion ? .fusion : .mediaPipeZ
+            let ready = controller.engine.hasAdapter(for: source)
+            print("\(source.label) \(ready ? "adapter ready" : "capture only")")
+        }
         if headless {
             await Self.startCapture(controller)
             Self.runHeadless(controller: controller)
         } else {
-            LiveWindowApp.run(controller: controller, fineTune: fineTune)
+            LiveWindowApp.run(
+                controller: controller,
+                fineTune: fineTune,
+                mediaPipeZ: mediaPipeZ || fusion,
+                fusion: fusion
+            )
         }
     }
 

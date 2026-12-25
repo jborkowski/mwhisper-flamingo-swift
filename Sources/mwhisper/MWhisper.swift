@@ -68,24 +68,62 @@ struct Convert: ParsableCommand {
     }
 }
 
-struct Replay: ParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Inspect or transcribe saved D435i lip depth recordings.")
+struct Replay: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "Replay samples or import full-face video with Z.")
     @Argument(transform: fileURL) var recordings: [URL]
     @Option(transform: fileURL) var weights: URL?
+    @Option(help: "Full-face video mode. AVSR uses embedded audio or an adjacent WAV.") var mode = DecodeMode.vsr
+    @Option(help: "Reference for one video. Otherwise use a matching .txt file.") var transcript: String?
+    @Option(help: "Save labeled full-face videos as training samples.", transform: fileURL) var saveDir: URL?
     @Flag(help: "Check timing and depth coverage without loading a recognition model.") var inspect = false
     @Flag(help: "Decode each clip with and without its trained depth adapter.") var compareDepth = false
+    @Flag(help: "Compare Z, D435 and fusion on paired clips without installing weights.") var experiment = false
 
-    func run() throws {
-        guard !inspect || !compareDepth else { throw ValidationError("Choose --inspect or --compare-depth.") }
+    private func read(_ url: URL) async throws -> LipDepthRecording {
+        if url.pathExtension.lowercased() == "safetensors" {
+            guard saveDir == nil, transcript == nil else {
+                throw ValidationError("--save-dir and --transcript apply to full-face videos only.")
+            }
+            return try LipDepthRecording.load(from: url)
+        }
+        let clip = try await LipDepthRecording.importVideo(url, mode: mode, transcript: transcript)
+        guard let saveDir else { return clip }
+        guard let text = clip.transcript, !text.isEmpty else {
+            throw ValidationError("Provide --transcript or a matching .txt file for \(url.lastPathComponent).")
+        }
+        try FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
+        let stem = url.deletingPathExtension().lastPathComponent
+        let output = saveDir.appendingPathComponent("lip-depth-\(stem)-\(mode.rawValue).safetensors")
+        guard !FileManager.default.fileExists(atPath: output.path) else {
+            throw ValidationError("File already exists at \(output.path)")
+        }
+        try await clip.save(to: output, transcript: text)
+        print("Saved \(output.path)")
+        return clip
+    }
+
+    func validate() throws {
+        guard [inspect, compareDepth, experiment].count(where: { $0 }) <= 1 else {
+            throw ValidationError("Choose --inspect, --compare-depth or --experiment.")
+        }
+        guard transcript == nil || recordings.count == 1 else {
+            throw ValidationError("For multiple videos supply a .txt file per video.")
+        }
+    }
+
+    func run() async throws {
+        if experiment { return try runExperiment() }
         var engine: LiveRecognizer?
         for url in recordings {
-            let clip = try LipDepthRecording.load(from: url)
-            let valid = clip.depthMM.count { $0 != nil }
+            let clip = try await read(url)
+            let valid = clip.depth.validCount
             let poses = clip.headPose?.count { $0 != nil } ?? 0
             let noise = clip.baselineSDMM.map { String(format: "%.2f mm", $0) } ?? "unavailable"
             let mode = clip.mode
-            print("\(url.lastPathComponent) · \(mode.rawValue) · depth \(valid)/\(clip.frames.count)"
-                + " · pose \(poses) · baseline SD \(noise)")
+            let stats = clip.source != .mediaPipeZ ? " · pose \(poses) · baseline SD \(noise)" : ""
+            let prefix = "\(url.lastPathComponent) · \(mode.rawValue) · \(clip.source.label)"
+            print("\(prefix) \(valid)/\(clip.frames.count)\(stats)")
+            if let issue = clip.qualityIssue { print("Training check · \(issue)") }
             guard !inspect else { continue }
             if engine?.visualOnly != (mode == .vsr) {
                 let model = ModelPaths.resolveWeights(explicit: weights, explicitDir: nil, mode: mode)
@@ -95,22 +133,53 @@ struct Replay: ParsableCommand {
             guard let engine, engine.visualOnly == (mode == .vsr) else {
                 throw ValidationError("Choose weights matching the saved \(mode.rawValue) recording.")
             }
-            let useDepth = engine.hasDepthAdapter && mode != .asr && valid > 0
+            let useDepth = engine.hasAdapter(for: clip.source) && mode != .asr
+                && valid >= clip.source.minimumReadings
             guard !compareDepth || useDepth else {
                 throw ValidationError("Comparison requires a matching trained adapter and valid depth in VSR or AVSR.")
             }
             let options = DecodeOptions(language: clip.language, mode: mode)
             for enabled in compareDepth ? [false, true] : [useDepth] {
                 let result = try engine.decode(
-                    audio: clip.audio ?? [], video: clip.frames, lipDepthMM: enabled ? clip.depthMM : nil,
+                    audio: clip.audio ?? [], video: clip.frames,
+                    lipDepthMM: enabled ? clip.depth.lipDepthMM : nil,
+                    mediaPipeZ: enabled ? clip.depth.mediaPipeZ : nil,
                     options: options
                 )
-                print("\(enabled ? "Depth" : "Baseline") · \(result.text)")
+                print("\(enabled ? clip.source.label : "Baseline") · \(result.text)")
                 if compareDepth, let text = clip.transcript {
                     let wer = WERCalculator.compute(reference: text, hypothesis: result.text)
                     print(String(format: "WER against saved transcript %.1f%%", wer.wer * 100))
                 }
             }
+        }
+    }
+
+    private func runExperiment() throws {
+        guard saveDir == nil, transcript == nil, recordings.allSatisfy({ $0.pathExtension == "safetensors" }) else {
+            throw ValidationError("--experiment takes labeled paired .safetensors recordings.")
+        }
+        let clips = try recordings.map(LipDepthRecording.load(from:))
+        guard let mode = clips.first?.mode, mode != .asr,
+              clips.allSatisfy({ $0.source == .fusion && $0.mode == mode })
+        else {
+            throw ValidationError("Record D435 and MediaPipe Z together in one mode using live --fusion --fine-tune.")
+        }
+        let model = ModelPaths.resolveWeights(explicit: weights, explicitDir: nil, mode: mode)
+        let training = try LipDepthTraining(
+            engine: LiveRecognizer(weights: model, live: false),
+            config: LiveSessionConfig(weightsURL: model.url, mode: mode), progress: { print($0) }
+        )
+        let trial = try training.run(clips)
+        print("\(trial.trainingCount) train · \(trial.references.count) held out")
+        for (index, reference) in trial.references.enumerated() {
+            print("Reference · \(reference)")
+            for condition in trial.conditions { print("\(condition.label) · \(condition.hypotheses[index])") }
+        }
+        for condition in trial.conditions {
+            let score = condition.score
+            print(String(format: "%@ · WER %.1f%% · %d errors / %d words", condition.label, score.wer * 100,
+                         score.totalErrors, score.referenceWords))
         }
     }
 }

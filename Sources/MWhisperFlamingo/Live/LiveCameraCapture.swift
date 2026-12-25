@@ -51,6 +51,7 @@ public struct AVSyncDiagnostics: Sendable, Codable, Equatable {
     public let warp3DRatio: Float
     public let blurOkRatio: Float
     package var lipDepthMM: [Float?]?
+    package var mediaPipeZ: [Float?]?
     var headPose: [SIMD4<Float>?]?
 
     static let zero = AVSyncDiagnostics(
@@ -78,6 +79,7 @@ public struct LiveVideoFrame: Sendable {
     package let blurOk: Bool
     public let videoFPS: Double?
     public let lipDepth: LipDepthFrameSample?
+    package let mediaPipeZ: Float?
 
     public init(
         cameraImage: CGImage?,
@@ -88,6 +90,7 @@ public struct LiveVideoFrame: Sendable {
         poseOk: Bool?,
         videoFPS: Double?,
         lipDepth: LipDepthFrameSample? = nil,
+        mediaPipeZ: Float? = nil,
         blurOk: Bool = true
     ) {
         self.cameraImage = cameraImage
@@ -98,18 +101,33 @@ public struct LiveVideoFrame: Sendable {
         self.poseOk = poseOk
         self.videoFPS = videoFPS
         self.lipDepth = lipDepth
+        self.mediaPipeZ = mediaPipeZ
         self.blurOk = blurOk
     }
 }
 
 private struct TimedMouthFrame: Sendable {
     let timestampNs: UInt64
+    let slotNs: UInt64
     let normalized88x88: [Float]
     let poseOk: Bool
     let is3DWarp: Bool
     let blurOk: Bool
+    let fusion: Bool
     let lipDepthMM: Float?
+    let mediaPipeZ: Float?
     let headPose: SIMD4<Float>?
+}
+
+private extension AVSyncDiagnostics {
+    mutating func prepareSignals(_ frames: [TimedMouthFrame], diagnostics: Bool) {
+        let paired = frames.last?.fusion == true
+        if paired || frames.contains(where: { $0.mediaPipeZ != nil }) { mediaPipeZ = [] }
+        if paired || frames.contains(where: { $0.lipDepthMM != nil }) {
+            lipDepthMM = []
+            if diagnostics { headPose = [] }
+        }
+    }
 }
 
 /// Thread-safe timestamped buffer of normalized mouth frames with idle pre-roll and
@@ -117,9 +135,9 @@ private struct TimedMouthFrame: Sendable {
 public final class UtteranceFrameRecorder: @unchecked Sendable {
     private static let preRollCapacity = 64
     private static let frameIntervalNs: UInt64 = 40_000_000 // 25.0 fps
-    private static let matchToleranceNs: UInt64 = 35_000_000
 
     private let lock = NSLock()
+    private var nextSlotNs: UInt64?
     private var preRoll: [TimedMouthFrame] = []
     private var frames: [TimedMouthFrame] = []
     private var preRollCount = 0
@@ -173,6 +191,7 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
     public func reset() {
         lock.lock()
         isRecording = false
+        nextSlotNs = nil
         preRoll.removeAll(keepingCapacity: true)
         frames.removeAll(keepingCapacity: true)
         lock.unlock()
@@ -186,20 +205,31 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
         poseOk: Bool = true,
         is3DWarp: Bool = false,
         blurOk: Bool = true,
+        fusion: Bool = false,
         lipDepthMM: Float? = nil,
+        mediaPipeZ: Float? = nil,
         headPose: SIMD4<Float>? = nil
     ) -> Int {
         var windowToEmit: [[Float]]?
         var callback: (([[Float]]) -> Void)?
         lock.lock()
+        // Both cameras already use FrameRatePacer. Preserve its 25 Hz slots even
+        // when a face is missing, and re-anchor when the pacer drops a full slot.
+        let slotNs = nextSlotNs.flatMap {
+            Self.absDiff(timestampNs, $0) < Self.frameIntervalNs ? $0 : nil
+        } ?? timestampNs
+        nextSlotNs = slotNs + Self.frameIntervalNs
         if let frame, !frame.isEmpty {
             let entry = TimedMouthFrame(
                 timestampNs: timestampNs,
+                slotNs: slotNs,
                 normalized88x88: frame,
                 poseOk: poseOk,
                 is3DWarp: is3DWarp,
                 blurOk: blurOk,
+                fusion: fusion,
                 lipDepthMM: lipDepthMM.flatMap(LipDepthSampler.validDisplacement),
+                mediaPipeZ: mediaPipeZ,
                 headPose: headPose
             )
             preRoll.append(entry)
@@ -234,43 +264,34 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
                 maxInterFrameGapMs: 0, poseOkRatio: 0, warp3DRatio: 0, blurOkRatio: 0
             ))
         }
-        var out: [[Float]] = [], lastValid: TimedMouthFrame?, cursor = 0, consecutiveHolds = 0, heldCount = 0
+        var out: [[Float]] = [], cursor = 0, consecutiveHolds = 0, heldCount = 0
         out.reserveCapacity(clampedTarget)
         var sync = AVSyncDiagnostics.zero
-        if includeDepth, sorted.contains(where: { $0.lipDepthMM != nil }) {
-            sync.lipDepthMM = []
-            if diagnostics { sync.headPose = [] }
-        }
+        if includeDepth { sync.prepareSignals(sorted, diagnostics: diagnostics) }
 
         for slot in 0 ..< clampedTarget {
-            let slotNs = startNs &+ UInt64(slot) * frameIntervalNs
-            while cursor + 1 < sorted.count && sorted[cursor + 1].timestampNs <= slotNs { cursor += 1 }
-            let curDiff = absDiff(sorted[cursor].timestampNs, slotNs)
-            let nextIsCloser = cursor + 1 < sorted.count && absDiff(sorted[cursor + 1].timestampNs, slotNs) < curDiff
-            let bestIdx = nextIsCloser ? cursor + 1 : cursor
-            let bestDiff = nextIsCloser ? absDiff(sorted[bestIdx].timestampNs, slotNs) : curDiff
-
+            let center = startNs + UInt64(slot) * frameIntervalNs
+            let half = frameIntervalNs / 2
+            while cursor < sorted.count, sorted[cursor].slotNs + half < center { cursor += 1 }
             var measured: TimedMouthFrame?
-            if bestDiff <= matchToleranceNs {
-                let chosen = sorted[bestIdx]
-                // A repeated crop is not a new depth measurement.
-                if lastValid?.timestampNs != chosen.timestampNs { measured = chosen }
-                out.append(chosen.normalized88x88)
-                lastValid = chosen
+            if cursor < sorted.count, sorted[cursor].slotNs < center + half {
+                measured = sorted[cursor]
+                out.append(sorted[cursor].normalized88x88)
+                cursor += 1
                 consecutiveHolds = 0
-            } else if let held = lastValid, consecutiveHolds < maxHoldSlots {
-                out.append(held.normalized88x88)
+            } else if let held = out.last, consecutiveHolds < maxHoldSlots {
+                out.append(held)
                 consecutiveHolds += 1
                 heldCount += 1
             } else if let first = sorted.first, slot == 0 {
                 out.append(first.normalized88x88)
-                lastValid = first
                 heldCount += 1
             } else {
                 // Past maxHoldSlots without recovery: stop inventing held frames.
                 break
             }
             sync.lipDepthMM?.append(measured?.lipDepthMM)
+            sync.mediaPipeZ?.append(measured?.mediaPipeZ)
             sync.headPose?.append(measured?.headPose)
         }
         guard diagnostics else { return (out, sync) }
@@ -285,7 +306,7 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
             poseOkRatio: Float(sorted.count(where: \.poseOk)) / denom,
             warp3DRatio: Float(sorted.count(where: \.is3DWarp)) / denom,
             blurOkRatio: Float(sorted.count(where: \.blurOk)) / denom,
-            lipDepthMM: sync.lipDepthMM, headPose: sync.headPose
+            lipDepthMM: sync.lipDepthMM, mediaPipeZ: sync.mediaPipeZ, headPose: sync.headPose
         )
         return (out, sync)
     }
@@ -344,6 +365,7 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
     private let session = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "mwhisper.live.video", qos: .userInitiated)
     private let mouthCropper = MouthCropper()
+    private var zTracker: AcceleratedFaceLandmarkDetector?
     private var framePacer = FrameRatePacer(targetFps: VideoPreprocessor.defaultVideoFPS)
     public let recorder = UtteranceFrameRecorder()
     private let fps = RollingFPS()
@@ -486,6 +508,14 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
         session.addOutput(output)
     }
 
+    func setMediaPipeZ(_ enabled: Bool) throws {
+        try videoQueue.sync {
+            zTracker = enabled ? try AcceleratedFaceLandmarkDetector() : nil
+            mouthCropper.reset()
+            recorder.reset()
+        }
+    }
+
     public func captureOutput(
         _: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
@@ -497,12 +527,26 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
         guard case .emit = framePacer.step(timestampNs: hostNs),
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let onFrame = onFrame
-        let crop = mouthCropper.process(pixelBuffer: pixelBuffer, includePreview: includePreviewImage && onFrame != nil)
+        let preview = includePreviewImage && onFrame != nil
+        let crop: MouthCropResult
+        let relativeZ: Float?
+        if let zTracker {
+            do {
+                (crop, relativeZ) = try mouthCropper.process(pixelBuffer, detector: zTracker, timestampNs: hostNs,
+                                                             includePreview: preview)
+            } catch {
+                recorder.append(nil, timestampNs: hostNs)
+                return
+            }
+        } else {
+            crop = mouthCropper.process(pixelBuffer: pixelBuffer, includePreview: preview)
+            relativeZ = nil
+        }
 
         let recordedCount = recorder.append(
             crop.status == .lost ? nil : crop.normalized88x88,
             timestampNs: hostNs,
-            poseOk: crop.status == .tracked
+            poseOk: crop.status == .tracked, mediaPipeZ: relativeZ
         )
         guard let onFrame else { return }
         var cgImage: CGImage?
@@ -516,7 +560,7 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
             hostMonotonicNs: hostNs,
             poseSummary: nil,
             poseOk: nil,
-            videoFPS: fps.tick()
+            videoFPS: fps.tick(), mediaPipeZ: relativeZ
         ))
     }
 }

@@ -11,9 +11,9 @@ public enum VideoPreprocessorError: Error, CustomStringConvertible {
 
     public var description: String {
         switch self {
-        case .noVideoTrack(let url): return "No video track found in \(url.path)"
-        case .readerFailed(let msg): return "AVAssetReader failed: \(msg)"
-        case .invalidFrameDimensions(let msg): return "Invalid video frame dimensions: \(msg)"
+        case let .noVideoTrack(url): "No video track found in \(url.path)"
+        case let .readerFailed(msg): "AVAssetReader failed: \(msg)"
+        case let .invalidFrameDimensions(msg): "Invalid video frame dimensions: \(msg)"
         }
     }
 }
@@ -28,7 +28,7 @@ public enum VideoPreprocessor {
     /// Returns `round(audioSampleCount / sampleRate * videoFPS)`.
     public static func expectedVideoFrameCount(
         audioSampleCount: Int,
-        sampleRate: Int = 16_000,
+        sampleRate: Int = 16000,
         videoFPS: Double = defaultVideoFPS
     ) -> Int {
         Int((Double(audioSampleCount) / Double(sampleRate) * videoFPS).rounded())
@@ -48,9 +48,9 @@ public enum VideoPreprocessor {
     static func centerCrop(_ frame: [UInt8]) -> [UInt8] {
         precondition(frame.count == 96 * 96)
         var crop = [UInt8](repeating: 0, count: cropPixels)
-        for row in 0..<cropSize {
+        for row in 0 ..< cropSize {
             let start = (4 + row) * 96 + 4
-            crop.replaceSubrange((row * cropSize)..<((row + 1) * cropSize), with: frame[start..<(start + cropSize)])
+            crop.replaceSubrange((row * cropSize) ..< ((row + 1) * cropSize), with: frame[start ..< (start + cropSize)])
         }
         return crop
     }
@@ -78,27 +78,19 @@ public enum VideoPreprocessor {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw VideoPreprocessorError.noVideoTrack(url)
         }
-        let reader = try AVAssetReader(asset: asset)
-        let settings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)]
-        let trackOutput = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
-        trackOutput.alwaysCopiesSampleData = false
-        reader.add(trackOutput)
-        guard reader.startReading() else {
-            throw VideoPreprocessorError.readerFailed(reader.error?.localizedDescription ?? "Unknown start error")
-        }
-
         var frames: [[Float]] = []
         let bt601: [Int16] = [114, 587, 299, 0]
-        while reader.status == .reading, frames.count < (targetFrameCount ?? .max) {
-            guard let sampleBuffer = trackOutput.copyNextSampleBuffer() else { break }
-            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { continue }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: pixelSettings)
+        try read(asset, output: output) { sampleBuffer in
+            guard frames.count < (targetFrameCount ?? .max) else { return false }
+            guard let pixelBuffer = sampleBuffer.imageBuffer else { return true }
             CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
             let width = CVPixelBufferGetWidth(pixelBuffer), height = CVPixelBufferGetHeight(pixelBuffer)
             let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
             guard let basePtr = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else {
-                continue
+                return true
             }
             guard width >= cropSize && height >= cropSize else {
                 let message = "Frame \(width)x\(height) smaller than \(cropSize)x\(cropSize)"
@@ -117,10 +109,31 @@ public enum VideoPreprocessor {
                 _ = vImageMatrixMultiply_ARGB8888ToPlanar8(&bgra, &output, bt601, 1000, nil, 0, 0)
             }
             frames.append(normalize(gray))
+            return true
+        }
+        return frames
+    }
+
+    static var pixelSettings: [String: Any] {
+        [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)]
+    }
+
+    static func read(
+        _ asset: AVAsset, output: AVAssetReaderOutput, consume: (CMSampleBuffer) throws -> Bool
+    ) throws {
+        let reader = try AVAssetReader(asset: asset)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw VideoPreprocessorError.readerFailed("Unsupported track format") }
+        reader.add(output)
+        guard reader.startReading() else {
+            throw VideoPreprocessorError.readerFailed(reader.error?.localizedDescription ?? "Cannot start reader")
+        }
+        while reader.status == .reading, let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            if try !autoreleasepool(invoking: { try consume(sample) }) { break }
         }
         if reader.status == .failed {
             throw VideoPreprocessorError.readerFailed(reader.error?.localizedDescription ?? "Unknown read error")
         }
-        return frames
     }
 }

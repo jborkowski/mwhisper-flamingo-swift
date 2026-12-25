@@ -29,7 +29,7 @@ final class LipDepthStability {
         }
     }
 
-    func observe(_ frame: LiveVideoFrame, tracker: LipDepthWindowTracker) {
+    func observe(_ frame: LiveVideoFrame, tracker: LipDepthWindowTracker, source: LipDepthSource = .d435) {
         let time = frame.hostMonotonicNs
         guard nowNs() &- time <= Self.staleNs else {
             return interrupt("Waiting for fresh camera frames.", tracker)
@@ -38,11 +38,23 @@ final class LipDepthStability {
             interrupt("Hold still while tracking resumes.", tracker)
             if time <= lastNs { return }
         }
-        guard frame.crop.status == .tracked, frame.poseOk == true else {
+        guard frame.crop.status == .tracked, source == .mediaPipeZ ? frame.poseOk != false : frame.poseOk == true else {
             return interrupt("Center your face and look straight at the camera.", tracker)
         }
         guard frame.blurOk else {
             return interrupt("Image blurred. Hold still and check the lighting.", tracker)
+        }
+        if source != .d435, frame.mediaPipeZ == nil {
+            return interrupt("Keep both eyes and your lips visible.", tracker)
+        }
+        if source == .mediaPipeZ {
+            lastNs = time
+            if steadySince == nil { steadySince = time }
+            progress = min(1, Double(time - (steadySince ?? time)) / Double(Self.steadyNs))
+            calibrated = progress == 1
+            stage = calibrated ? "MediaPipe Z ready" : "Tracking your face"
+            guidance = calibrated ? "Start with relaxed lips, then read the prompt." : "Face the camera and hold still."
+            return
         }
         guard let sample = frame.lipDepth, sample.hostMonotonicNs == time,
               sample.protrusionMM?.isFinite == true, let pose = sample.headPose,

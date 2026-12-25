@@ -25,7 +25,7 @@ public enum LiveD435CaptureError: Error, CustomStringConvertible {
 final class TrackedFace: FaceLandmarkDetecting {
     private let detector: FaceLandmarkDetecting
     private(set) var missed = 0
-    private var points: [LandmarkPoint] = []
+    private(set) var points: [LandmarkPoint] = []
     private var previousCenter: (point: SIMD3<Float>, ns: UInt64)?
 
     init(_ detector: FaceLandmarkDetecting) { self.detector = detector }
@@ -95,6 +95,7 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
         get { lock.withLock { detail } }
         set {
             lock.withLock {
+                if (detail == nil) != (newValue == nil) { recorder.reset() }
                 detail = newValue
                 if newValue == nil { baselineMM = nil }
             }
@@ -110,11 +111,17 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
     private let lock = NSLock()
     private var isRunning = false
     private var isPaused = false
+    private var useMediaPipeZ = false
     public let recorder = UtteranceFrameRecorder()
     private let fps = RollingFPS()
 
     public var isStreamAlive: Bool {
         lock.withLock { isRunning && !(ring.map { d435_stopped($0.handle) } ?? false) }
+    }
+
+    func setMediaPipeZ(_ enabled: Bool) {
+        lock.withLock { useMediaPipeZ = enabled }
+        recorder.reset()
     }
 
     public func setPaused(_ paused: Bool) {
@@ -217,10 +224,7 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
     }
 
     private init(source: RgbdFrameSource, includePreviewImage: Bool, measureLipDepth: Bool) throws {
-        guard let path = Self.resolveFaceLandmarkerModelPath() else {
-            throw LiveD435CaptureError.faceLandmarkerModelNotFound(Self.candidateModelPaths())
-        }
-        let detector = try AcceleratedFaceLandmarkDetector(modelPath: path)
+        let detector = try AcceleratedFaceLandmarkDetector()
         trackerTimings = detector.timings
         face = TrackedFace(detector)
         var config = AvsrPipelineConfig()
@@ -303,23 +307,18 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
         let held = frame != nil && face.missed > 0
         let poseOk = !held && frame?.poseOk == true
         let blurOk = depthOnly || (frame.map { face.isSharp($0, raw: raw) } ?? false)
-        let (detail, baseline) = lock.withLock { (self.detail, baselineMM) }
+        let (detail, baseline, useZ) = lock.withLock { (self.detail, baselineMM, useMediaPipeZ) }
+        let relativeZ = useZ && !held && frame != nil
+            ? LipDepthSampler.mediaPipeZ(face.points, width: raw.width, height: raw.height) : nil
         let lipDepth: LipDepthFrameSample?
         if let detail {
             let diag = step.diagnostics
             let hasLivePose = diag?.hasPose == true
             lipDepth = LipDepthSampler.measure(
-                z16: raw.z16Data,
-                z16StrideBytes: raw.z16StrideBytes,
-                width: raw.width,
-                height: raw.height,
-                depthScale: raw.depthScale,
-                landmarks: diag?.landmarks ?? [],
-                intrinsics: raw.intrinsics,
-                detail: detail,
-                landmarksHeld: face.missed != 0,
-                hostMonotonicNs: raw.hostMonotonicNs,
-                hasPose: hasLivePose,
+                z16: raw.z16Data, z16StrideBytes: raw.z16StrideBytes,
+                width: raw.width, height: raw.height, depthScale: raw.depthScale,
+                landmarks: diag?.landmarks ?? [], intrinsics: raw.intrinsics, detail: detail,
+                landmarksHeld: face.missed != 0, hostMonotonicNs: raw.hostMonotonicNs, hasPose: hasLivePose,
                 yawDeg: hasLivePose ? (diag?.yawDeg ?? 0) : 0,
                 pitchDeg: hasLivePose ? (diag?.pitchDeg ?? 0) : 0,
                 rollDeg: hasLivePose ? (diag?.rollDeg ?? 0) : 0
@@ -331,7 +330,8 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
         let recordedCount = depthOnly ? 0 : recorder.append(
             frame?.tensor88x88, timestampNs: raw.hostMonotonicNs,
             poseOk: poseOk, is3DWarp: frame?.warpMode == .homography3D, blurOk: blurOk,
-            lipDepthMM: displacement, headPose: lipDepth?.headPose
+            fusion: useZ && detail != nil, lipDepthMM: displacement,
+            mediaPipeZ: relativeZ, headPose: lipDepth?.headPose
         )
         guard let onFrame else { return }
         let fpsSnapshot = fps.tick()
@@ -353,7 +353,7 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
             cameraImage: includePreviewImage ? Self.preview(raw) : nil,
             crop: crop, recordedFrameCount: recordedCount, hostMonotonicNs: raw.hostMonotonicNs,
             poseSummary: Self.formatPoseSummary(frame, blurOk: blurOk, held: held, fps: fpsSnapshot),
-            poseOk: poseOk, videoFPS: fpsSnapshot, lipDepth: lipDepth, blurOk: blurOk
+            poseOk: poseOk, videoFPS: fpsSnapshot, lipDepth: lipDepth, mediaPipeZ: relativeZ, blurOk: blurOk
         ))
     }
 

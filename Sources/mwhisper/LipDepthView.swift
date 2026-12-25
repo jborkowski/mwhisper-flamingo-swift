@@ -41,7 +41,8 @@ struct LipDepthView: View {
     }
 
     private var adapterStatus: String {
-        guard session.config.mode != .asr, session.controller.engine.hasDepthAdapter else { return "Capture only" }
+        guard session.config.mode != .asr,
+              session.controller.engine.hasAdapter(for: session.depthSource) else { return "Capture only" }
         return session.lipDepthMetrics?.isCalibrated == true ? "Adapter ready" : "Calibrate for adapter"
     }
 

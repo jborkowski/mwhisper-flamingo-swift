@@ -20,6 +20,12 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
     var mics: [AudioInputDevice] = []
     var downloading = false
     private(set) var depthCamera: LiveD435Capture?
+    private(set) var mediaPipeZ = false
+    var depthSource: LipDepthSource {
+        mediaPipeZ ? (showLipDepth ? .fusion : .mediaPipeZ) : .d435
+    }
+
+    private var capturingZ = false
     var depthDetail = LipDepthDetail.face {
         didSet {
             if showLipDepth || config.lipDepthEnabled { depthCamera?.lipDepthDetail = depthDetail }
@@ -48,13 +54,21 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
     private init(controller: LiveSessionController) {
         self.controller = controller
         config = controller.config
+        depthCamera = controller.videoSource as? LiveD435Capture
     }
 
-    static func run(controller: LiveSessionController, fineTune: Bool = false) {
+    static func run(
+        controller: LiveSessionController,
+        fineTune: Bool = false,
+        mediaPipeZ: Bool = false,
+        fusion: Bool = false
+    ) {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         let delegate = LiveWindowApp(controller: controller)
-        if fineTune { delegate.wizard = LipDepthWizard(restoreOverlay: false) }
+        delegate.mediaPipeZ = mediaPipeZ
+        if fusion || (fineTune && !mediaPipeZ) { delegate.showLipDepth = true }
+        if fineTune { delegate.wizard = LipDepthWizard(restoreOverlay: fusion) }
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
     }
@@ -77,7 +91,6 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
             refreshMics()
         }
         refreshCameras()
-        if wizard != nil { showLipDepth = true }
         bindCallbacks()
         let window = NSWindow(contentViewController: NSHostingController(rootView: LiveView(session: self)))
         window.isReleasedWhenClosed = false
@@ -124,8 +137,8 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
             if state == .idle, wizard.step == .capture {
                 let stability = wizard.stability
                 let calibrated = stability.calibrated
-                stability.observe(value, tracker: lipDepthTracker)
-                if !calibrated, stability.calibrated {
+                stability.observe(value, tracker: lipDepthTracker, source: depthSource)
+                if showLipDepth, !calibrated, stability.calibrated {
                     lipDepthMetrics = lipDepthTracker.summary
                     depthCamera?.setLipDepthBaseline(lipDepthMetrics?.neutralBaselineMM)
                 }
@@ -166,7 +179,12 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
         }
         controller.onLipDepthRecording = { [weak self] sample in
             DispatchQueue.main.async {
-                guard let self, let calibration = self.captureCalibration else { return }
+                guard let self, sample.source == self.depthSource else { return }
+                if self.capturingZ, sample.source == .mediaPipeZ {
+                    self.depthRecording = sample
+                    return
+                }
+                guard let calibration = self.captureCalibration, calibration.isCalibrated else { return }
                 var recording = sample
                 recording.neutralMM = calibration.neutralBaselineMM
                 recording.baselineSDMM = calibration.calibratedBaselineSDMM
@@ -200,7 +218,12 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
                 status = "Save or discard the previous sample first."
                 return
             }
+            if depthSource == .fusion, lipDepthMetrics?.isCalibrated != true {
+                status = "Calibrate neutral lips before recording both signals."
+                return
+            }
             captureCalibration = showLipDepth ? lipDepthMetrics : nil
+            capturingZ = mediaPipeZ && config.mode != .asr
         }
         controller.toggleRecording()
     }
@@ -210,10 +233,11 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
         switch next {
         case .idle:
             caption = ""
-            status = captureCalibration?.isCalibrated == true && depthRecording == nil
+            status = (capturingZ || captureCalibration?.isCalibrated == true) && depthRecording == nil
                 ? "Incomplete video or missing depth. Check tracking and record again."
                 : "Ready — press Space or Enter to record"
-            if captureCalibration != nil { wizard?.review(depthRecording) }
+            if capturingZ || captureCalibration != nil { wizard?.review(depthRecording) }
+            capturingZ = false
             captureCalibration = nil
         case .recording:
             caption = visualOnly ? "LIVE: reading lips…" : "LIVE: listening…"
@@ -232,6 +256,7 @@ extension LiveWindowApp {
     }
 
     func setMode(_ mode: DecodeMode) {
+        if mode == .asr, mediaPipeZ { setMediaPipeZ(false) }
         if (mode == .vsr) == visualOnly {
             controller.setMode(mode); config = controller.config; report("Mode: \(mode.rawValue)"); return
         }
@@ -245,7 +270,6 @@ extension LiveWindowApp {
 
     func switchModel(to weights: sending ModelWeights, mode: DecodeMode? = nil) {
         let url = weights.url
-        guard url != config.weightsURL else { return }
         controller.switchModel(weights: weights, mode: mode) { [weak self] result in
             let loaded = result.map { engine, time in
                 let text = engine.loadReport.summary(seconds: time)
@@ -327,6 +351,7 @@ extension LiveWindowApp {
 
     func selectCamera(_ camera: VideoInputDevice) {
         guard camera.id != controller.selectedCameraID else { return }
+        if mediaPipeZ { setMediaPipeZ(false) }
         frame = nil
         controller.switchVideoDevice(camera) { [weak self] result in
             DispatchQueue.main.async { [weak self] in
@@ -348,11 +373,19 @@ extension LiveWindowApp {
         refreshMics()
     }
 
+    func setMediaPipeZ(_ enabled: Bool) {
+        do {
+            try controller.setMediaPipeZ(enabled)
+            mediaPipeZ = enabled
+            status = enabled ? "MediaPipe Z enabled" : "Ready — press Space or Enter to record"
+        } catch { report("MediaPipe Z failed · \(error)", error: true) }
+    }
+
     func beginWizard() {
-        guard state == .idle, depthRecording == nil, depthCamera != nil,
+        guard state == .idle, depthRecording == nil, mediaPipeZ || depthCamera != nil,
               config.mode != .asr, config.language == "en" else { return }
         wizard = LipDepthWizard(restoreOverlay: showLipDepth)
-        showLipDepth = true
+        if !mediaPipeZ { showLipDepth = true }
         resetLipDepth()
     }
 
@@ -449,6 +482,12 @@ private struct LiveView: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(session.frame?.metrics(camera: session.cameraName) ?? "Video: waiting for frames…")
+                if session.mediaPipeZ {
+                    let value = session.frame?.mediaPipeZ.map { String(format: "%.2f%%", $0 * 100) } ?? "—"
+                    let ready = session.controller.engine.hasAdapter(for: session.depthSource)
+                    let status = session.showLipDepth ? "Fusion" : (ready ? "Adapter ready" : "Capture only")
+                    Text("MediaPipe Z · \(value) of eye distance · \(status)")
+                }
                 Text("\(mic)  |  Last: \(session.lastDecode)")
                 Text(resources).help("CPU 100% = one core. RAM includes shared MLX. GPU covers the whole Mac.")
             }
@@ -459,14 +498,20 @@ private struct LiveView: View {
             HStack {
                 Text(session.status).lineLimit(1).help(session.status)
                 Spacer()
-                if session.depthCamera != nil {
+                if session.depthCamera != nil || session.mediaPipeZ {
                     Button("Fine-tune…", action: session.beginWizard)
                         .disabled(session.state != .idle || session.depthRecording != nil
                             || session.config.mode == .asr || session.config.language != "en")
                         .help("Collect labeled English VSR or AVSR clips and fine-tune the depth adapter locally.")
+                }
+                Toggle("MediaPipe Z", isOn: Binding(get: { session.mediaPipeZ }, set: session.setMediaPipeZ))
+                    .fixedSize()
+                    .disabled(session.state != .idle || session.depthRecording != nil || session.config.mode == .asr)
+                    .help("Use relative lip depth estimated from the full face.")
+                if session.depthCamera != nil {
                     Toggle("Lip Depth", isOn: $session.showLipDepth)
                         .fixedSize()
-                        .disabled(session.state != .idle)
+                        .disabled(session.state != .idle || session.depthRecording != nil)
                         .help("Measure lip motion and use calibrated depth when a trained adapter is loaded.")
                 }
                 if !session.visualOnly {

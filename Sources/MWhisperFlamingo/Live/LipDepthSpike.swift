@@ -105,6 +105,25 @@ public enum LipDepthSampler {
         abs(millimeters) <= faceToleranceM * 1000 ? millimeters : nil
     }
 
+    static func mediaPipeZ(_ points: [LandmarkPoint], width: Int, height: Int) -> Float? {
+        guard points.count == faceLandmarkCount, width > 0, height > 0 else { return nil }
+        func visible(_ point: LandmarkPoint) -> Bool {
+            (0 ... 1).contains(point.x) && (0 ... 1).contains(point.y) && point.z.isFinite
+        }
+        let left = points[468], right = points[473]
+        guard visible(left), visible(right) else { return nil }
+        // MediaPipe scales Z like X. Express both eye axes in image-width units.
+        let eyeSpan = hypot(left.x - right.x, (left.y - right.y) * Float(height) / Float(width))
+        guard eyeSpan * Float(width) > 8 else { return nil }
+        let cheeks = cheekIndices.map { points[$0] }
+        let lips = outerLipIndices.compactMap { visible(points[$0]) ? points[$0].z : nil }
+        guard visible(cheeks[0]) || visible(cheeks[2]), visible(cheeks[1]) || visible(cheeks[3]),
+              lips.count >= defaultMinValidLipCount,
+              let cheek = median(cheeks.filter(visible).map(\.z)), let lip = median(lips) else { return nil }
+        let ratio = (cheek - lip) / eyeSpan
+        return ratio.isFinite ? ratio : nil
+    }
+
     public static func sampleDepth3x3Meters(
         z16: UnsafePointer<UInt16>?,
         z16StrideBytes: Int,
@@ -344,7 +363,7 @@ public enum LipDepthSampler {
         return labels
     }
 
-    private static func median(_ values: [Float]) -> Float? {
+    static func median(_ values: [Float]) -> Float? {
         guard !values.isEmpty else { return nil }
         let sorted = values.sorted()
         let mid = sorted.count / 2

@@ -3,7 +3,7 @@ import MLX
 
 public enum WhisperTextNormalizer {
     public static func normalize(_ text: String) -> [String] {
-        text.lowercased()
+        text.lowercased().replacingOccurrences(of: "’", with: "'")
             .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'")) }
             .filter { !$0.isEmpty }
@@ -40,18 +40,18 @@ public enum WERCalculator {
 
         let emptyRow = Array(repeating: (cost: 0, s: 0, i: 0, d: 0), count: hyp.count + 1)
         var edits = Array(repeating: emptyRow, count: ref.count + 1)
-        for row in 1...ref.count { edits[row][0] = (row, 0, 0, row) }
-        for column in 1...hyp.count { edits[0][column] = (column, 0, column, 0) }
+        for row in 1 ... ref.count { edits[row][0] = (row, 0, 0, row) }
+        for column in 1 ... hyp.count { edits[0][column] = (column, 0, column, 0) }
 
-        for row in 1...ref.count {
-            for column in 1...hyp.count {
+        for row in 1 ... ref.count {
+            for column in 1 ... hyp.count {
                 if ref[row - 1] == hyp[column - 1] {
                     edits[row][column] = edits[row - 1][column - 1]
                 } else {
                     let sub = edits[row - 1][column - 1]
                     let del = edits[row - 1][column]
                     let ins = edits[row][column - 1]
-                    if sub.cost <= del.cost && sub.cost <= ins.cost {
+                    if sub.cost <= del.cost, sub.cost <= ins.cost {
                         edits[row][column] = (sub.cost + 1, sub.s + 1, sub.i, sub.d)
                     } else if del.cost <= ins.cost {
                         edits[row][column] = (del.cost + 1, del.s, del.i, del.d + 1)

@@ -229,7 +229,7 @@ struct USR2Vocabulary {
     }
 
     func tokens(_ transcript: String) throws -> [Int] {
-        let words = WhisperTextNormalizer.normalize(transcript.replacingOccurrences(of: "’", with: "'"))
+        let words = WhisperTextNormalizer.normalize(transcript)
         guard !words.isEmpty else { throw LipDepthTrainingError("Enter the words spoken in the recording.") }
         // The bundled unit list has no SentencePiece scores. Prefer the longest matching native unit.
         let ids = Dictionary(uniqueKeysWithValues: units.indices.dropFirst(2).map { (units[$0][...], $0) })

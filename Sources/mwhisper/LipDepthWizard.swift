@@ -88,13 +88,9 @@ final class LipDepthWizard {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.directoryURL = session.config.weightsURL.deletingLastPathComponent()
-        panel.message = "Select reviewed \(session.config.mode.rawValue.uppercased()) lip-depth recordings."
+        panel.message = "Select saved samples or full-face videos up to 30 seconds. Videos use MediaPipe Z."
         panel.prompt = "Use Selected Clips"
         guard await panel.beginSheetModal(for: window) == .OK else { return }
-        guard panel.urls.allSatisfy({ $0.pathExtension == "safetensors" }) else {
-            message = "Choose only .safetensors recordings."
-            return
-        }
         let urls = panel.urls
         saving = true
         step = .dataset
@@ -103,15 +99,21 @@ final class LipDepthWizard {
         do {
             let mode = session.config.mode
             clips = try await Task.detached(priority: .userInitiated) {
-                try urls.map { url in
-                    let take = try LipDepthRecording.load(from: url)
+                var selected: [Clip] = []
+                for url in urls {
+                    let take: LipDepthRecording = if url.pathExtension.lowercased() == "safetensors" {
+                        try LipDepthRecording.load(from: url)
+                    } else {
+                        try await LipDepthRecording.importVideo(url, mode: mode)
+                    }
                     guard take.mode == mode, take.language == "en" else {
                         throw CocoaError(.fileReadCorruptFile, userInfo: [
                             NSLocalizedDescriptionKey: "Choose English \(mode.rawValue.uppercased()) clips only."
                         ])
                     }
-                    return Clip(id: url, take: take)
+                    selected.append(Clip(id: url, take: take))
                 }
+                return selected
             }.value
             message = ""
         } catch { message = error.localizedDescription }
@@ -138,19 +140,27 @@ final class LipDepthWizard {
         }
     }
 
-    func install(_ trial: LipDepthTrial, window: NSWindow?) async {
+    func install(_ trial: LipDepthTrial, improved: Bool, window: NSWindow?) async {
         guard let window else { return }
         let alert = NSAlert()
-        alert.messageText = "Install this depth adapter?"
+        alert.messageText = improved ? "Install this depth adapter?" : "No improvement. Install anyway?"
         let replace = FileManager.default.fileExists(atPath: trial.destination.path)
         alert.informativeText = "\(replace ? "Replace" : "Create") \(trial.destination.path)\n"
             + "Reload the model to use it. Your base checkpoint stays unchanged."
-        alert.addButton(withTitle: replace ? "Replace Adapter" : "Install Adapter")
-        alert.addButton(withTitle: "Cancel")
+        let install = alert.addButton(withTitle: replace ? "Replace Adapter" : "Install Adapter")
+        let cancel = alert.addButton(withTitle: "Cancel")
+        if !improved {
+            install.keyEquivalent = ""
+            cancel.keyEquivalent = "\r"
+        }
         guard await alert.beginSheetModal(for: window) == .alertFirstButtonReturn else { return }
         do {
             try trial.weights.write(to: trial.destination, options: .atomic)
-            message = "Adapter saved. Reload the model and calibrate Lip Depth to use it."
+            message = switch trial.source {
+            case .mediaPipeZ: "Reload the model and enable MediaPipe Z."
+            case .d435: "Reload the model and calibrate Lip Depth."
+            case .fusion: "Reload the model, enable both depth toggles and calibrate Lip Depth."
+            }
         } catch { message = error.localizedDescription }
     }
 }
@@ -185,7 +195,8 @@ struct LipDepthWizardView: View {
             case .dataset: dataset
             case .training:
                 ProgressView(wizard.progress).progressViewStyle(.linear)
-                Text("Camera paused. Only the depth adapter is being updated.").foregroundStyle(.secondary)
+                Text("The base model stays frozen. No weights are installed during training.")
+                    .foregroundStyle(.secondary)
             case .results:
                 if let trial = wizard.trial { results(trial) }
             }
@@ -214,7 +225,7 @@ struct LipDepthWizardView: View {
                     Text(String(format: "Noise %.2f mm", noise)).monospacedDigit()
                 }
             }
-            Text(stability.guidance).foregroundStyle(.secondary)
+            Text("\(session.depthSource.label) · \(stability.guidance)").foregroundStyle(.secondary)
         }
         if stability.calibrated {
             Text("Line \(wizard.promptIndex + 1) of \(LipDepthWizard.prompts.count)").font(.caption)
@@ -225,7 +236,7 @@ struct LipDepthWizardView: View {
         }
         HStack {
             if session.state == .idle {
-                Button("Use Saved Clips…") { Task { await wizard.chooseClips(session) } }
+                Button("Import Videos or Samples…") { Task { await wizard.chooseClips(session) } }
                 if stability.calibrated {
                     Button("Recalibrate") {
                         session.resetLipDepth()
@@ -246,8 +257,8 @@ struct LipDepthWizardView: View {
 
     @ViewBuilder private var review: some View {
         if let take = session.depthRecording {
-            let valid = take.depthMM.count { $0 != nil }
-            Text("Review line \(wizard.promptIndex + 1) · \(valid)/\(take.frames.count) frames with depth")
+            let valid = take.depth.validCount
+            Text("Line \(wizard.promptIndex + 1) · \(take.source.label) · \(valid)/\(take.frames.count) valid")
                 .font(.headline)
             Text("Model prediction   \(take.hypothesis.isEmpty ? "—" : take.hypothesis)")
                 .foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
@@ -271,19 +282,26 @@ struct LipDepthWizardView: View {
     private var dataset: some View {
         let takes = wizard.clips.map(\.take)
         let holdout = LipDepthRecording.heldOutPrompts(takes)
-        let ready = Set(takes.map(\.promptWords)).count >= 3
+        let mixed = Set(takes.map(\.source)).count > 1
+        let ready = !mixed && Set(takes.map(\.promptWords)).count >= 3
             && takes.allSatisfy { !$0.promptWords.isEmpty && $0.qualityIssue == nil }
         return VStack(alignment: .leading, spacing: 10) {
             Text("Review \(takes.count) recordings").font(.title2.bold())
-            Text("Use at least three different lines. Correct labels for this run or remove poor takes. "
-                + "Original files stay unchanged.")
+            if mixed {
+                Text("Use the same signals in every clip. Fusion requires paired recordings.")
+            } else if takes.first?.source == .fusion {
+                Text("Compare no adapter, MediaPipe Z, D435 and fusion on the same held-out lines.")
+            } else {
+                Text("Enter at least three different spoken lines. Original files stay unchanged.")
+            }
             ScrollView {
                 VStack(alignment: .leading) {
                     ForEach($wizard.clips) { $clip in
                         HStack {
                             Text(holdout.contains(clip.take.promptWords) ? "Held out" : "Train")
                                 .frame(width: 65, alignment: .leading)
-                            TextField("Spoken words", text: $clip.label)
+                            Text(clip.take.source.label).foregroundStyle(.secondary)
+                            TextField(clip.id.lastPathComponent, text: $clip.label)
                                 .textFieldStyle(.roundedBorder).help(clip.id.lastPathComponent)
                             Button("Remove") { wizard.clips.removeAll { $0.id == clip.id } }
                         }
@@ -303,35 +321,53 @@ struct LipDepthWizardView: View {
         }.disabled(wizard.saving)
     }
 
+    private func score(_ title: String, _ metrics: WERMetrics) -> some View {
+        let matches = metrics.referenceWords - metrics.substitutions - metrics.deletions
+        return VStack(alignment: .leading) {
+            Text(String(format: "%@ %.1f%%", title, metrics.wer * 100)).font(.headline)
+            Text("\(matches)/\(metrics.referenceWords) matched · \(metrics.insertions) extra")
+                .font(.caption).foregroundStyle(.secondary)
+        }.monospacedDigit()
+    }
+
     private func results(_ trial: LipDepthTrial) -> some View {
-        let baseline = trial.wer(\.baseline)
-        let adapted = trial.wer(\.adapted)
+        let conditions = trial.conditions
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Word error rate · \(trial.trainingCount) training clips · \(trial.comparisons.count) held out")
+            Text("\(trial.source.label) WER · \(trial.trainingCount) train · \(trial.references.count) held out")
                 .font(.headline)
-            Text(String(format: "Baseline %.1f%%     Adapter %.1f%%", baseline * 100, adapted * 100))
-                .font(.title2.bold()).monospacedDigit()
+            HStack(spacing: 16) {
+                ForEach(conditions, id: \.label) { condition in
+                    score(condition.label, condition.score)
+                }
+            }
             if let first = trial.loss.first, let last = trial.loss.last {
-                Text(String(format: "Training loss %.3f → %.3f", first, last)).foregroundStyle(.secondary)
+                Text(String(format: "\(trial.candidate.label) loss · first pass %.3f · last pass %.3f", first, last))
+                    .foregroundStyle(.secondary)
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(trial.comparisons.indices, id: \.self) { index in
-                        let row = trial.comparisons[index]
-                        Text("Reference   \(row.reference)\nBaseline     \(row.baseline)\nAdapter      \(row.adapted)")
-                            .textSelection(.enabled)
+                    ForEach(trial.references.indices, id: \.self) { index in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Reference   \(trial.references[index])").bold()
+                            ForEach(conditions, id: \.label) { condition in
+                                Text("\(condition.label)   \(condition.hypotheses[index])")
+                            }
+                        }.textSelection(.enabled)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.frame(height: 100)
             HStack {
-                Text(adapted < baseline ? "Lower error on this split." : "No improvement. Keep the baseline.")
+                Text(trial.improved ? "\(trial.candidate.label) had the lowest error on this split."
+                    : "\(trial.candidate.label) did not beat every control.")
                 Spacer()
                 Button("Change Clips") {
                     wizard.trial = nil
                     wizard.message = ""
                     wizard.step = .dataset
                 }
-                Button("Install Adapter…") { Task { await wizard.install(trial, window: session.window) } }
+                Button("Install \(trial.candidate.label)…") {
+                    Task { await wizard.install(trial, improved: trial.improved, window: session.window) }
+                }
             }
         }
     }

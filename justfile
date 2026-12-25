@@ -234,8 +234,8 @@ register:
 open-settings:
     open "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
 
-# Guide paired lip depth recordings, local adapter training and held-out evaluation
-record-depth mode="vsr": (live "en" mode "--d435" "--fine-tune")
+# Record D435i depth and MediaPipe Z together, then train and evaluate the fusion adapter
+record-depth mode="vsr": (live "en" mode "--d435" "--fusion" "--fine-tune")
 
 # Run live D435i (or webcam fallback) + microphone push-to-talk transcription
 [positional-arguments]

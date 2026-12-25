@@ -36,7 +36,7 @@ struct LipDepthExample {
 
 package extension LipDepthRecording {
     var promptWords: [String] {
-        WhisperTextNormalizer.normalize((transcript ?? "").replacingOccurrences(of: "’", with: "'"))
+        WhisperTextNormalizer.normalize(transcript ?? "")
     }
 
     static func heldOutPrompts(_ clips: [LipDepthRecording]) -> Set<[String]> {
@@ -48,8 +48,9 @@ package extension LipDepthRecording {
         guard frames.count >= 25, USR2Engine.hasChangingFrames(frames) else {
             return "Record at least one second of moving video."
         }
-        guard depthMM.count(where: { $0 != nil }) * 5 >= frames.count * 4 else {
-            return "Less than 80% valid lip depth. Keep your face in view."
+        guard depth.validCount * 5 >= frames.count * 4 else {
+            return source == .fusion ? "Both signals must be valid together on 80% of frames. Retake this line."
+                : "Less than 80% valid lip depth. Keep your face in view."
         }
         if let headPose, headPose.count(where: { $0 != nil }) * 5 < frames.count * 4 {
             return "Head pose was lost. Look straight at the camera."
@@ -62,34 +63,45 @@ package extension LipDepthRecording {
 }
 
 package struct LipDepthTrial: Sendable {
-    package struct Comparison: Sendable {
-        package let reference: String
-        package let baseline: String
-        package let adapted: String
+    package struct Condition: Sendable {
+        package let label: String
+        package let hypotheses: [String]
+        package let score: WERMetrics
     }
 
+    package let source: LipDepthSource
     package let trainingCount: Int
-    package let comparisons: [Comparison]
+    package let references: [String]
+    package let controls: [Condition]
+    package let candidate: Condition
     package let loss: [Float]
     package let destination: URL
     package let weights: Data
 
-    package func wer(_ path: KeyPath<Comparison, String>) -> Double {
-        let scores = comparisons.map { WERCalculator.compute(reference: $0.reference, hypothesis: $0[keyPath: path]) }
-        return Double(scores.reduce(0) { $0 + $1.totalErrors }) / Double(scores.reduce(0) { $0 + $1.referenceWords })
-    }
+    package var conditions: [Condition] { controls + [candidate] }
+    package var improved: Bool { controls.allSatisfy { candidate.score.wer < $0.score.wer } }
 }
 
-struct LipDepthTraining {
+package struct LipDepthTraining {
     let engine: LiveRecognizer
-    let modelURL: URL
+    let config: LiveSessionConfig
     let progress: @Sendable (String) -> Void
     let cancelled: @Sendable () -> Bool
+
+    package init(
+        engine: LiveRecognizer, config: LiveSessionConfig, progress: @escaping @Sendable (String) -> Void,
+        cancelled: @escaping @Sendable () -> Bool = { false }
+    ) {
+        self.engine = engine
+        self.config = config
+        self.progress = progress
+        self.cancelled = cancelled
+    }
 
     private struct Sample {
         let example: LipDepthExample
         let reference: String
-        let depth: [Float?]
+        let depth: LipDepthSignals
     }
 
     private func check(_ message: String) throws {
@@ -107,53 +119,87 @@ struct LipDepthTraining {
         let example: LipDepthExample
         switch engine {
         case let .usr2(model): example = try model.trainingExample(clip)
-        case let .flamingo(model): example = try model.trainingExample(clip)
+        case let .flamingo(model): example = try model.trainingExample(clip, beamSize: config.beamSize)
         case .none: throw RecognitionError.noVideo
         }
-        guard example.features.shape == [1, clip.depthMM.count, 512] else {
+        guard example.features.shape == [1, clip.frames.count, 512] else {
             throw LipDepthTrainingError("Video features and depth have different lengths.")
         }
-        return Sample(example: example, reference: reference, depth: clip.depthMM)
+        return Sample(example: example, reference: reference, depth: clip.depth)
     }
 
-    func run(_ clips: [LipDepthRecording]) throws -> LipDepthTrial {
+    package func run(_ clips: [LipDepthRecording]) throws -> LipDepthTrial {
+        guard let source = clips.first?.source, clips.allSatisfy({ $0.source == source }) else {
+            throw LipDepthTrainingError("Choose clips from one source. Fusion needs both signals in every recording.")
+        }
         guard Set(clips.map(\.promptWords)).count >= 3 else {
             throw LipDepthTrainingError("Choose at least three different spoken lines. Repeated lines stay together.")
         }
         let heldOut = LipDepthRecording.heldOutPrompts(clips)
-        let trainingClips = clips.filter { !heldOut.contains($0.promptWords) }
-        let evaluationClips = clips.filter { heldOut.contains($0.promptWords) }
+        // A file picker and a shell glob can return the same training lines in different orders.
+        let ordered = clips.sorted { $0.promptWords.lexicographicallyPrecedes($1.promptWords) }
+        let trainingClips = ordered.filter { !heldOut.contains($0.promptWords) }
+        let evaluationClips = ordered.filter { heldOut.contains($0.promptWords) }
         let training = try trainingClips.enumerated().map { index, clip in
             try check("Preparing clip \(index + 1) of \(trainingClips.count)")
             return try prepare(clip)
         }
-        let adapter = withRandomState(MLXRandom.RandomState(seed: 0)) { LipDepthAdapter() }
-        let loss = try fit(adapter, on: training)
-        let weights = try adapter.serialized(for: modelURL)
-        let comparisons = try evaluationClips.enumerated().map { index, clip in
-            try check("Evaluating held-out clip \(index + 1) of \(evaluationClips.count)")
+        return try evaluate(source, training: training, heldOut: evaluationClips)
+    }
+
+    private func evaluate(
+        _ source: LipDepthSource, training: [Sample], heldOut evaluationClips: [LipDepthRecording]
+    ) throws -> LipDepthTrial {
+        let modelURL = config.weightsURL
+        let variants: [LipDepthSource] = source == .fusion ? [.mediaPipeZ, .d435, .fusion] : [source]
+        let trained = try variants.map { variant in
+            let adapter = withRandomState(MLXRandom.RandomState(seed: 0)) { LipDepthAdapter(source: variant) }
+            return try (adapter, fit(adapter, on: training))
+        }
+        guard let (candidate, loss) = trained.last else { throw RecognitionError.noVideo }
+        let weights = try candidate.serialized(for: modelURL)
+        var conditions: [(String, LipDepthAdapter?)] = [("No adapter", nil)]
+        if let installed = LipDepthAdapter.load(for: modelURL, source: source) {
+            conditions.append(("Installed", installed))
+        }
+        for (adapter, _) in trained {
+            conditions.append((adapter.source == .fusion ? "Fusion" : adapter.source.label, adapter))
+        }
+        var hypotheses = Array(repeating: [String](), count: conditions.count)
+        var references = [String]()
+        for (index, clip) in evaluationClips.enumerated() {
+            try check("Preparing held-out clip \(index + 1) of \(evaluationClips.count)")
             let sample = try prepare(clip)
             let example = sample.example
-            let baseline = try example.transcribe(example.features)
-            try check("Evaluating adapter on clip \(index + 1) of \(evaluationClips.count)")
-            let adapted = try example.transcribe(adapter(example.features, depthMM: sample.depth))
-            return LipDepthTrial.Comparison(reference: sample.reference, baseline: baseline, adapted: adapted)
+            references.append(sample.reference)
+            for (column, (name, adapter)) in conditions.enumerated() {
+                try check("\(name) · held-out clip \(index + 1) of \(evaluationClips.count)")
+                let features = adapter?(example.features, depth: sample.depth) ?? example.features
+                try hypotheses[column].append(example.transcribe(features))
+            }
         }
+        var scores = zip(conditions, hypotheses).map { condition, predictions in
+            let metrics = zip(references, predictions).map { WERCalculator.compute(reference: $0, hypothesis: $1) }
+            return LipDepthTrial.Condition(label: condition.0, hypotheses: predictions,
+                                           score: WERCalculator.aggregate(metrics))
+        }
+        let trial = scores.removeLast()
         return LipDepthTrial(
-            trainingCount: training.count, comparisons: comparisons, loss: loss,
-            destination: LipDepthAdapter.url(for: modelURL), weights: weights
+            source: source, trainingCount: training.count, references: references,
+            controls: scores, candidate: trial, loss: loss,
+            destination: LipDepthAdapter.url(for: modelURL, source: source), weights: weights
         )
     }
 
     private func fit(_ adapter: LipDepthAdapter, on samples: [Sample]) throws -> [Float] {
         let optimizer = Adam(learningRate: 0.001, biasCorrection: true)
         let gradient = valueAndGrad(model: adapter) { (adapter: LipDepthAdapter, sample: Sample) in
-            [sample.example.loss(adapter(sample.example.features, depthMM: sample.depth))]
+            [sample.example.loss(adapter(sample.example.features, depth: sample.depth))]
         }
         return try (1 ... 3).map { epoch in
             var total: Float = 0
             for (index, sample) in samples.enumerated() {
-                try check("Training locally · pass \(epoch) of 3 · clip \(index + 1) of \(samples.count)")
+                try check("\(adapter.source.label) · pass \(epoch) of 3 · clip \(index + 1) of \(samples.count)")
                 let (loss, gradients) = gradient(adapter, sample)
                 let (clipped, norm) = clipGradNorm(gradients: gradients, maxNorm: 1)
                 optimizer.update(model: adapter, gradients: clipped)
