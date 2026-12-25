@@ -1,9 +1,6 @@
-# mwhisper-flamingo-swift
+# visual-speech-swift
 
-Native Swift + MLX Apple Silicon inference engine and live macOS app (`MWhisperLive.app`) for `mWhisper-Flamingo` audio-visual speech recognition (AVSR), ASR, and USR 2.0 visual-only speech recognition (VSR).
-
-- Auto-detects checkpoint dimensions (`Small`, `Medium`, and `Large-V2`) from tensor shapes — no `--size` flag required.
-- Integrates Intel RealSense D435i RGB-D 3D mouth tracking via [`d435-avsr-spike`](https://github.com/jborkowski/d435-avsr-spike) (`AvsrMouthPipeline`), with automatic fallback to AVFoundation cameras (built-in, external, or Continuity Camera).
+**Visual speech recognition for Apple Silicon Macs, built with Swift and MLX.** Transcribe silent video by reading lip movements, combine video with audio, or use audio alone. The live app and command-line tool run locally.
 
 ![Silent lipreading demo showing the tracked mouth, the 88×88 grayscale crop, and USR 2.0 Huge predictions alongside reference transcripts](docs/silent-lipreading.webp)
 
@@ -11,25 +8,63 @@ Native Swift + MLX Apple Silicon inference engine and live macOS app (`MWhisperL
 
 *Demo adapted from [RAVDESS](https://doi.org/10.5281/zenodo.1188976) by Steven R. Livingstone and Frank A. Russo via [Hugging Face](https://huggingface.co/datasets/mteb/RAVDESS_AV), with mouth tracking and captions added. Demo license [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).*
 
+## Recognition modes
+
+| Mode | Input | Model | Live command |
+| --- | --- | --- | --- |
+| Visual speech recognition (VSR) | Video only, microphone off | USR 2.0 Base+ or Huge, English | `just live en vsr` |
+| Audio-visual speech recognition (AVSR) | Video and audio | mWhisper-Flamingo | `just live en avsr` |
+| Automatic speech recognition (ASR) | Audio only | mWhisper-Flamingo | `just live en asr` |
+
+For live lipreading, use a built-in webcam, an external camera or an iPhone via Continuity Camera. An Intel RealSense D435i adds stereo depth through [AvsrMouthPipeline](https://github.com/jborkowski/d435-avsr-spike). The [depth wizard](#fine-tune-the-lip-depth-adapter-locally) compares measured lip motion with relative depth estimated from video.
+
 ## Requirements
 
 - macOS 14+ on Apple Silicon (`arm64`)
 - Xcode 27 and [uv](https://docs.astral.sh/uv/) for the build and checkpoint conversion
-- D435i tracking requires macOS 27+ and Apple Neural Engine
+- D435i tracking, MediaPipe Z and full-face video import require macOS 27+ and Apple Neural Engine
 - [`just`](https://github.com/casey/just)
 - Optional: Intel RealSense D435i (`sudo` is used only for the D435i USB capture helper)
 
-## Build, Permissions & Tests
+## Start with silent lipreading
 
 ```bash
-just build      # Build Release binary, compile ANE models, sign MWhisperLive.app
-just register   # Register MWhisperLive.app and prompt for Camera & Microphone access
-just test       # Build and run the XCTest suite
+just build
+just download usr2 models
+just live en vsr
+```
+
+The app opens with **USR 2.0 Base+** and the microphone off. Face the camera and check the mouth preview. Press **Space** to start, say a short sentence, then press **Space** again to see the transcript.
+
+For audio-visual or audio-only recognition, download a compatible checkpoint with `just download small models` and choose a mode from the table. Running `just live` without arguments defaults to AVSR.
+
+Use `just register` to request camera and microphone permissions and `just test` to run the test suite.
+
+**Existing integrations.** The Swift package is now `visual-speech-swift`. You can keep using `import MWhisperFlamingo`, the `mwhisper` executable and the same model directories.
+
+### USR 2.0 models and offline video
+
+Choose **USR 2.0 Huge** from the model picker to try the larger model. Both models are available under **Model → Download Model**. To launch Huge directly, run
+
+```bash
+just download usr2-huge models
+just live en vsr models/usr2-huge-fp16.safetensors
+```
+
+Both sizes use the [fine-tuned high-resource checkpoints](https://github.com/ahaliassos/usr2#pretrained-models) and the same English vocabulary. The bundled Python converter keeps the visual encoder and attention decoder. MLX runs greedy decoding (beam 1, CTC weight 0). A recording can be up to 30 seconds.
+
+If Google Drive limits downloads, put the original [Base+](https://drive.google.com/file/d/18vmJjdem5XPOA8bmizybIW5sLJuHMdRR/view) or [Huge](https://drive.google.com/file/d/1LzFOTYu45zCLOHGVLQt7pMGjw6jmmo9Y/view) file in `models/` with its original filename. Rerun the corresponding download command to convert it locally.
+
+For a full-face video up to 30 seconds, use `replay` to track and crop the mouth. For an existing 25 fps mouth crop (96×96 or 88×88), use `decode`. Neither command needs an audio track.
+
+```bash
+./build/Release/mwhisper replay face.mov --mode vsr
+./build/Release/mwhisper decode --mode vsr --video mouth.mp4 --models-dir models
 ```
 
 ## Model Paths & Conversion
 
-The app looks for `.safetensors` weights in this order.
+The app detects mWhisper-Flamingo checkpoint dimensions from tensor shapes. It looks for `.safetensors` weights in this order.
 
 1. `--models-dir <dir>` (CLI flag; supports `~`)
 2. `MWHISPER_MODELS_DIR` environment variable (supports `~` and `:`-separated directories)
@@ -45,6 +80,7 @@ Downloads resume from `.dl_parts/` and convert automatically to FP16 `.safetenso
 
 ```bash
 just download                                    # List available models and install status
+just download usr2 models                        # USR 2.0 Base+ for silent English lipreading
 just download small                              # Download & convert small (651M multilingual)
 just download medium ~/mwhisper-models           # Download & convert medium into ~/mwhisper-models
 just download large-v2 --remove-pt               # Download & convert large-v2 (English), drop source .pt
@@ -69,35 +105,9 @@ Convert a single checkpoint:
 just convert ~/mwhisper-models/whisper-flamingo_multi-all_small.pt ~/mwhisper-models/mwhisper-flamingo-small-fp16.safetensors
 ```
 
-## Silent English lipreading with USR 2.0
-
-```bash
-just download usr2 models
-just live en vsr
-```
-
-Choose **vsr** from the mode dropdown. The app loads **USR 2.0 Base+** first and turns the microphone off. Press Space to start and stop. Switching to **avsr** or **asr** restores Flamingo and its previous language. The app remembers the last model used for each family while the window is open. Live transcription starts on MLX and uses each Neural Engine encoder as soon as it finishes loading in the background.
-
-Choose **USR 2.0 Huge** from the model picker to try the larger model. Both models are available under **Model → Download Model**. To launch Huge directly, run
-
-```bash
-just download usr2-huge models
-just live en vsr models/usr2-huge-fp16.safetensors
-```
-
-Both sizes use the [fine-tuned high-resource checkpoints](https://github.com/ahaliassos/usr2#pretrained-models) and the same English vocabulary. The bundled Python converter keeps the visual encoder and attention decoder. MLX runs greedy decoding (beam 1, CTC weight 0). The D435i uses the existing ANE tracker. A recording can be up to 30 seconds.
-
-If Google Drive limits downloads, put the original [Base+](https://drive.google.com/file/d/18vmJjdem5XPOA8bmizybIW5sLJuHMdRR/view) or [Huge](https://drive.google.com/file/d/1LzFOTYu45zCLOHGVLQt7pMGjw6jmmo9Y/view) file in `models/` with its original filename. Rerun the corresponding download command to convert it locally.
-
-For offline VSR, provide a 25 fps mouth crop (96×96 or 88×88). No audio track is needed.
-
-```bash
-./build/Release/mwhisper decode --mode vsr --video mouth.mp4 --models-dir models
-```
-
 ## Running Live
 
-Run `just live` **without** `sudo` (macOS blocks Microphone access for `root`; `just live` authenticates `sudo` only for the D435i USB capture helper):
+Run `just live` as your normal user. Only the D435i USB helper uses `sudo`. You can switch models and modes while idle. The app remembers the last model used for each family and starts on MLX while Neural Engine encoders load.
 
 ```bash
 just live                                        # Auto-picks model and D435i (or system camera fallback)
@@ -172,5 +182,5 @@ just run                                         # Decode demo clip (checks ./mo
 just eval manifest.json ~/mwhisper-models/mwhisper-flamingo-small-fp16.safetensors en 5
 ```
 
-- **Recognition modes** — Flamingo handles ASR and AVSR. USR 2.0 handles English VSR. A 0 dB SNR test still includes speech audio.
+- **Noise evaluation** — A 0 dB SNR test still includes speech audio.
 - **D435i capture** — The privileged helper aligns RGB and depth and publishes the latest frame through a private, memory-mapped ring file. Pass the same path to `d435-stream --ring` and `live --d435-ring`. The app unlinks the file after opening it and runs depth gating, face tracking and 25 fps mouth cropping through `AvsrMouthPipeline`.

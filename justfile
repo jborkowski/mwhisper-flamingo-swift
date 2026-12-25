@@ -113,7 +113,7 @@ convert input="models/whisper-flamingo_multi-all_small.pt" output="models/mwhisp
     ./build/Release/mwhisper convert --input "{{input}}" --output "{{output}}" --fp16
     @if command -v uv >/dev/null 2>&1 && [[ -f scripts/compile_ane.py ]]; then uv run --script scripts/compile_ane.py "{{output}}"; fi
 
-# List or download and convert mWhisper-Flamingo models (e.g. just download small [~/mwhisper-models])
+# List, download and convert USR 2.0 and mWhisper-Flamingo models
 [positional-arguments]
 download model="list" dir="" *args:
     #!/usr/bin/env bash
@@ -406,6 +406,6 @@ live *args:
 test:
     #!/usr/bin/env bash
     set -euo pipefail
-    xcodebuild -scheme mwhisper-flamingo-swift-Package -destination 'platform=OS X' -derivedDataPath .build/xcode build-for-testing
+    xcodebuild -scheme visual-speech-swift-Package -destination 'platform=OS X' -derivedDataPath .build/xcode build-for-testing
     DYLD_FRAMEWORK_PATH="$(pwd)/.build/xcode/Build/Products/Debug:$(pwd)/.build/xcode/Build/Products/Debug/PackageFrameworks" \
       xcrun xctest .build/xcode/Build/Products/Debug/MWhisperFlamingoTests.xctest

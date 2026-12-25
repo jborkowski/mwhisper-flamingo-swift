@@ -3,7 +3,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "mwhisper-flamingo-swift",
+    name: "visual-speech-swift",
     platforms: [
         .macOS(.v14)
     ],
