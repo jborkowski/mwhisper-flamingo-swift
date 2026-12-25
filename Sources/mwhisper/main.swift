@@ -7,6 +7,8 @@ private func usage() -> Never {
         Usage:
           mwhisper convert --input <ckpt.pt> --output <model.safetensors> [--fp16] [--manifest <path.json>]
           mwhisper decode --weights <model.safetensors> --audio <clip_16k.wav> [--video <mouth_96x96.mp4>] --lang <en|pl|...> --mode <avsr|asr> [--verify-visual]
+          mwhisper live [--weights <model.safetensors>] [--lang <en|pl|...>] [--mode <avsr|asr>] [--camera <substring>] [--headless]
+          mwhisper permissions [--open-settings] [--always-open-settings]
         \n
         """,
         stderr
@@ -45,10 +47,18 @@ private func formatStats(_ s: TensorStats) -> String {
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
-guard let subcommand = arguments.first else {
+let subcommand: String
+let restArgs: [String]
+if let first = arguments.first {
+    subcommand = first
+    restArgs = Array(arguments.dropFirst())
+} else if Bundle.main.bundlePath.hasSuffix(".app") {
+    subcommand = "live"
+    restArgs = []
+} else {
     usage()
 }
-let (flags, options) = parseArgs(Array(arguments.dropFirst()))
+let (flags, options) = parseArgs(restArgs)
 
 do {
     switch subcommand {
@@ -132,6 +142,12 @@ do {
                 print(String(format: "  real_vs_zero_video_logits: max_abs_diff=%.6f mean_abs_diff=%.6f", maxD, meanD))
             }
         }
+
+    case "live":
+        try LiveCLI.run(flags: flags, options: options)
+
+    case "permissions":
+        LivePermissions.runPermissionsHelper(flags: flags)
 
     default:
         usage()
