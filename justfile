@@ -71,7 +71,7 @@ build:
     fi
     if [[ -n "$face_task" ]]; then
       uv run --script scripts/compile_ane.py "$face_task" models
-      cp -R models/face_landmarker_ane.task "$app/Contents/Resources/"
+      cp -R models/face_landmarker_ane.task models/face_blendshapes.aimodel "$app/Contents/Resources/"
     fi
     cp scripts/compile_ane.py "$app/Contents/Resources/compile_ane.py"
 
@@ -234,8 +234,12 @@ register:
 open-settings:
     open "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
 
+# Guide paired lip depth recordings, local adapter training and held-out evaluation
+record-depth mode="vsr": (live "en" mode "--d435" "--fine-tune")
+
 # Run live D435i (or webcam fallback) + microphone push-to-talk transcription
-live lang="en" mode="avsr" weights="" *args:
+[positional-arguments]
+live *args:
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
@@ -249,11 +253,27 @@ live lang="en" mode="avsr" weights="" *args:
         sudo -v || true
       fi
     }
-    extra=({{args}})
+    lang="en"
+    mode="avsr"
+    weights=""
+    if [[ $# -gt 0 && "$1" != -* ]]; then
+      lang="$1"; shift
+      if [[ $# -gt 0 && "$1" != -* ]]; then
+        mode="$1"; shift
+        if [[ $# -gt 0 && "$1" != -* ]]; then
+          weights="$1"; shift
+        fi
+      fi
+    fi
+    extra=("$@")
     headless=0
+    help_only=0
     skip_d435=0
     expect_camera=0
+    expect_mode=0
     has_models_dir_flag=0
+    has_lang_flag=0
+    has_mode_flag=0
     for a in "${extra[@]+"${extra[@]}"}"; do
       if [[ "$expect_camera" -eq 1 ]]; then
         lc="$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')"
@@ -263,12 +283,32 @@ live lang="en" mode="avsr" weights="" *args:
         expect_camera=0
         continue
       fi
-      if [[ "$a" == "--headless" ]]; then
+      if [[ "$expect_mode" -eq 1 ]]; then
+        mode="$a"
+        expect_mode=0
+        continue
+      fi
+      if [[ "$a" == "-h" || "$a" == "--help" ]]; then
+        help_only=1
+      elif [[ "$a" == "--headless" ]]; then
         headless=1
       elif [[ "$a" == "--camera" ]]; then
         expect_camera=1
-      elif [[ "$a" == "--models-dir" ]]; then
+      elif [[ "$a" == --camera=* ]]; then
+        lc="$(printf '%s' "${a#--camera=}" | tr '[:upper:]' '[:lower:]')"
+        if [[ "$lc" != *d435* && "$lc" != *realsense* ]]; then
+          skip_d435=1
+        fi
+      elif [[ "$a" == "--models-dir" || "$a" == --models-dir=* ]]; then
         has_models_dir_flag=1
+      elif [[ "$a" == "--lang" || "$a" == --lang=* ]]; then
+        has_lang_flag=1
+      elif [[ "$a" == "--mode" ]]; then
+        has_mode_flag=1
+        expect_mode=1
+      elif [[ "$a" == --mode=* ]]; then
+        has_mode_flag=1
+        mode="${a#--mode=}"
       fi
     done
 
@@ -277,8 +317,11 @@ live lang="en" mode="avsr" weights="" *args:
       just build
     fi
 
+    if [[ "$help_only" -eq 1 ]]; then
+      exec ./build/Release/mwhisper live --help
+    fi
+
     model_args=()
-    weights="{{weights}}"
     if [[ -n "$weights" ]]; then
       weights="${weights/#\~\//$HOME/}"; weights="${weights/#\~/$HOME}"
       if [[ "$weights" != /* ]]; then
@@ -295,12 +338,18 @@ live lang="en" mode="avsr" weights="" *args:
         model_args+=(--models-dir "$models_dir")
       fi
     fi
+    if [[ "$has_lang_flag" -eq 0 ]]; then
+      model_args+=(--lang "$lang")
+    fi
+    if [[ "$has_mode_flag" -eq 0 ]]; then
+      model_args+=(--mode "$mode")
+    fi
 
     if [[ "$headless" -eq 1 ]]; then
-      if [[ "{{mode}}" != "asr" && "$skip_d435" -eq 0 ]] && has_realsense; then
+      if [[ "$mode" != "asr" && "$skip_d435" -eq 0 ]] && has_realsense; then
         authenticate_sudo_for_realsense
       fi
-      exec ./build/Release/mwhisper live "${model_args[@]+"${model_args[@]}"}" --lang "{{lang}}" --mode "{{mode}}" "${extra[@]+"${extra[@]}"}"
+      exec ./build/Release/mwhisper live "${model_args[@]+"${model_args[@]}"}" "${extra[@]+"${extra[@]}"}"
     fi
 
     tmp_dir="$(mktemp -d /tmp/mw435.XXXXXX)"
@@ -350,7 +399,7 @@ live lang="en" mode="avsr" weights="" *args:
 
     tail -n +1 -f "$tmp_log" &
     tail_pid=$!
-    open -n -W --stdout "$tmp_log" --stderr "$tmp_log" "$app" --args live "${model_args[@]+"${model_args[@]}"}" --lang "{{lang}}" --mode "{{mode}}" "${d435_args[@]+"${d435_args[@]}"}" "${extra[@]+"${extra[@]}"}"
+    open -n -W --stdout "$tmp_log" --stderr "$tmp_log" "$app" --args live "${model_args[@]+"${model_args[@]}"}" "${d435_args[@]+"${d435_args[@]}"}" "${extra[@]+"${extra[@]}"}"
     sleep 0.2
 
 # Run unit and preflight verification tests with Metal support

@@ -10,6 +10,7 @@ public enum USR2Variant: String, CaseIterable, Sendable {
     public var filename: String {
         self == .basePlus ? "usr2-baseplus-fp16.safetensors" : "usr2-huge-fp16.safetensors"
     }
+
     var width: Int { self == .basePlus ? 768 : 1280 }
     var heads: Int { self == .basePlus ? 12 : 16 }
     var encoderLayers: Int { self == .basePlus ? 12 : 32 }
@@ -67,7 +68,7 @@ final class RelativeAttention: Module {
         )
         // Row i needs columns T-1-i through 2T-2-i of the relative scores.
         return paddedScores.reshaped(scores.dim(0), scores.dim(1), 2 * count, count)[0..., 0..., 1..., 0...]
-            .reshaped(scores.shape)[0..., 0..., 0..., 0..<count]
+            .reshaped(scores.shape)[0..., 0..., 0..., 0 ..< count]
     }
 
     func callAsFunction(_ input: MLXArray, positions: MLXArray) -> MLXArray {
@@ -116,17 +117,18 @@ private final class VisualEncoder: Module {
     init(_ size: USR2Variant) {
         width = size.width
         _valueProjection.wrappedValue = Linear(512, width)
-        encoders = (0..<size.encoderLayers).map { _ in EncoderBlock(size) }
+        encoders = (0 ..< size.encoderLayers).map { _ in EncoderBlock(size) }
         _outputNorm.wrappedValue = LayerNorm(dimensions: width, eps: 1e-12)
     }
 
-    func callAsFunction(_ video: MLXArray) -> MLXArray {
-        encodeFromFrontend(frontend(video.asType(valueProjection.weight.dtype)))
+    func extractFeatures(_ video: MLXArray) -> MLXArray {
+        frontend(video.asType(valueProjection.weight.dtype))
     }
 
     func encodeFromFrontend(_ frontendFeatures: MLXArray) -> MLXArray {
         let count = frontendFeatures.dim(1)
-        let features = valueProjection(frontendFeatures.asType(valueProjection.weight.dtype)) * Float(width).squareRoot()
+        let projected = valueProjection(frontendFeatures.asType(valueProjection.weight.dtype))
+        let features = projected * Float(width).squareRoot()
         let offsets = Float(count - 1) - arange(2 * count - 1, dtype: .float32)
         let relative = positions(offsets, width: width).asType(features.dtype)
         return outputNorm(encoders.reduce(features) { $1($0, relative) })
@@ -167,9 +169,26 @@ private final class VisualDecoder: Module {
     init(_ size: USR2Variant) {
         width = size.width
         embed = [Embedding(embeddingCount: 1049, dimensions: width)]
-        decoders = (0..<size.decoderLayers).map { _ in DecoderBlock(size) }
+        decoders = (0 ..< size.decoderLayers).map { _ in DecoderBlock(size) }
         _outputNorm.wrappedValue = LayerNorm(dimensions: width, eps: 1e-12)
         _classifier.wrappedValue = Linear(width, 1049)
+    }
+
+    private func logits(
+        _ tokens: MLXArray, memory: MLXArray, positional: MLXArray, cache: inout [DecoderBlockCache]
+    ) -> MLXArray {
+        var hidden = embed[0](tokens) * Float(width).squareRoot() + positional
+        for (index, block) in decoders.enumerated() {
+            hidden = block(hidden, memory, &cache[index])
+        }
+        return classifier(outputNorm(hidden))
+    }
+
+    func loss(_ memory: MLXArray, labels: LipDepthLabels) -> MLXArray {
+        let count = labels.input.dim(1)
+        let positional = positions(arange(count, dtype: .float32), width: width).asType(memory.dtype)
+        var cache = Array(repeating: DecoderBlockCache(), count: decoders.count)
+        return labels.loss(logits(labels.input, memory: memory, positional: positional, cache: &cache))
     }
 
     func decode(_ memory: MLXArray, shouldCancel: (() -> Bool)?) throws -> [Int] {
@@ -178,14 +197,12 @@ private final class VisualDecoder: Module {
         var cache = Array(repeating: DecoderBlockCache(), count: decoders.count)
         var token = USR2Vocabulary.end
         var tokens = [Int]()
-        for step in 0..<limit {
+        for step in 0 ..< limit {
             if shouldCancel?() == true { throw CancellationError() }
-            var hidden = embed[0](MLXArray([Int32(token)]).reshaped(1, 1)) * Float(width).squareRoot()
-            hidden += positional[0..., step..<(step + 1), 0...]
-            for (index, block) in decoders.enumerated() {
-                hidden = block(hidden, memory, &cache[index])
-            }
-            token = argMax(classifier(outputNorm(hidden))).item(Int.self)
+            let input = MLXArray([Int32(token)]).reshaped(1, 1)
+            let position = positional[0..., step ..< (step + 1), 0...]
+            let scores = logits(input, memory: memory, positional: position, cache: &cache)
+            token = argMax(scores).item(Int.self)
             if token == USR2Vocabulary.end { break }
             tokens.append(token)
         }
@@ -210,6 +227,28 @@ struct USR2Vocabulary {
         tokens.prefix { $0 != Self.end }.map { units[$0] }.joined()
             .replacingOccurrences(of: "▁", with: " ").trimmingCharacters(in: .whitespaces)
     }
+
+    func tokens(_ transcript: String) throws -> [Int] {
+        let words = WhisperTextNormalizer.normalize(transcript.replacingOccurrences(of: "’", with: "'"))
+        guard !words.isEmpty else { throw LipDepthTrainingError("Enter the words spoken in the recording.") }
+        // The bundled unit list has no SentencePiece scores. Prefer the longest matching native unit.
+        let ids = Dictionary(uniqueKeysWithValues: units.indices.dropFirst(2).map { (units[$0][...], $0) })
+        let maxLength = units.map(\.count).max() ?? 0
+        var tokens = [Int]()
+        for word in words {
+            var remaining = ("▁" + word.uppercased())[...]
+            while !remaining.isEmpty {
+                var piece = remaining.prefix(maxLength)
+                while !piece.isEmpty, ids[piece] == nil { piece.removeLast() }
+                guard let id = ids[piece] else {
+                    throw LipDepthTrainingError("USR 2.0 cannot encode “\(word)” in the reference.")
+                }
+                tokens.append(id)
+                remaining = remaining.dropFirst(piece.count)
+            }
+        }
+        return tokens
+    }
 }
 
 final class USR2Model: Module {
@@ -221,10 +260,14 @@ final class USR2Model: Module {
         decoder = VisualDecoder(size)
     }
 
-    func encode(_ video: MLXArray) -> MLXArray { encoder(video) }
+    func extractFeatures(_ video: MLXArray) -> MLXArray { encoder.extractFeatures(video) }
 
     func encodeFromFrontend(_ frontendFeatures: MLXArray) -> MLXArray {
         encoder.encodeFromFrontend(frontendFeatures)
+    }
+
+    func loss(_ frontendFeatures: MLXArray, labels: LipDepthLabels) -> MLXArray {
+        decoder.loss(encodeFromFrontend(frontendFeatures), labels: labels)
     }
 
     func decode(_ memory: MLXArray, shouldCancel: (() -> Bool)?) throws -> [Int] {

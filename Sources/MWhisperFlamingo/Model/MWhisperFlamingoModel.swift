@@ -17,7 +17,7 @@ public final class MWhisperFlamingoModel: Module {
     }
 
     func encodeVideo(_ video: MLXArray) -> MLXArray {
-        encoder.forwardVideo(video)
+        encodeVideoFromResNet(encoder.extractVideoFeatures(video))
     }
 
     func encodeVideoFromResNet(_ resnetFeatures: MLXArray) -> MLXArray {

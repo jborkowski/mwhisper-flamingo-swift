@@ -9,10 +9,10 @@ public enum RecognitionError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .requiresUSR: return "VSR requires USR 2.0 weights. Run just download usr2."
-        case .englishOnly: return "USR 2.0 supports English only."
-        case .noVideo: return "No usable mouth video. Check for missing or frozen frames."
-        case .tooLong: return "USR 2.0 accepts up to 30 seconds of video per utterance."
+        case .requiresUSR: "VSR requires USR 2.0 weights. Run just download usr2."
+        case .englishOnly: "USR 2.0 supports English only."
+        case .noVideo: "No usable mouth video. Check for missing or frozen frames."
+        case .tooLong: "USR 2.0 accepts up to 30 seconds of video per utterance."
         }
     }
 }
@@ -21,6 +21,7 @@ public final class USR2Engine {
     public let variant: USR2Variant
     public let loadReport: WeightLoadReport
     private let encoders: ANEEncoders
+    let depthAdapter: LipDepthAdapter?
     public var aneResEncoder: ANEResEncoder? { encoders.visual }
     private let model: USR2Model
     private let vocabulary: USR2Vocabulary
@@ -41,11 +42,13 @@ public final class USR2Engine {
         model = USR2Model(variant)
         vocabulary = try USR2Vocabulary()
         loadReport = try WeightLoader.applyWeights(weights.load().arrays, into: model)
+        depthAdapter = LipDepthAdapter.load(for: weights.url)
         encoders = ANEEncoders(for: weights.url, visualOnly: true, live: live)
     }
 
     public func decode(videoURL: URL) throws -> DecodeResult {
-        try decode(frames88x88: VideoPreprocessor.loadFrames(url: videoURL, targetFrameCount: LiveCameraCapture.maxFrames + 1))
+        let frames = try VideoPreprocessor.loadFrames(url: videoURL, targetFrameCount: LiveCameraCapture.maxFrames + 1)
+        return try decode(frames88x88: frames)
     }
 
     static func hasChangingFrames(_ frames: [[Float]]) -> Bool {
@@ -53,26 +56,52 @@ public final class USR2Engine {
         return frames.dropFirst().contains { $0 != first }
     }
 
+    private func extractFeatures(
+        _ frames: [[Float]],
+        cache: LiveANEResEncoderCache? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil
+    ) throws -> MLXArray {
+        guard frames.count <= LiveCameraCapture.maxFrames else { throw RecognitionError.tooLong }
+        if shouldCancel?() == true { throw CancellationError() }
+        guard Self.hasChangingFrames(frames) else { throw RecognitionError.noVideo }
+        if let aneResEncoder {
+            return try aneResEncoder.encodeSequence(frames88x88: frames, cache: cache, shouldCancel: shouldCancel)
+        }
+        guard let video = VideoPreprocessor.makeVideoTensor(fromNormalizedFrames88x88: frames) else {
+            throw RecognitionError.noVideo
+        }
+        return model.extractFeatures(video)
+    }
+
+    func trainingExample(_ clip: LipDepthRecording) throws -> LipDepthExample {
+        guard clip.language == "en" else { throw RecognitionError.englishOnly }
+        let tokens = try vocabulary.tokens(clip.transcript ?? "")
+        guard tokens.count < clip.frames.count else {
+            throw LipDepthTrainingError("The reference is too long for the recorded video.")
+        }
+        let end = USR2Vocabulary.end
+        let labels = LipDepthLabels(prompt: [end], tokens: tokens, end: end)
+        let features = try extractFeatures(clip.frames)
+        eval(features)
+        return LipDepthExample(
+            features: features,
+            loss: { [model] in model.loss($0, labels: labels) },
+            transcribe: { [model, vocabulary] in
+                try vocabulary.text(model.decode(model.encodeFromFrontend($0), shouldCancel: nil))
+            }
+        )
+    }
+
     public func decode(
         frames88x88: [[Float]],
+        lipDepthMM: [Float?]? = nil,
         cache: LiveANEResEncoderCache? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> DecodeResult {
-        guard !frames88x88.isEmpty else { throw RecognitionError.noVideo }
-        let count = frames88x88.count
-        guard count <= LiveCameraCapture.maxFrames else { throw RecognitionError.tooLong }
-        if shouldCancel?() == true { throw CancellationError() }
-        guard Self.hasChangingFrames(frames88x88) else { throw RecognitionError.noVideo }
         let start = CFAbsoluteTimeGetCurrent()
-        let memory: MLXArray
-        if let aneResEncoder {
-            let frontend = try aneResEncoder.encodeSequence(frames88x88: frames88x88, cache: cache, shouldCancel: shouldCancel)
-            memory = model.encodeFromFrontend(frontend)
-        } else if let video = VideoPreprocessor.makeVideoTensor(fromNormalizedFrames88x88: frames88x88) {
-            memory = model.encode(video)
-        } else {
-            throw RecognitionError.noVideo
-        }
+        let count = frames88x88.count
+        let frontend = try extractFeatures(frames88x88, cache: cache, shouldCancel: shouldCancel)
+        let memory = model.encodeFromFrontend(depthAdapter?(frontend, depthMM: lipDepthMM) ?? frontend)
         eval(memory)
         let encoded = CFAbsoluteTimeGetCurrent()
         let tokens = try model.decode(memory, shouldCancel: shouldCancel)
@@ -92,82 +121,106 @@ public final class USR2Engine {
 public enum LiveRecognizer {
     case flamingo(MWhisperFlamingoEngine)
     case usr2(USR2Engine)
+    case none
 
     public init(weightsURL: URL) throws {
         try self.init(weights: ModelWeights(weightsURL))
     }
 
-    package init(weights: ModelWeights) throws {
+    package init(weights: ModelWeights, live: Bool = true) throws {
         if try weights.usr2Variant() != nil {
-            self = .usr2(try USR2Engine(weights: weights, live: true))
+            self = try .usr2(USR2Engine(weights: weights, live: live))
         } else {
-            self = .flamingo(try MWhisperFlamingoEngine(weights: weights, live: true))
+            self = try .flamingo(MWhisperFlamingoEngine(weights: weights, live: live))
         }
     }
 
     public var visualOnly: Bool {
-        if case .usr2 = self { return true }
-        return false
+        switch self {
+        case .flamingo: false
+        case .usr2, .none: true
+        }
+    }
+
+    package var hasDepthAdapter: Bool {
+        switch self {
+        case let .flamingo(engine): engine.depthAdapter != nil
+        case let .usr2(engine): engine.depthAdapter != nil
+        case .none: false
+        }
     }
 
     public var aneResEncoder: ANEResEncoder? {
         switch self {
-        case .flamingo(let engine): return engine.aneResEncoder
-        case .usr2(let engine): return engine.aneResEncoder
+        case let .flamingo(engine): engine.aneResEncoder
+        case let .usr2(engine): engine.aneResEncoder
+        case .none: nil
         }
     }
 
     public var acceleratorSummary: String {
         switch self {
-        case .flamingo(let engine):
+        case let .flamingo(engine):
             let res = engine.aneResEncoder != nil ? "ResEncoder=ANE" : "ResEncoder=MLX"
             let aud = engine.aneAudioEncoder.map { "AudioEncoder=ANE(\($0.bucketSizes))" } ?? "AudioEncoder=MLX"
             return "\(res), \(aud), Transformers/Decoder=MLX"
-        case .usr2(let engine):
+        case let .usr2(engine):
             let res = engine.aneResEncoder != nil ? "ResEncoder=ANE" : "ResEncoder=MLX"
             return "\(res), RelAttn/Decoder=MLX"
+        case .none:
+            return "Inference disabled (--lip-depth)"
         }
     }
 
     public var name: String {
         switch self {
-        case .flamingo(let engine): return engine.model.config.presetName
-        case .usr2(let engine): return engine.variant.name
+        case let .flamingo(engine): engine.model.config.presetName
+        case let .usr2(engine): engine.variant.name
+        case .none: "Lip Depth Spike"
         }
     }
 
     public var summary: String {
-        if case .flamingo(let engine) = self { return engine.model.config.summary }
-        return name + " (English VSR, greedy)"
+        switch self {
+        case let .flamingo(engine): engine.model.config.summary
+        case .usr2: name + " (English VSR, greedy)"
+        case .none: "D435i lip-depth spike (inference disabled)"
+        }
     }
 
     public var loadReport: WeightLoadReport {
         switch self {
-        case .flamingo(let engine): return engine.loadReport
-        case .usr2(let engine): return engine.loadReport
+        case let .flamingo(engine): engine.loadReport
+        case let .usr2(engine): engine.loadReport
+        case .none: WeightLoadReport(tensorCount: 0, totalParams: 0, dtypeCounts: [:])
         }
     }
 
-    func decode(
+    package func decode(
         audio: [Float],
         video: [[Float]],
+        lipDepthMM: [Float?]? = nil,
         options: DecodeOptions,
         aneResCache: LiveANEResEncoderCache? = nil
     ) throws -> DecodeResult {
         switch self {
-        case .flamingo(let engine):
-            return try engine.decode(
+        case let .flamingo(engine):
+            try engine.decode(
                 audioSamples16k: audio,
                 normalizedVideoFrames88x88: video,
+                lipDepthMM: lipDepthMM,
                 options: options,
                 aneResCache: aneResCache
             )
-        case .usr2(let engine):
-            return try engine.decode(
+        case let .usr2(engine):
+            try engine.decode(
                 frames88x88: video,
+                lipDepthMM: lipDepthMM,
                 cache: aneResCache,
                 shouldCancel: options.shouldCancel
             )
+        case .none:
+            throw RecognitionError.noVideo
         }
     }
 }

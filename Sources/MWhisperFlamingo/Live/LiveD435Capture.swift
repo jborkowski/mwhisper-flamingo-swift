@@ -14,10 +14,10 @@ public enum LiveD435CaptureError: Error, CustomStringConvertible {
 
     public var description: String {
         switch self {
-        case .faceLandmarkerModelNotFound(let searched):
-            return "face_landmarker_ane.task not found (searched: \(searched.joined(separator: ", ")))"
-        case .pipelineInitFailed(let detail):
-            return detail
+        case let .faceLandmarkerModelNotFound(searched):
+            "face_landmarker_ane.task not found (searched: \(searched.joined(separator: ", ")))"
+        case let .pipelineInitFailed(detail):
+            detail
         }
     }
 }
@@ -84,6 +84,24 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
     @LockedCallback public var onFrame: (@Sendable (LiveVideoFrame) -> Void)?
 
     private let includePreviewImage: Bool
+    private let depthOnly: Bool
+    private var detail: LipDepthDetail?
+    private var baselineMM: Double?
+    package func setLipDepthBaseline(_ value: Double?) {
+        lock.withLock { baselineMM = value }
+    }
+
+    package var lipDepthDetail: LipDepthDetail? {
+        get { lock.withLock { detail } }
+        set {
+            lock.withLock {
+                detail = newValue
+                if newValue == nil { baselineMM = nil }
+            }
+        }
+    }
+
+    public var measureLipDepth: Bool { depthOnly || lipDepthDetail != nil }
     private let face: TrackedFace
     private let pipeline: AvsrMouthPipeline
     let trackerTimings: TrackerTimings?
@@ -127,7 +145,12 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
 
             let prodObj = (
                 IORegistryEntryCreateCFProperty(service, "USB Product Name" as CFString, kCFAllocatorDefault, 0)
-                    ?? IORegistryEntryCreateCFProperty(service, "kUSBProductString" as CFString, kCFAllocatorDefault, 0)
+                    ?? IORegistryEntryCreateCFProperty(
+                        service,
+                        "kUSBProductString" as CFString,
+                        kCFAllocatorDefault,
+                        0
+                    )
             )?.takeRetainedValue()
             if let prodName = prodObj as? String, prodName.lowercased().contains("realsense") {
                 return true
@@ -147,16 +170,24 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
         return candidateModelPaths().first { files.fileExists(atPath: $0) }
     }
 
-    public convenience init(ringPath: String, includePreviewImage: Bool) throws {
-        try self.init(source: D435FrameRing.Reader(path: ringPath), includePreviewImage: includePreviewImage)
+    public convenience init(ringPath: String, includePreviewImage: Bool, measureLipDepth: Bool = false) throws {
+        try self.init(
+            source: D435FrameRing.Reader(path: ringPath),
+            includePreviewImage: includePreviewImage,
+            measureLipDepth: measureLipDepth
+        )
     }
 
-    public convenience init(includePreviewImage: Bool) throws {
+    public convenience init(includePreviewImage: Bool, measureLipDepth: Bool = false) throws {
         guard Self.isRealSenseConnectedOnUSB() else {
             throw LiveD435CaptureError.pipelineInitFailed("RealSense D435i not connected on USB")
         }
         if geteuid() == 0 {
-            try self.init(source: RealSenseFrameSource(), includePreviewImage: includePreviewImage)
+            try self.init(
+                source: RealSenseFrameSource(),
+                includePreviewImage: includePreviewImage,
+                measureLipDepth: measureLipDepth
+            )
             return
         }
 
@@ -174,18 +205,18 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
         process.standardOutput = FileHandle.nullDevice
         try process.run()
         let deadline = Date().addingTimeInterval(15)
-        while !files.fileExists(atPath: ready) && process.isRunning && Date() < deadline {
-            usleep(50_000)
+        while !files.fileExists(atPath: ready), process.isRunning, Date() < deadline {
+            usleep(50000)
         }
         guard files.fileExists(atPath: ready) else {
             throw LiveD435CaptureError.pipelineInitFailed(
                 "D435i helper failed to start. USB capture needs sudo credentials (run 'just live' or 'sudo -v')."
             )
         }
-        try self.init(ringPath: path, includePreviewImage: includePreviewImage)
+        try self.init(ringPath: path, includePreviewImage: includePreviewImage, measureLipDepth: measureLipDepth)
     }
 
-    private init(source: RgbdFrameSource, includePreviewImage: Bool) throws {
+    private init(source: RgbdFrameSource, includePreviewImage: Bool, measureLipDepth: Bool) throws {
         guard let path = Self.resolveFaceLandmarkerModelPath() else {
             throw LiveD435CaptureError.faceLandmarkerModelNotFound(Self.candidateModelPaths())
         }
@@ -196,8 +227,16 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
         config.targetOutputFps = VideoPreprocessor.defaultVideoFPS
         config.poseGatePolicy = .annotateOnly
         config.ringBufferCapacity = 1
+        if measureLipDepth {
+            config.slabMaxM = 1.5
+        }
         pipeline = AvsrMouthPipeline(config: config, source: source, detector: face)
+        if measureLipDepth {
+            pipeline.setSlabGatingEnabled(config.slabGatingEnabled)
+        }
         self.includePreviewImage = includePreviewImage
+        depthOnly = measureLipDepth
+        detail = measureLipDepth ? .face : nil
     }
 
     deinit { stop() }
@@ -239,13 +278,15 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
             if lock.withLock({ isPaused }) {
                 face.reset()
                 if let ring { _ = d435_read_latest(ring.handle) }
-                usleep(50_000)
+                usleep(50000)
                 continue
             }
             do {
                 try autoreleasepool {
                     let preview = includePreviewImage && onFrame != nil
-                    guard let (raw, step) = try pipeline.step(timeoutMs: 250, captureDiagnostics: preview),
+                    guard let (raw, step) = try pipeline.step(
+                              timeoutMs: 250, captureDiagnostics: preview || measureLipDepth
+                          ),
                           step.pacedOut, lock.withLock({ isRunning && !isPaused }) else { return }
                     publish(raw, step)
                 }
@@ -257,13 +298,40 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
     }
 
     private func publish(_ raw: RawRgbdFrame, _ step: PipelineStepResult) {
+        if depthOnly && onFrame == nil { return }
         let frame = step.emittedFrame
         let held = frame != nil && face.missed > 0
         let poseOk = !held && frame?.poseOk == true
-        let blurOk = frame.map { face.isSharp($0, raw: raw) } ?? false
-        let recordedCount = recorder.append(
+        let blurOk = depthOnly || (frame.map { face.isSharp($0, raw: raw) } ?? false)
+        let (detail, baseline) = lock.withLock { (self.detail, baselineMM) }
+        let lipDepth: LipDepthFrameSample?
+        if let detail {
+            let diag = step.diagnostics
+            let hasLivePose = diag?.hasPose == true
+            lipDepth = LipDepthSampler.measure(
+                z16: raw.z16Data,
+                z16StrideBytes: raw.z16StrideBytes,
+                width: raw.width,
+                height: raw.height,
+                depthScale: raw.depthScale,
+                landmarks: diag?.landmarks ?? [],
+                intrinsics: raw.intrinsics,
+                detail: detail,
+                landmarksHeld: face.missed != 0,
+                hostMonotonicNs: raw.hostMonotonicNs,
+                hasPose: hasLivePose,
+                yawDeg: hasLivePose ? (diag?.yawDeg ?? 0) : 0,
+                pitchDeg: hasLivePose ? (diag?.pitchDeg ?? 0) : 0,
+                rollDeg: hasLivePose ? (diag?.rollDeg ?? 0) : 0
+            )
+        } else {
+            lipDepth = nil
+        }
+        let displacement = baseline.flatMap { neutral in lipDepth?.protrusionMM.map { Float($0 - neutral) } }
+        let recordedCount = depthOnly ? 0 : recorder.append(
             frame?.tensor88x88, timestampNs: raw.hostMonotonicNs,
-            poseOk: poseOk, is3DWarp: frame?.warpMode == .homography3D, blurOk: blurOk
+            poseOk: poseOk, is3DWarp: frame?.warpMode == .homography3D, blurOk: blurOk,
+            lipDepthMM: displacement, headPose: lipDepth?.headPose
         )
         guard let onFrame else { return }
         let fpsSnapshot = fps.tick()
@@ -285,7 +353,7 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
             cameraImage: includePreviewImage ? Self.preview(raw) : nil,
             crop: crop, recordedFrameCount: recordedCount, hostMonotonicNs: raw.hostMonotonicNs,
             poseSummary: Self.formatPoseSummary(frame, blurOk: blurOk, held: held, fps: fpsSnapshot),
-            poseOk: poseOk, videoFPS: fpsSnapshot
+            poseOk: poseOk, videoFPS: fpsSnapshot, lipDepth: lipDepth, blurOk: blurOk
         ))
     }
 
@@ -301,10 +369,10 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
 
     private static func warpModeLabel(_ warpMode: WarpMode) -> String {
         switch warpMode {
-        case .homography3D: return "3D"
-        case .metricScale2D: return "2D-metric"
-        case .similarity2D: return "2D"
-        case .none: return "raw"
+        case .homography3D: "3D"
+        case .metricScale2D: "2D-metric"
+        case .similarity2D: "2D"
+        case .none: "raw"
         }
     }
 

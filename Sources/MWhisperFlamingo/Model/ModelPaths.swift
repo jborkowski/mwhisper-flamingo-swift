@@ -9,7 +9,13 @@ package final class ModelWeights {
 
     func load() throws -> WeightLoader.Checkpoint {
         if let checkpoint { return checkpoint }
-        let loaded = try MLX.loadArraysAndMetadata(url: url)
+        let loaded: WeightLoader.Checkpoint = try MLX.loadArraysAndMetadata(url: url)
+        guard loaded.metadata["architecture"] != LipDepthAdapter.architecture,
+              loaded.arrays["lipDepth"] == nil || loaded.arrays["frames"] == nil else {
+            throw CocoaError(.coderInvalidValue, userInfo: [
+                NSLocalizedDescriptionKey: "\(url.lastPathComponent) contains lip depth data, not recognition weights."
+            ])
+        }
         checkpoint = loaded
         return loaded
     }
@@ -112,11 +118,16 @@ public enum ModelPaths {
             candidates.append(weightsURL)
         }
 
-        return uniqueStandardized(candidates).sorted { lhs, rhs in
+        return uniqueStandardized(candidates).filter(isRecognitionFile).sorted { lhs, rhs in
             let nameL = lhs.lastPathComponent
             let nameR = rhs.lastPathComponent
             return nameL != nameR ? nameL < nameR : lhs.path < rhs.path
         }
+    }
+
+    private static func isRecognitionFile(_ url: URL) -> Bool {
+        let name = url.lastPathComponent.lowercased()
+        return !name.hasPrefix("lip-depth-") && !name.hasSuffix(LipDepthAdapter.suffix)
     }
 
     public static func preferredWeights(for mode: DecodeMode, in urls: [URL], previous: URL? = nil) -> URL? {
@@ -127,7 +138,7 @@ public enum ModelPaths {
         let filename = mode == .vsr ? USR2Variant.basePlus.filename : defaultWeightsFilename
         let preferred = urls.filter { $0 == previous } + urls.filter { $0.lastPathComponent == filename }
         var seen = Set<URL>()
-        for url in preferred + urls where seen.insert(url).inserted {
+        for url in preferred + urls where isRecognitionFile(url) && seen.insert(url).inserted {
             let weights = ModelWeights(url)
             if (try? weights.usr2Variant() != nil) == (mode == .vsr) { return weights }
         }

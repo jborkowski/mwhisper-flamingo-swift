@@ -19,10 +19,10 @@ public enum LiveCameraCaptureError: Error, CustomStringConvertible {
             return "Camera access denied. Enable it in System Settings > Privacy & Security > Camera."
         case .noCameraAvailable:
             return "No camera devices found."
-        case .cameraNotFound(let query, let available):
+        case let .cameraNotFound(query, available):
             let list = available.isEmpty ? "(none)" : available.joined(separator: ", ")
             return "No camera matching '\(query)'. Available cameras: \(list)"
-        case .cannotAddInput(let name):
+        case let .cannotAddInput(name):
             return "Could not add camera input for '\(name)'."
         case .cannotAddOutput:
             return "Could not add video data output to AVCaptureSession."
@@ -50,6 +50,8 @@ public struct AVSyncDiagnostics: Sendable, Codable, Equatable {
     public let poseOkRatio: Float
     public let warp3DRatio: Float
     public let blurOkRatio: Float
+    package var lipDepthMM: [Float?]?
+    var headPose: [SIMD4<Float>?]?
 
     static let zero = AVSyncDiagnostics(
         startSkewMs: 0, rawFrameCount: 0, resampledFrameCount: 0, heldFrameCount: 0,
@@ -73,7 +75,31 @@ public struct LiveVideoFrame: Sendable {
     public let hostMonotonicNs: UInt64
     public let poseSummary: String?
     public let poseOk: Bool?
+    package let blurOk: Bool
     public let videoFPS: Double?
+    public let lipDepth: LipDepthFrameSample?
+
+    public init(
+        cameraImage: CGImage?,
+        crop: MouthCropResult,
+        recordedFrameCount: Int,
+        hostMonotonicNs: UInt64,
+        poseSummary: String?,
+        poseOk: Bool?,
+        videoFPS: Double?,
+        lipDepth: LipDepthFrameSample? = nil,
+        blurOk: Bool = true
+    ) {
+        self.cameraImage = cameraImage
+        self.crop = crop
+        self.recordedFrameCount = recordedFrameCount
+        self.hostMonotonicNs = hostMonotonicNs
+        self.poseSummary = poseSummary
+        self.poseOk = poseOk
+        self.videoFPS = videoFPS
+        self.lipDepth = lipDepth
+        self.blurOk = blurOk
+    }
 }
 
 private struct TimedMouthFrame: Sendable {
@@ -82,6 +108,8 @@ private struct TimedMouthFrame: Sendable {
     let poseOk: Bool
     let is3DWarp: Bool
     let blurOk: Bool
+    let lipDepthMM: Float?
+    let headPose: SIMD4<Float>?
 }
 
 /// Thread-safe timestamped buffer of normalized mouth frames with idle pre-roll and
@@ -94,6 +122,7 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var preRoll: [TimedMouthFrame] = []
     private var frames: [TimedMouthFrame] = []
+    private var preRollCount = 0
     private var isRecording = false
     /// Invoked outside the lock whenever 5 consecutive live frames are available during recording.
     @LockedCallback public var onFiveFrameWindow: (@Sendable ([[Float]]) -> Void)?
@@ -104,13 +133,14 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
         // Seed recent pre-roll frames within 250 ms of the fence so utterance start never drops.
         let floorNs = fenceNs > 250_000_000 ? fenceNs - 250_000_000 : 0
         frames.append(contentsOf: preRoll.filter { $0.timestampNs >= floorNs })
+        preRollCount = frames.count
         isRecording = true
         lock.unlock()
     }
 
     public func end(
         audioStartNs: UInt64,
-        audioEndNs: UInt64,
+        audioEndNs _: UInt64,
         targetFrameCount: Int,
         maxHoldSlots: Int = 12
     ) -> (frames: [[Float]], sync: AVSyncDiagnostics) {
@@ -125,12 +155,19 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
 
     public func snapshotAligned(
         audioStartNs: UInt64,
-        audioEndNs: UInt64,
+        audioEndNs _: UInt64,
         targetFrameCount: Int,
         maxHoldSlots: Int = 12
     ) -> [[Float]] {
-        Self.alignToGrid(lock.withLock { frames }, startNs: audioStartNs, count: targetFrameCount,
-                         maxHoldSlots: maxHoldSlots, diagnostics: false).frames
+        snapshotForDecode(startNs: audioStartNs, count: targetFrameCount, maxHoldSlots: maxHoldSlots,
+                          includeDepth: false).frames
+    }
+
+    func snapshotForDecode(
+        startNs: UInt64, count: Int, maxHoldSlots: Int = 12, includeDepth: Bool
+    ) -> (frames: [[Float]], sync: AVSyncDiagnostics) {
+        Self.alignToGrid(lock.withLock { frames }, startNs: startNs, count: count,
+                         maxHoldSlots: maxHoldSlots, diagnostics: false, includeDepth: includeDepth)
     }
 
     public func reset() {
@@ -148,7 +185,9 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
         timestampNs: UInt64 = MonotonicClock.nowNs(),
         poseOk: Bool = true,
         is3DWarp: Bool = false,
-        blurOk: Bool = true
+        blurOk: Bool = true,
+        lipDepthMM: Float? = nil,
+        headPose: SIMD4<Float>? = nil
     ) -> Int {
         var windowToEmit: [[Float]]?
         var callback: (([[Float]]) -> Void)?
@@ -159,13 +198,15 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
                 normalized88x88: frame,
                 poseOk: poseOk,
                 is3DWarp: is3DWarp,
-                blurOk: blurOk
+                blurOk: blurOk,
+                lipDepthMM: lipDepthMM.flatMap(LipDepthSampler.validDisplacement),
+                headPose: headPose
             )
             preRoll.append(entry)
             if preRoll.count > Self.preRollCapacity {
                 preRoll.removeFirst(preRoll.count - Self.preRollCapacity)
             }
-            if isRecording && frames.count < LiveCameraCapture.maxFrames {
+            if isRecording, frames.count - preRollCount < LiveCameraCapture.maxFrames {
                 frames.append(entry)
                 if frames.count >= 5, let handler = onFiveFrameWindow {
                     windowToEmit = frames.suffix(5).map(\.normalized88x88)
@@ -173,7 +214,7 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
                 }
             }
         }
-        let count = frames.count
+        let count = max(0, frames.count - preRollCount)
         lock.unlock()
         if let windowToEmit, let callback {
             callback(windowToEmit)
@@ -183,7 +224,7 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
 
     private static func alignToGrid(
         _ raw: [TimedMouthFrame],
-        startNs: UInt64, count: Int, maxHoldSlots: Int, diagnostics: Bool
+        startNs: UInt64, count: Int, maxHoldSlots: Int, diagnostics: Bool, includeDepth: Bool = true
     ) -> (frames: [[Float]], sync: AVSyncDiagnostics) {
         let clampedTarget = min(max(0, count), LiveCameraCapture.maxFrames)
         let sorted = raw.sorted { $0.timestampNs < $1.timestampNs }
@@ -195,8 +236,13 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
         }
         var out: [[Float]] = [], lastValid: TimedMouthFrame?, cursor = 0, consecutiveHolds = 0, heldCount = 0
         out.reserveCapacity(clampedTarget)
+        var sync = AVSyncDiagnostics.zero
+        if includeDepth, sorted.contains(where: { $0.lipDepthMM != nil }) {
+            sync.lipDepthMM = []
+            if diagnostics { sync.headPose = [] }
+        }
 
-        for slot in 0..<clampedTarget {
+        for slot in 0 ..< clampedTarget {
             let slotNs = startNs &+ UInt64(slot) * frameIntervalNs
             while cursor + 1 < sorted.count && sorted[cursor + 1].timestampNs <= slotNs { cursor += 1 }
             let curDiff = absDiff(sorted[cursor].timestampNs, slotNs)
@@ -204,8 +250,11 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
             let bestIdx = nextIsCloser ? cursor + 1 : cursor
             let bestDiff = nextIsCloser ? absDiff(sorted[bestIdx].timestampNs, slotNs) : curDiff
 
+            var measured: TimedMouthFrame?
             if bestDiff <= matchToleranceNs {
                 let chosen = sorted[bestIdx]
+                // A repeated crop is not a new depth measurement.
+                if lastValid?.timestampNs != chosen.timestampNs { measured = chosen }
                 out.append(chosen.normalized88x88)
                 lastValid = chosen
                 consecutiveHolds = 0
@@ -221,19 +270,22 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
                 // Past maxHoldSlots without recovery: stop inventing held frames.
                 break
             }
+            sync.lipDepthMM?.append(measured?.lipDepthMM)
+            sync.headPose?.append(measured?.headPose)
         }
-        guard diagnostics else { return (out, .zero) }
+        guard diagnostics else { return (out, sync) }
         let maxGapNs = zip(sorted, sorted.dropFirst()).reduce(UInt64(0)) { best, pair in
             max(best, pair.1.timestampNs - pair.0.timestampNs)
         }
         let startSkewMs = (Double(sorted[0].timestampNs) - Double(startNs)) / 1_000_000
         let denom = Float(sorted.count)
-        let sync = AVSyncDiagnostics(
+        sync = AVSyncDiagnostics(
             startSkewMs: startSkewMs, rawFrameCount: sorted.count, resampledFrameCount: out.count,
             heldFrameCount: heldCount, maxInterFrameGapMs: Double(maxGapNs) / 1_000_000.0,
             poseOkRatio: Float(sorted.count(where: \.poseOk)) / denom,
             warp3DRatio: Float(sorted.count(where: \.is3DWarp)) / denom,
-            blurOkRatio: Float(sorted.count(where: \.blurOk)) / denom
+            blurOkRatio: Float(sorted.count(where: \.blurOk)) / denom,
+            lipDepthMM: sync.lipDepthMM, headPose: sync.headPose
         )
         return (out, sync)
     }
@@ -299,9 +351,9 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
 
     public init(cameraQuery: String? = nil, includePreviewImage: Bool) throws {
         let candidates = try Self.selectCameras(matching: cameraQuery)
-        self.candidateDevices = candidates
-        self.selectedCameraID = candidates[0].uniqueID
-        self.selectedCameraName = candidates[0].localizedName
+        candidateDevices = candidates
+        selectedCameraID = candidates[0].uniqueID
+        selectedCameraName = candidates[0].localizedName
         self.includePreviewImage = includePreviewImage
         super.init()
     }
@@ -348,7 +400,7 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
                 let name = $0.localizedName.lowercased()
                 return !name.contains("virtual") && !name.contains("corsair")
             }
-            + [AVCaptureDevice.default(for: .video)].compactMap { $0 }
+            + [AVCaptureDevice.default(for: .video)].compactMap(\.self)
             + devices
         var seen = Set<String>()
         let ordered = preferred.filter { seen.insert($0.uniqueID).inserted }
@@ -406,8 +458,8 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
             if let lastError { throw lastError }
             throw LiveCameraCaptureError.cannotAddInput(selectedCameraName)
         }
-        self.selectedCameraID = activeDevice.uniqueID
-        self.selectedCameraName = activeDevice.localizedName
+        selectedCameraID = activeDevice.uniqueID
+        selectedCameraName = activeDevice.localizedName
 
         // Best effort: FrameRatePacer guarantees the 25 fps cadence even when this fails or is unsupported.
         let targetFPS = VideoPreprocessor.defaultVideoFPS
@@ -435,16 +487,16 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
     }
 
     public func captureOutput(
-        _ output: AVCaptureOutput,
+        _: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
-        from connection: AVCaptureConnection
+        from _: AVCaptureConnection
     ) {
         let cmTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard cmTime.seconds.isFinite else { return }
         let hostNs = MonotonicClock.cmTimeToUptimeNs(cmTime)
         guard case .emit = framePacer.step(timestampNs: hostNs),
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let onFrame = self.onFrame
+        let onFrame = onFrame
         let crop = mouthCropper.process(pixelBuffer: pixelBuffer, includePreview: includePreviewImage && onFrame != nil)
 
         let recordedCount = recorder.append(

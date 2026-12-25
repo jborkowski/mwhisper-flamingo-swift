@@ -11,11 +11,27 @@ struct Live: ParsableCommand {
     @Option var mode = DecodeMode.avsr
     @Option var camera: String?
     @Option(help: "Read frames from the D435i helper's ring file.") var d435Ring: String?
+    @Flag(name: .long, help: "Require Intel RealSense D435i camera.") var d435 = false
+    @Flag(name: .long, help: "Measure D435i lip protrusion depth without speech inference.") var lipDepth = false
+    @Flag(help: "Guide D435i recordings, train a depth adapter and compare held-out clips.") var fineTune = false
     @Flag var headless = false
 
     func validate() throws {
+        if fineTune && (lipDepth || headless || mode == .asr || options.lang != "en") {
+            throw ValidationError("--fine-tune needs the English VSR or AVSR window without --lip-depth.")
+        }
         if mode == .vsr && options.lang != "en" {
             throw RecognitionError.englishOnly
+        }
+        if let trimmedCamera = camera?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedCamera.isEmpty {
+            let lowered = trimmedCamera.lowercased()
+            let isD435Query = lowered.contains("d435") || lowered.contains("realsense")
+            if d435 || fineTune, !isD435Query {
+                throw ValidationError("--d435 requires a D435i/RealSense camera (got '--camera \(trimmedCamera)').")
+            }
+            if lipDepth, !isD435Query {
+                throw ValidationError("--lip-depth requires a D435i/RealSense camera.")
+            }
         }
     }
 
@@ -47,6 +63,30 @@ struct Live: ParsableCommand {
 
     @MainActor
     private func makeController() throws -> LiveSessionController {
+        let trimmedCamera = camera?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cameraQuery = (trimmedCamera?.isEmpty == false) ? trimmedCamera : (d435 || fineTune ? "d435" : nil)
+
+        if lipDepth {
+            let engine = LiveRecognizer.none
+            print("Config: \(engine.summary)")
+            print("Compute: \(engine.acceleratorSummary)")
+            fflush(stdout)
+            let placeholderWeights = options.weights
+                ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            let config = LiveSessionConfig(
+                weightsURL: placeholderWeights,
+                language: options.lang,
+                mode: mode,
+                cameraQuery: cameraQuery,
+                d435RingPath: d435Ring,
+                modelsDir: options.modelsDir,
+                includePreviewImage: !headless,
+                beamSize: options.beam,
+                lipDepthEnabled: true
+            )
+            return try LiveSessionController(engine: engine, config: config)
+        }
+
         let weights = try resolveWeights()
         let tLoad0 = CFAbsoluteTimeGetCurrent()
         let engine = try LiveRecognizer(weights: weights)
@@ -60,11 +100,12 @@ struct Live: ParsableCommand {
             weightsURL: weights.url,
             language: options.lang,
             mode: effectiveMode,
-            cameraQuery: camera,
+            cameraQuery: cameraQuery,
             d435RingPath: d435Ring,
             modelsDir: options.modelsDir,
             includePreviewImage: !headless,
-            beamSize: options.beam
+            beamSize: options.beam,
+            lipDepthEnabled: false
         )
         return try LiveSessionController(engine: engine, config: config)
     }
@@ -76,7 +117,7 @@ struct Live: ParsableCommand {
             await Self.startCapture(controller)
             Self.runHeadless(controller: controller)
         } else {
-            LiveWindowApp.run(controller: controller)
+            LiveWindowApp.run(controller: controller, fineTune: fineTune)
         }
     }
 
@@ -87,14 +128,22 @@ struct Live: ParsableCommand {
             controller.stopCapture()
             exit(withError: error)
         }
-        let effectiveMode = controller.config.mode
-        print(effectiveMode == .vsr ? "Microphone off (VSR)" : "Audio: \(controller.audioCapture.inputDescription)")
+        let config = controller.config
+        if config.lipDepthEnabled {
+            print("Microphone off (--lip-depth)")
+        } else {
+            print(config.mode == .vsr ? "Microphone off (VSR)" : "Audio: \(controller.audioCapture.inputDescription)")
+        }
         if let camera = controller.videoSource {
             print("Camera: \(camera.selectedCameraName)")
         } else {
             print("Camera: disabled (asr headless)")
         }
-        print("Mode: \(effectiveMode.rawValue) | Language: \(controller.config.language)")
+        if config.lipDepthEnabled {
+            print("Mode: lip-depth (inference disabled)")
+        } else {
+            print("Mode: \(config.mode.rawValue) | Language: \(config.language)")
+        }
         fflush(stdout)
     }
 

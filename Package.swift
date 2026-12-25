@@ -44,6 +44,7 @@ let package = Package(
                 "CD435SignalBus",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXOptimizers", package: "mlx-swift"),
                 .product(name: "AvsrMouthPipeline", package: "d435-avsr-spike"),
                 .product(name: "Hub", package: "swift-transformers"),
                 .product(name: "Tokenizers", package: "swift-transformers")

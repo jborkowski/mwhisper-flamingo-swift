@@ -118,6 +118,18 @@ def build_face_landmarker(source: Path, dest: Path):
                 archive.writestr(info, Path(compiled.models_with_backend[0][1].path).read_bytes())
             metadata = "geometry_pipeline_metadata_landmarks.binarypb"
             archive.writestr(metadata, bundle.read(metadata))
+        expressions = work / "face_blendshapes.tflite"
+        rewrite(expressions)
+        result = compiler.compile_model(
+            expressions,
+            options=options.CompilerOptions(precision=options.Precision.FP16),
+            work_dir=work,
+        )
+        _install_aimodel(
+            result.aimodel_path,
+            dest / "face_blendshapes.aimodel",
+            _source_stamp(source),
+        )
         task.replace(dest / task.name)
 
 

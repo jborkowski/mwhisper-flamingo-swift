@@ -8,15 +8,15 @@ final class WhisperEncoderBlock: Module, UnaryLayer {
     @ModuleInfo(key: "mlp_ln") var mlpLn: LayerNorm
 
     init(width: Int, heads: Int) {
-        self.attn = WhisperMultiHeadAttention(width: width, heads: heads)
-        self._attnLn.wrappedValue = LayerNorm(dimensions: width)
-        self.mlp = WhisperMLP(width: width)
-        self._mlpLn.wrappedValue = LayerNorm(dimensions: width)
+        attn = WhisperMultiHeadAttention(width: width, heads: heads)
+        _attnLn.wrappedValue = LayerNorm(dimensions: width)
+        mlp = WhisperMLP(width: width)
+        _mlpLn.wrappedValue = LayerNorm(dimensions: width)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let h = x + attn(attnLn(x))
-        return h + mlp(mlpLn(h))
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
+        let hidden = input + attn(attnLn(input))
+        return hidden + mlp(mlpLn(hidden))
     }
 }
 
@@ -32,18 +32,18 @@ final class AudioEncoder: Module {
     let nAudioCtx: Int
 
     init(config: WhisperFlamingoConfig) {
-        let d = config.nAudioState
-        self.nAudioCtx = config.nAudioCtx
-        self.conv1 = Conv1d(inputChannels: config.nMels, outputChannels: d, kernelSize: 3, stride: 1, padding: 1)
-        self.conv2 = Conv1d(inputChannels: d, outputChannels: d, kernelSize: 3, stride: 2, padding: 1)
-        self._positionalEmbedding.wrappedValue = MLXArray.zeros([config.nAudioCtx, d])
-        self.blocks = (0..<config.nAudioLayer).map { _ in
-            WhisperEncoderBlock(width: d, heads: config.nAudioHead)
+        let width = config.nAudioState
+        nAudioCtx = config.nAudioCtx
+        conv1 = Conv1d(inputChannels: config.nMels, outputChannels: width, kernelSize: 3, stride: 1, padding: 1)
+        conv2 = Conv1d(inputChannels: width, outputChannels: width, kernelSize: 3, stride: 2, padding: 1)
+        _positionalEmbedding.wrappedValue = MLXArray.zeros([config.nAudioCtx, width])
+        blocks = (0 ..< config.nAudioLayer).map { _ in
+            WhisperEncoderBlock(width: width, heads: config.nAudioHead)
         }
-        self._lnPost.wrappedValue = LayerNorm(dimensions: d)
-        self._videoModel.wrappedValue = MAVHuBERTVisualEncoder(config: config)
-        self._videoProjection.wrappedValue = Linear(config.nVideoState, d, bias: true)
-        self._videoProjectionScalar.wrappedValue = MLXArray(Float(1.0))
+        _lnPost.wrappedValue = LayerNorm(dimensions: width)
+        _videoModel.wrappedValue = MAVHuBERTVisualEncoder(config: config)
+        _videoProjection.wrappedValue = Linear(config.nVideoState, width, bias: true)
+        _videoProjectionScalar.wrappedValue = MLXArray(Float(1.0))
     }
 
     var computeDType: DType {
@@ -52,19 +52,16 @@ final class AudioEncoder: Module {
 
     /// Expects mel shaped `[B, nMels, T_mel]`, returns `xa` shaped `[B, T_a, nAudioState]`.
     func forwardAudio(_ mel: MLXArray) -> MLXArray {
-        var x = mel.transposed(0, 2, 1).asType(computeDType)
-        x = gelu(conv1(x))
-        x = gelu(conv2(x))
-        let tA = min(x.dim(1), nAudioCtx)
-        x = x[0..., 0..<tA, 0...]
-        x = x + positionalEmbedding[0..<tA, 0...].asType(x.dtype)
-        return lnPost(blocks.reduce(x) { $1($0) })
+        let input = mel.transposed(0, 2, 1).asType(computeDType)
+        let features = gelu(conv2(gelu(conv1(input))))
+        let count = min(features.dim(1), nAudioCtx)
+        let positions = positionalEmbedding[0 ..< count, 0...].asType(features.dtype)
+        let hidden = features[0..., 0 ..< count, 0...] + positions
+        return lnPost(blocks.reduce(hidden) { $1($0) })
     }
 
-    /// Expects video NDHWC shaped `[B, T_v, 88, 88, 1]`, returns `xv` shaped `[B, T_v, nAudioState]`.
-    func forwardVideo(_ video: MLXArray) -> MLXArray {
-        let projected = videoProjection(videoModel(video.asType(computeDType)))
-        return projected * videoProjectionScalar.asType(projected.dtype)
+    func extractVideoFeatures(_ video: MLXArray) -> MLXArray {
+        videoModel.featureExtractorVideo.resnet(video.asType(computeDType))
     }
 
     /// Expects precomputed ResEncoder features `[B, T_v, 512]`, returns `xv` shaped `[B, T_v, nAudioState]`.

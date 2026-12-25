@@ -10,16 +10,16 @@ final class EvalBatchNorm: Module, UnaryLayer {
 
     init(_ channels: Int, eps: Float = 1e-5) {
         self.eps = eps
-        self._weight.wrappedValue = MLXArray.ones([channels])
-        self._bias.wrappedValue = MLXArray.zeros([channels])
-        self._runningMean.wrappedValue = MLXArray.zeros([channels])
-        self._runningVar.wrappedValue = MLXArray.ones([channels])
+        _weight.wrappedValue = MLXArray.ones([channels])
+        _bias.wrappedValue = MLXArray.zeros([channels])
+        _runningMean.wrappedValue = MLXArray.zeros([channels])
+        _runningVar.wrappedValue = MLXArray.ones([channels])
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let normalized = (x.asType(.float32) - runningMean.asType(.float32))
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
+        let normalized = (input.asType(.float32) - runningMean.asType(.float32))
             * rsqrt(runningVar.asType(.float32) + eps)
-        return (normalized * weight.asType(.float32) + bias.asType(.float32)).asType(x.dtype)
+        return (normalized * weight.asType(.float32) + bias.asType(.float32)).asType(input.dtype)
     }
 }
 
@@ -29,12 +29,12 @@ final class WhisperMLP: Module, UnaryLayer {
 
     init(width: Int, hiddenWidth: Int? = nil) {
         let hidden = hiddenWidth ?? (width * 4)
-        self._fc1.wrappedValue = Linear(width, hidden)
-        self._fc2.wrappedValue = Linear(hidden, width)
+        _fc1.wrappedValue = Linear(width, hidden)
+        _fc2.wrappedValue = Linear(hidden, width)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        fc2(gelu(fc1(x)))
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
+        fc2(gelu(fc1(input)))
     }
 }
 
@@ -69,43 +69,42 @@ final class WhisperMultiHeadAttention: Module {
     let nHead: Int
 
     init(width: Int, heads: Int, keyBias: Bool = false) {
-        self.nHead = heads
-        self.query = Linear(width, width, bias: true)
-        self.key = Linear(width, width, bias: keyBias)
-        self.value = Linear(width, width, bias: true)
-        self.out = Linear(width, width, bias: true)
+        nHead = heads
+        query = Linear(width, width, bias: true)
+        key = Linear(width, width, bias: keyBias)
+        value = Linear(width, width, bias: true)
+        out = Linear(width, width, bias: true)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
         out(scaledDotProductAttention(
-            queries: splitHeads(query(x), heads: nHead),
-            keys: splitHeads(key(x), heads: nHead),
-            values: splitHeads(value(x), heads: nHead)
+            queries: splitHeads(query(input), heads: nHead),
+            keys: splitHeads(key(input), heads: nHead),
+            values: splitHeads(value(input), heads: nHead)
         ))
     }
 
     func callAsFunction(
-        _ x: MLXArray,
-        xa: MLXArray? = nil,
+        _ input: MLXArray,
+        xa crossInput: MLXArray? = nil,
         kvCache: inout KVCacheEntry?
     ) -> MLXArray {
-        let kv: KVCacheEntry
-        if let crossInput = xa {
-            kv = kvCache ?? KVCacheEntry(
+        let entry: KVCacheEntry = if let crossInput {
+            kvCache ?? KVCacheEntry(
                 keys: splitHeads(key(crossInput), heads: nHead), values: splitHeads(value(crossInput), heads: nHead)
             )
         } else if let cached = kvCache {
-            kv = KVCacheEntry(
-                keys: concatenated([cached.keys, splitHeads(key(x), heads: nHead)], axis: 2),
-                values: concatenated([cached.values, splitHeads(value(x), heads: nHead)], axis: 2)
+            KVCacheEntry(
+                keys: concatenated([cached.keys, splitHeads(key(input), heads: nHead)], axis: 2),
+                values: concatenated([cached.values, splitHeads(value(input), heads: nHead)], axis: 2)
             )
         } else {
-            kv = KVCacheEntry(keys: splitHeads(key(x), heads: nHead), values: splitHeads(value(x), heads: nHead))
+            KVCacheEntry(keys: splitHeads(key(input), heads: nHead), values: splitHeads(value(input), heads: nHead))
         }
-        kvCache = kv
+        kvCache = entry
         return out(scaledDotProductAttention(
-            queries: splitHeads(query(x), heads: nHead), keys: kv.keys, values: kv.values,
-            mask: xa == nil && x.dim(1) > 1 ? .causal : .none
+            queries: splitHeads(query(input), heads: nHead), keys: entry.keys, values: entry.values,
+            mask: crossInput == nil && input.dim(1) > 1 ? .causal : .none
         ))
     }
 }
@@ -118,17 +117,17 @@ final class FairseqMultiHeadAttention: Module, UnaryLayer {
     let nHead: Int
 
     init(width: Int, heads: Int) {
-        self.nHead = heads
-        self._qProj.wrappedValue = Linear(width, width, bias: true)
-        self._kProj.wrappedValue = Linear(width, width, bias: true)
-        self._vProj.wrappedValue = Linear(width, width, bias: true)
-        self._outProj.wrappedValue = Linear(width, width, bias: true)
+        nHead = heads
+        _qProj.wrappedValue = Linear(width, width, bias: true)
+        _kProj.wrappedValue = Linear(width, width, bias: true)
+        _vProj.wrappedValue = Linear(width, width, bias: true)
+        _outProj.wrappedValue = Linear(width, width, bias: true)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
         outProj(scaledDotProductAttention(
-            queries: splitHeads(qProj(x), heads: nHead), keys: splitHeads(kProj(x), heads: nHead),
-            values: splitHeads(vProj(x), heads: nHead)
+            queries: splitHeads(qProj(input), heads: nHead), keys: splitHeads(kProj(input), heads: nHead),
+            values: splitHeads(vProj(input), heads: nHead)
         ))
     }
 }

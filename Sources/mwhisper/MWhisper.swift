@@ -7,7 +7,8 @@ struct MWhisper: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "mwhisper",
         subcommands: [
-            Convert.self, Decode.self, Eval.self, Live.self, D435Stream.self, Download.self, Permissions.self
+            Convert.self, Decode.self, Replay.self, Eval.self,
+            Live.self, D435Stream.self, Download.self, Permissions.self
         ],
         defaultSubcommand: Bundle.main.bundlePath.hasSuffix(".app") ? Live.self : nil
     )
@@ -64,6 +65,53 @@ struct Convert: ParsableCommand {
 
     func run() throws {
         try SafetensorsConverter.convert(inputURL: input, outputURL: output, fp16: fp16)
+    }
+}
+
+struct Replay: ParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "Inspect or transcribe saved D435i lip depth recordings.")
+    @Argument(transform: fileURL) var recordings: [URL]
+    @Option(transform: fileURL) var weights: URL?
+    @Flag(help: "Check timing and depth coverage without loading a recognition model.") var inspect = false
+    @Flag(help: "Decode each clip with and without its trained depth adapter.") var compareDepth = false
+
+    func run() throws {
+        guard !inspect || !compareDepth else { throw ValidationError("Choose --inspect or --compare-depth.") }
+        var engine: LiveRecognizer?
+        for url in recordings {
+            let clip = try LipDepthRecording.load(from: url)
+            let valid = clip.depthMM.count { $0 != nil }
+            let poses = clip.headPose?.count { $0 != nil } ?? 0
+            let noise = clip.baselineSDMM.map { String(format: "%.2f mm", $0) } ?? "unavailable"
+            let mode = clip.mode
+            print("\(url.lastPathComponent) · \(mode.rawValue) · depth \(valid)/\(clip.frames.count)"
+                + " · pose \(poses) · baseline SD \(noise)")
+            guard !inspect else { continue }
+            if engine?.visualOnly != (mode == .vsr) {
+                let model = ModelPaths.resolveWeights(explicit: weights, explicitDir: nil, mode: mode)
+                // Both comparison passes must use the same encoders, even during cold ANE startup.
+                engine = try LiveRecognizer(weights: model, live: false)
+            }
+            guard let engine, engine.visualOnly == (mode == .vsr) else {
+                throw ValidationError("Choose weights matching the saved \(mode.rawValue) recording.")
+            }
+            let useDepth = engine.hasDepthAdapter && mode != .asr && valid > 0
+            guard !compareDepth || useDepth else {
+                throw ValidationError("Comparison requires a matching trained adapter and valid depth in VSR or AVSR.")
+            }
+            let options = DecodeOptions(language: clip.language, mode: mode)
+            for enabled in compareDepth ? [false, true] : [useDepth] {
+                let result = try engine.decode(
+                    audio: clip.audio ?? [], video: clip.frames, lipDepthMM: enabled ? clip.depthMM : nil,
+                    options: options
+                )
+                print("\(enabled ? "Depth" : "Baseline") · \(result.text)")
+                if compareDepth, let text = clip.transcript {
+                    let wer = WERCalculator.compute(reference: text, hypothesis: result.text)
+                    print(String(format: "WER against saved transcript %.1f%%", wer.wer * 100))
+                }
+            }
+        }
     }
 }
 

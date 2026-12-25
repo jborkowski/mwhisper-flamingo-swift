@@ -2,7 +2,7 @@ import Foundation
 import MLX
 import os
 
-// Copy the handler under lock so it can replace itself during a callback.
+/// Copy the handler under lock so it can replace itself during a callback.
 @propertyWrapper
 public struct LockedCallback<Handler: Sendable>: Sendable {
     private let handler = OSAllocatedUnfairLock(initialState: Handler?.none)
@@ -31,6 +31,7 @@ public struct LiveSessionConfig: Sendable {
     public var modelsDir: URL?
     public let includePreviewImage: Bool
     public let beamSize: Int
+    public var lipDepthEnabled: Bool
 
     public init(
         weightsURL: URL,
@@ -40,7 +41,8 @@ public struct LiveSessionConfig: Sendable {
         d435RingPath: String? = nil,
         modelsDir: URL? = nil,
         includePreviewImage: Bool = true,
-        beamSize: Int = 1
+        beamSize: Int = 1,
+        lipDepthEnabled: Bool = false
     ) {
         self.weightsURL = weightsURL
         self.language = language
@@ -50,13 +52,14 @@ public struct LiveSessionConfig: Sendable {
         self.modelsDir = modelsDir
         self.includePreviewImage = includePreviewImage
         self.beamSize = max(1, beamSize)
+        self.lipDepthEnabled = lipDepthEnabled
     }
 }
 
-// The loading state excludes recording while a device or model switch awaits permission.
+/// The loading state excludes recording while a device or model switch awaits permission.
 public final class LiveSessionController: @unchecked Sendable {
-    public static let minimumAudioSamples: Int = 3_200 // 0.2 s at 16 kHz
-    public static let minimumStreamingSamples: Int = 8_000 // 0.5 s at 16 kHz
+    public static let minimumAudioSamples: Int = 3200 // 0.2 s at 16 kHz
+    public static let minimumStreamingSamples: Int = 8000 // 0.5 s at 16 kHz
     public static let streamingIntervalSec: Double = 0.8
 
     private var currentConfig: LiveSessionConfig
@@ -87,11 +90,14 @@ public final class LiveSessionController: @unchecked Sendable {
         get { stateLock.withLock { frameHandler } }
         set { stateLock.withLock { frameHandler = newValue; currentSource?.onFrame = newValue } }
     }
+
     public var onAudioStats: (@Sendable (_ level: Float, _ rmsDb: Float) -> Void)? {
         get { audioCapture.onAudioStats }
         set { audioCapture.onAudioStats = newValue }
     }
+
     @LockedCallback public var onPartialResult: (@Sendable (DecodeResult) -> Void)?
+    @LockedCallback package var onLipDepthRecording: (@Sendable (LipDepthRecording) -> Void)?
     @LockedCallback public var onUtteranceDiagnostics:
         (@Sendable (DecodeResult, AudioDiagnostics?, AVSyncDiagnostics) -> Void)?
     @LockedCallback public var onStatusMessage: (@Sendable (String) -> Void)?
@@ -103,11 +109,13 @@ public final class LiveSessionController: @unchecked Sendable {
     }
 
     public init(engine: LiveRecognizer, config: LiveSessionConfig) throws {
-        guard engine.visualOnly == (config.mode == .vsr) else { throw RecognitionError.requiresUSR }
-        if engine.visualOnly && config.language != "en" { throw RecognitionError.englishOnly }
+        if !config.lipDepthEnabled {
+            guard engine.visualOnly == (config.mode == .vsr) else { throw RecognitionError.requiresUSR }
+            if engine.visualOnly, config.language != "en" { throw RecognitionError.englishOnly }
+        }
         currentEngine = engine
         currentConfig = config
-        if config.mode != .asr || config.includePreviewImage {
+        if config.lipDepthEnabled || config.mode != .asr || config.includePreviewImage {
             currentSource = try Self.makeInitialSource(config)
         }
         persistentD435Source = currentSource as? LiveD435Capture
@@ -115,15 +123,24 @@ public final class LiveSessionController: @unchecked Sendable {
 
     private static func makeInitialSource(_ config: LiveSessionConfig) throws -> any LiveVideoCaptureSource {
         if let path = config.d435RingPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
-            return try LiveD435Capture(ringPath: path, includePreviewImage: config.includePreviewImage)
+            return try LiveD435Capture(
+                ringPath: path,
+                includePreviewImage: config.includePreviewImage,
+                measureLipDepth: config.lipDepthEnabled
+            )
         }
         let query = config.cameraQuery?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        let wantsD435 = query.contains("d435") || query.contains("realsense")
+        let wantsD435 = config.lipDepthEnabled || query.contains("d435") || query.contains("realsense")
         let makeCam = {
             try LiveCameraCapture(cameraQuery: config.cameraQuery, includePreviewImage: config.includePreviewImage)
         }
         guard query.isEmpty || wantsD435 else { return try makeCam() }
-        do { return try LiveD435Capture(includePreviewImage: config.includePreviewImage) } catch {
+        do {
+            return try LiveD435Capture(
+                includePreviewImage: config.includePreviewImage,
+                measureLipDepth: config.lipDepthEnabled
+            )
+        } catch {
             if wantsD435 { throw error }
             fputs("D435i unavailable (\(error)); falling back to system camera.\n", stderr); fflush(stderr)
             return try makeCam()
@@ -131,7 +148,7 @@ public final class LiveSessionController: @unchecked Sendable {
     }
 
     public func startCapture() async throws {
-        if !engine.visualOnly { try await audioCapture.start() }
+        if !config.lipDepthEnabled, !engine.visualOnly { try await audioCapture.start() }
         do { try await videoSource?.start() } catch { audioCapture.stop(); throw error }
     }
 
@@ -163,13 +180,17 @@ public final class LiveSessionController: @unchecked Sendable {
         _ device: VideoInputDevice,
         completion: @escaping @Sendable (Result<String, Error>) -> Void
     ) {
-        let decision: (includePreview: Bool, activeName: String?)? = stateLock.withLock {
+        let decision: (includePreview: Bool, measureLipDepth: Bool, activeName: String?)? = stateLock.withLock {
             guard _state == .idle else { return nil }
             if currentSource?.selectedCameraID == device.id {
-                return (currentConfig.includePreviewImage, currentSource?.selectedCameraName ?? device.name)
+                return (
+                    currentConfig.includePreviewImage,
+                    currentConfig.lipDepthEnabled,
+                    currentSource?.selectedCameraName ?? device.name
+                )
             }
             _state = .loading(device.name); recordingGeneration += 1
-            return (currentConfig.includePreviewImage, nil)
+            return (currentConfig.includePreviewImage, currentConfig.lipDepthEnabled, nil)
         }
         guard let decision else {
             return completion(.failure(Self.liveError(code: 2, "Stop recording before switching cameras.")))
@@ -182,7 +203,12 @@ public final class LiveSessionController: @unchecked Sendable {
             let (previous, parked) = stateLock.withLock { (currentSource, persistentD435Source) }
             if let parked, previous === parked { parked.setPaused(true) } else { previous?.stop() }
             do {
-                let next = try await Self.openVideoDevice(device, parked: parked, includePreview: decision.includePreview)
+                let next = try await Self.openVideoDevice(
+                    device,
+                    parked: parked,
+                    includePreview: decision.includePreview,
+                    measureLipDepth: decision.measureLipDepth
+                )
                 stateLock.withLock {
                     previous?.onFrame = nil; previous?.recorder.onFiveFrameWindow = nil
                     next.onFrame = frameHandler; currentSource = next
@@ -199,15 +225,15 @@ public final class LiveSessionController: @unchecked Sendable {
     }
 
     private static func openVideoDevice(
-        _ device: VideoInputDevice, parked: LiveD435Capture?, includePreview: Bool
+        _ device: VideoInputDevice, parked: LiveD435Capture?, includePreview: Bool, measureLipDepth: Bool
     ) async throws -> any LiveVideoCaptureSource {
         switch device.kind {
         case .d435i:
             if let parked, parked.isStreamAlive { parked.setPaused(false); return parked }
-            let d435 = try LiveD435Capture(includePreviewImage: includePreview)
+            let d435 = try LiveD435Capture(includePreviewImage: includePreview, measureLipDepth: measureLipDepth)
             try d435.start()
             return d435
-        case .avCamera(let uniqueID):
+        case let .avCamera(uniqueID):
             let cam = try LiveCameraCapture(cameraQuery: uniqueID, includePreviewImage: includePreview)
             try await cam.start()
             return cam
@@ -217,11 +243,15 @@ public final class LiveSessionController: @unchecked Sendable {
     public func setLanguage(_ language: String) {
         let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return }
-        stateLock.withLock { if !currentEngine.visualOnly { currentConfig.language = trimmed } }
+        stateLock.withLock {
+            if !currentConfig.lipDepthEnabled, !currentEngine.visualOnly { currentConfig.language = trimmed }
+        }
     }
 
     public func setMode(_ mode: DecodeMode) {
-        stateLock.withLock { if !currentEngine.visualOnly, mode != .vsr { currentConfig.mode = mode } }
+        stateLock.withLock {
+            if !currentConfig.lipDepthEnabled, !currentEngine.visualOnly, mode != .vsr { currentConfig.mode = mode }
+        }
     }
 
     public func setModelsDir(_ dir: URL?) {
@@ -243,10 +273,14 @@ public final class LiveSessionController: @unchecked Sendable {
     ) {
         let weightsURL = weights.url
         let label = weightsURL.deletingPathExtension().lastPathComponent
-        let accepted = stateLock.withLock {
+        let accepted: Bool? = stateLock.withLock {
+            if currentConfig.lipDepthEnabled { return nil }
             guard _state == .idle else { return false }
             _state = .loading(label); recordingGeneration += 1
             return true
+        }
+        guard let accepted else {
+            return completion(.failure(Self.liveError(code: 3, "Model switching is disabled in lip-depth mode.")))
         }
         guard accepted else {
             return completion(.failure(Self.liveError(code: 1, "Stop recording before switching models.")))
@@ -282,6 +316,10 @@ public final class LiveSessionController: @unchecked Sendable {
     @discardableResult
     public func toggleRecording() -> Bool {
         stateLock.lock()
+        if currentConfig.lipDepthEnabled {
+            stateLock.unlock()
+            return false
+        }
         switch _state {
         case .idle:
             let started = Date(), fenceNs = MonotonicClock.nowNs()
@@ -304,9 +342,9 @@ public final class LiveSessionController: @unchecked Sendable {
                 audioEndNs: audio?.endNs ?? endFenceNs,
                 targetFrameCount: targetFrames
             ) ?? (frames: [], sync: .zero)
-            let config = currentConfig, visualOnly = currentEngine.visualOnly
+            let config = currentConfig
             stateLock.unlock()
-            submitFinalDecode(audio: audio, video: videoAligned, config: config, visualOnly: visualOnly)
+            submitFinalDecode(audio: audio, video: videoAligned, config: config, targetFrames: targetFrames)
             return false
         case .decoding, .loading:
             stateLock.unlock()
@@ -318,9 +356,9 @@ public final class LiveSessionController: @unchecked Sendable {
         audio: CapturedAudioUtterance?,
         video: (frames: [[Float]], sync: AVSyncDiagnostics),
         config: LiveSessionConfig,
-        visualOnly: Bool
+        targetFrames: Int
     ) {
-        if visualOnly, video.frames.isEmpty {
+        if audio == nil, video.frames.isEmpty {
             setState(.idle)
             onStatusMessage?(RecognitionError.noVideo.localizedDescription)
             return
@@ -339,17 +377,63 @@ public final class LiveSessionController: @unchecked Sendable {
         onStateChange?(.decoding)
         decodeQueue.async { [weak self] in
             guard let self else { return }
+            func deliverRecording(_ hypothesis: String) {
+                guard video.frames.count == targetFrames, let depth = video.sync.lipDepthMM,
+                      depth.contains(where: { $0 != nil }), USR2Engine.hasChangingFrames(video.frames) else { return }
+                onLipDepthRecording?(LipDepthRecording(
+                    frames: video.frames, audio: audio?.samples, depthMM: depth, hypothesis: hypothesis,
+                    language: config.language, mode: config.mode, headPose: video.sync.headPose
+                ))
+            }
             do {
                 let options = DecodeOptions(language: config.language, mode: config.mode, beamSize: config.beamSize)
                 let result = try engine.decode(
-                    audio: audio?.samples ?? [], video: video.frames, options: options, aneResCache: aneWindowCache
+                    audio: audio?.samples ?? [], video: video.frames, lipDepthMM: video.sync.lipDepthMM,
+                    options: options, aneResCache: aneWindowCache
                 )
+                deliverRecording(result.text)
                 setState(.idle)
                 onUtteranceDiagnostics?(result, audio?.diagnostics, video.sync)
             } catch {
+                deliverRecording("")
                 setState(.idle)
                 onStatusMessage?("Decode error: \(error)")
             }
+        }
+    }
+}
+
+extension LiveSessionController {
+    package func trainLipDepth(
+        _ recordings: [LipDepthRecording], progress: @escaping @Sendable (String) -> Void
+    ) async throws -> LipDepthTrial {
+        let loading = LiveSessionState.loading("depth adapter")
+        let idle = stateLock.withLock {
+            guard _state == .idle else { return false }
+            _state = loading
+            return true
+        }
+        guard idle else { throw LipDepthTrainingError("Stop recording before training.") }
+        onStateChange?(loading)
+        let camera = videoSource as? LiveD435Capture
+        camera?.setPaused(true)
+        defer {
+            camera?.setPaused(false)
+            setState(.idle)
+        }
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                decodeQueue.async { [self] in
+                    let training = LipDepthTraining(
+                        engine: engine, modelURL: config.weightsURL, progress: progress,
+                        cancelled: { cancelled.withLock { $0 } }
+                    )
+                    continuation.resume(with: Result { try training.run(recordings) })
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
         }
     }
 
@@ -401,9 +485,9 @@ public final class LiveSessionController: @unchecked Sendable {
             return
         }
         let config = currentConfig
-        let videoSnapshot = config.mode == .asr ? [] : currentSource?.recorder.snapshotAligned(
-            audioStartNs: bounds.startNs, audioEndNs: bounds.endNs, targetFrameCount: targetFrames
-        ) ?? []
+        let video = config.mode == .asr ? nil : currentSource?.recorder.snapshotForDecode(
+            startNs: bounds.startNs, count: targetFrames, includeDepth: currentEngine.hasDepthAdapter
+        )
         partialInFlight = true
         stateLock.unlock()
 
@@ -419,7 +503,8 @@ public final class LiveSessionController: @unchecked Sendable {
             )
             options.collectGates = false
             guard let result = try? engine.decode(
-                audio: bounds.samples, video: videoSnapshot, options: options, aneResCache: aneWindowCache
+                audio: bounds.samples, video: video?.frames ?? [], lipDepthMM: video?.sync.lipDepthMM,
+                options: options, aneResCache: aneWindowCache
             ), isRecording(generation: generation) else { return }
             onPartialResult?(result)
         }

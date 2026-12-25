@@ -23,38 +23,38 @@ final class FlamingoDecoderBlock: Module {
     @ParameterInfo(key: "ff_gate") var ffGate: MLXArray
 
     init(width: Int, heads: Int) {
-        self.attn = WhisperMultiHeadAttention(width: width, heads: heads)
-        self._attnLn.wrappedValue = LayerNorm(dimensions: width)
-        self._crossAttn.wrappedValue = WhisperMultiHeadAttention(width: width, heads: heads)
-        self._crossAttnLn.wrappedValue = LayerNorm(dimensions: width)
-        self.mlp = WhisperMLP(width: width)
-        self._mlpLn.wrappedValue = LayerNorm(dimensions: width)
+        attn = WhisperMultiHeadAttention(width: width, heads: heads)
+        _attnLn.wrappedValue = LayerNorm(dimensions: width)
+        _crossAttn.wrappedValue = WhisperMultiHeadAttention(width: width, heads: heads)
+        _crossAttnLn.wrappedValue = LayerNorm(dimensions: width)
+        mlp = WhisperMLP(width: width)
+        _mlpLn.wrappedValue = LayerNorm(dimensions: width)
 
-        self._gatedXAttn.wrappedValue = WhisperMultiHeadAttention(width: width, heads: heads)
-        self._gatedXAttnLn.wrappedValue = LayerNorm(dimensions: width)
-        self._attnGate.wrappedValue = MLXArray.zeros([1])
-        self._ffLn.wrappedValue = LayerNorm(dimensions: width)
-        self.ff = WhisperMLP(width: width)
-        self._ffGate.wrappedValue = MLXArray.zeros([1])
+        _gatedXAttn.wrappedValue = WhisperMultiHeadAttention(width: width, heads: heads)
+        _gatedXAttnLn.wrappedValue = LayerNorm(dimensions: width)
+        _attnGate.wrappedValue = MLXArray.zeros([1])
+        _ffLn.wrappedValue = LayerNorm(dimensions: width)
+        ff = WhisperMLP(width: width)
+        _ffGate.wrappedValue = MLXArray.zeros([1])
     }
 
     func callAsFunction(
-        _ x: MLXArray,
-        xa: MLXArray,
-        xv: MLXArray?,
+        _ input: MLXArray,
+        xa audio: MLXArray,
+        xv visual: MLXArray?,
         cache: inout DecoderBlockCache
     ) -> MLXArray {
-        var h = x
-        if let xv {
-            let aGate = tanh(attnGate.asType(.float32)).asType(h.dtype)
-            h += gatedXAttn(gatedXAttnLn(h), xa: xv, kvCache: &cache.gatedCrossKV) * aGate
-            let fGate = tanh(ffGate.asType(.float32)).asType(h.dtype)
-            h += ff(ffLn(h)) * fGate
+        var hidden = input
+        if let visual {
+            let attentionScale = tanh(attnGate.asType(.float32)).asType(hidden.dtype)
+            hidden += gatedXAttn(gatedXAttnLn(hidden), xa: visual, kvCache: &cache.gatedCrossKV) * attentionScale
+            let feedForwardScale = tanh(ffGate.asType(.float32)).asType(hidden.dtype)
+            hidden += ff(ffLn(hidden)) * feedForwardScale
         }
-        h += attn(attnLn(h), kvCache: &cache.selfKV)
-        h += crossAttn(crossAttnLn(h), xa: xa, kvCache: &cache.crossKV)
-        h += mlp(mlpLn(h))
-        return h
+        hidden += attn(attnLn(hidden), kvCache: &cache.selfKV)
+        hidden += crossAttn(crossAttnLn(hidden), xa: audio, kvCache: &cache.crossKV)
+        hidden += mlp(mlpLn(hidden))
+        return hidden
     }
 }
 
@@ -65,13 +65,13 @@ final class FlamingoTextDecoder: Module {
     @ModuleInfo(key: "ln") var finalNorm: LayerNorm
 
     init(config: WhisperFlamingoConfig) {
-        let d = config.nTextState
-        self._tokenEmbedding.wrappedValue = Embedding(embeddingCount: config.nVocab, dimensions: d)
-        self._positionalEmbedding.wrappedValue = MLXArray.zeros([config.nTextCtx, d])
-        self.blocks = (0..<config.nTextLayer).map { _ in
-            FlamingoDecoderBlock(width: d, heads: config.nTextHead)
+        let width = config.nTextState
+        _tokenEmbedding.wrappedValue = Embedding(embeddingCount: config.nVocab, dimensions: width)
+        _positionalEmbedding.wrappedValue = MLXArray.zeros([config.nTextCtx, width])
+        blocks = (0 ..< config.nTextLayer).map { _ in
+            FlamingoDecoderBlock(width: width, heads: config.nTextHead)
         }
-        self._finalNorm.wrappedValue = LayerNorm(dimensions: d)
+        _finalNorm.wrappedValue = LayerNorm(dimensions: width)
     }
 
     func emptyCache() -> [DecoderBlockCache] {
@@ -80,18 +80,19 @@ final class FlamingoTextDecoder: Module {
 
     func callAsFunction(
         tokens: MLXArray,
-        xa: MLXArray,
-        xv: MLXArray?,
+        xa audio: MLXArray,
+        xv visual: MLXArray?,
         cache: inout [DecoderBlockCache]
     ) -> MLXArray {
         let offset = cache.first?.selfKV?.keys.dim(2) ?? 0
         let seqLen = tokens.dim(1)
-        var x = (tokenEmbedding(tokens) + positionalEmbedding[offset..<(offset + seqLen), 0...]).asType(xa.dtype)
+        var hidden = (tokenEmbedding(tokens) + positionalEmbedding[offset ..< (offset + seqLen), 0...])
+            .asType(audio.dtype)
 
-        for i in blocks.indices {
-            x = blocks[i](x, xa: xa, xv: xv, cache: &cache[i])
+        for index in blocks.indices {
+            hidden = blocks[index](hidden, xa: audio, xv: visual, cache: &cache[index])
         }
-        return tokenEmbedding.asLinear(finalNorm(x)).asType(.float32)
+        return tokenEmbedding.asLinear(finalNorm(hidden)).asType(.float32)
     }
 
     func gateTanhValues() -> [(layer: Int, attnGateTanh: Float, ffGateTanh: Float)] {

@@ -19,9 +19,30 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
     var cameras: [VideoInputDevice] = []
     var mics: [AudioInputDevice] = []
     var downloading = false
+    private(set) var depthCamera: LiveD435Capture?
+    var depthDetail = LipDepthDetail.face {
+        didSet {
+            if showLipDepth || config.lipDepthEnabled { depthCamera?.lipDepthDetail = depthDetail }
+        }
+    }
 
+    var showLipDepth = false {
+        didSet {
+            depthCamera?.lipDepthDetail = showLipDepth ? depthDetail : nil
+            if !showLipDepth { resetLipDepth() }
+        }
+    }
+
+    var lipDepthMetrics: LipDepthMetricsSummary?
+    var lipDepthSeries: [LipDepthWindowPoint] = []
+    private(set) var depthRecording: LipDepthRecording?
+
+    private var captureCalibration: LipDepthMetricsSummary?
+    private var lastPlotNs: UInt64 = 0
+    var wizard: LipDepthWizard?
+    let lipDepthTracker = LipDepthWindowTracker()
     private var previousModel: URL?
-    private var window: NSWindow?
+    private(set) var window: NSWindow?
     private var keyMonitor: Any?
 
     private init(controller: LiveSessionController) {
@@ -29,10 +50,11 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
         config = controller.config
     }
 
-    static func run(controller: LiveSessionController) {
+    static func run(controller: LiveSessionController, fineTune: Bool = false) {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         let delegate = LiveWindowApp(controller: controller)
+        if fineTune { delegate.wizard = LipDepthWizard(restoreOverlay: false) }
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
     }
@@ -49,21 +71,35 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
     }
 
     private func showWindow() {
-        refreshModels(); refreshCameras(); refreshMics(); bindCallbacks()
+        let lipDepth = config.lipDepthEnabled
+        if !lipDepth {
+            refreshModels()
+            refreshMics()
+        }
+        refreshCameras()
+        if wizard != nil { showLipDepth = true }
+        bindCallbacks()
         let window = NSWindow(contentViewController: NSHostingController(rootView: LiveView(session: self)))
         window.isReleasedWhenClosed = false
-        window.title = "mwhisper live · \(controller.engine.name)"
+        let title = lipDepth ? "Lip Depth Spike (D435i)" : controller.engine.name
+        window.title = "mwhisper live · \(title)"
         window.setContentSize(NSSize(width: 920, height: 760))
         window.center(); window.makeKeyAndOrderFront(nil)
         self.window = window
         NSApp.activate()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.window === self?.window, event.modifierFlags.isDisjoint(with: [.command, .control, .option]),
-                  [" ", "\r", "\u{3}"].contains(event.charactersIgnoringModifiers) else { return event }
-            if !event.isARepeat { self?.controller.toggleRecording() }
-            return nil
+        if !lipDepth {
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard event.window === self?.window, self?.window?.attachedSheet == nil,
+                      !(event.window?.firstResponder is NSTextView),
+                      event.modifierFlags.isDisjoint(with: [.command, .control, .option]),
+                      [" ", "\r", "\u{3}"].contains(event.charactersIgnoringModifiers) else { return event }
+                if !event.isARepeat { self?.toggleRecording() }
+                return nil
+            }
+            log("Window ready — press Space or Enter to record (Cmd+Q or close window to quit).")
+        } else {
+            log("Window ready — Lip Depth Spike (Cmd+Q or close window to quit).")
         }
-        log("Window ready — press Space or Enter to record (Cmd+Q or close window to quit).")
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { true }
@@ -82,8 +118,36 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
         status = message; log(message, error: error)
     }
 
+    private func display(_ value: LiveVideoFrame) {
+        frame = value
+        if let wizard {
+            if state == .idle, wizard.step == .capture {
+                let stability = wizard.stability
+                let calibrated = stability.calibrated
+                stability.observe(value, tracker: lipDepthTracker)
+                if !calibrated, stability.calibrated {
+                    lipDepthMetrics = lipDepthTracker.summary
+                    depthCamera?.setLipDepthBaseline(lipDepthMetrics?.neutralBaselineMM)
+                }
+            }
+            return
+        }
+        guard config.lipDepthEnabled || showLipDepth, let sample = value.lipDepth else { return }
+        let calibrating = lipDepthTracker.isCalibrating
+        lipDepthTracker.append(sample)
+        guard calibrating || sample.hostMonotonicNs &- lastPlotNs >= 100_000_000 else { return }
+        lastPlotNs = sample.hostMonotonicNs
+        lipDepthMetrics = lipDepthTracker.summary
+        lipDepthSeries = lipDepthTracker.series
+        if calibrating, !lipDepthTracker.isCalibrating {
+            depthCamera?.setLipDepthBaseline(lipDepthMetrics?.neutralBaselineMM)
+        }
+    }
+
     private func bindCallbacks() {
-        controller.onVideoFrame = { [weak self] value in DispatchQueue.main.async { self?.frame = value } }
+        controller.onVideoFrame = { [weak self] value in
+            DispatchQueue.main.async { self?.display(value) }
+        }
         controller.onAudioStats = { [weak self] level, decibels in
             DispatchQueue.main.async { self?.level = level; self?.micDb = decibels }
         }
@@ -100,6 +164,15 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
                 )
             }
         }
+        controller.onLipDepthRecording = { [weak self] sample in
+            DispatchQueue.main.async {
+                guard let self, let calibration = self.captureCalibration else { return }
+                var recording = sample
+                recording.neutralMM = calibration.neutralBaselineMM
+                recording.baselineSDMM = calibration.calibratedBaselineSDMM
+                self.depthRecording = recording
+            }
+        }
         controller.onUtteranceDiagnostics = { [weak self] result, audio, sync in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -114,10 +187,34 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
         }
     }
 
+    func toggleRecording() {
+        guard controller.state == state else { return }
+        if state == .idle {
+            if let wizard {
+                wizard.stability.expire(tracker: lipDepthTracker)
+                guard wizard.step == .capture, wizard.stability.ready else { return }
+                wizard.message = ""
+            }
+            guard lipDepthMetrics?.isCalibrating != true else { return }
+            guard depthRecording == nil else {
+                status = "Save or discard the previous sample first."
+                return
+            }
+            captureCalibration = showLipDepth ? lipDepthMetrics : nil
+        }
+        controller.toggleRecording()
+    }
+
     private func update(_ next: LiveSessionState) {
         state = next
         switch next {
-        case .idle: caption = ""; status = "Ready — press Space or Enter to record"
+        case .idle:
+            caption = ""
+            status = captureCalibration?.isCalibrated == true && depthRecording == nil
+                ? "Incomplete video or missing depth. Check tracking and record again."
+                : "Ready — press Space or Enter to record"
+            if captureCalibration != nil { wizard?.review(depthRecording) }
+            captureCalibration = nil
         case .recording:
             caption = visualOnly ? "LIVE: reading lips…" : "LIVE: listening…"
             status = "Recording — press Space or Enter to stop"
@@ -127,7 +224,9 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
     }
 
     var visualOnly: Bool { config.mode == .vsr }
+}
 
+extension LiveWindowApp {
     func setLanguage(_ language: String) {
         controller.setLanguage(language); config = controller.config; report("Language: \(config.language)")
     }
@@ -214,6 +313,11 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
     func refreshCameras() {
         cameras = controller.listVideoDevices()
         cameraName = controller.selectedCameraName ?? "Off"
+        let camera = controller.videoSource as? LiveD435Capture
+        if camera !== depthCamera {
+            if showLipDepth { showLipDepth = false }
+            depthCamera = camera
+        }
     }
 
     func refreshMics() {
@@ -243,6 +347,51 @@ final class LiveWindowApp: NSObject, NSApplicationDelegate {
         } catch { report("Mic switch failed: \(error)", error: true) }
         refreshMics()
     }
+
+    func beginWizard() {
+        guard state == .idle, depthRecording == nil, depthCamera != nil,
+              config.mode != .asr, config.language == "en" else { return }
+        wizard = LipDepthWizard(restoreOverlay: showLipDepth)
+        showLipDepth = true
+        resetLipDepth()
+    }
+
+    func calibrateLipDepthNeutral() {
+        depthCamera?.setLipDepthBaseline(nil)
+        lipDepthTracker.startCalibration(targetValidFrames: 50)
+        lipDepthMetrics = lipDepthTracker.summary
+        lipDepthSeries = lipDepthTracker.series
+    }
+
+    func discardTake() {
+        depthRecording = nil
+        status = "Ready — press Space or Enter to record"
+    }
+
+    func resetLipDepth() {
+        lastPlotNs = 0
+        depthCamera?.setLipDepthBaseline(nil)
+        lipDepthTracker.reset()
+        lipDepthMetrics = lipDepthTracker.summary
+        lipDepthSeries = lipDepthTracker.series
+    }
+
+    func saveDepthRecording() async {
+        guard let window, let recording = depthRecording else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "lip-depth-\(Int(Date().timeIntervalSince1970)).safetensors"
+        panel.message = "Review the spoken words before saving the mouth crops, depth and any recorded audio."
+        let reference = NSTextField(string: recording.hypothesis)
+        reference.placeholderString = "What did you say?"
+        reference.frame.size = NSSize(width: 420, height: 24)
+        panel.accessoryView = reference
+        guard await panel.beginSheetModal(for: window) == .OK, let url = panel.url else { return }
+        do {
+            try await recording.save(to: url, transcript: reference.stringValue)
+            depthRecording = nil
+            report("Saved \(recording.frames.count) frames to \(url.lastPathComponent)")
+        } catch { report(error.localizedDescription, error: true) }
+    }
 }
 
 private struct LiveView: View {
@@ -250,43 +399,24 @@ private struct LiveView: View {
     @State private var resources = "Sampling resources…"
 
     var body: some View {
-        let decibels = session.micDb <= -90 ? "silent" : String(format: "%.0f dB", session.micDb)
-        let mic = session.visualOnly ? "Mic off · VSR" : "Mic: \(session.micName) (\(decibels))"
+        if session.config.lipDepthEnabled {
+            LipDepthView(session: session)
+        } else {
+            standardBody
+        }
+    }
+
+    private var standardBody: some View {
         VStack(spacing: 8) {
-            preview
-            VStack(alignment: .leading, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(session.frame?.metrics(camera: session.cameraName) ?? "Video: waiting for frames…")
-                    Text("\(mic)  |  Last: \(session.lastDecode)")
-                    Text(resources).help("CPU 100% = one core. RAM includes shared MLX. GPU covers the whole Mac.")
-                }
-                .font(.system(.caption, design: .monospaced)).lineLimit(1)
-                .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-                selectors.disabled(session.state != .idle)
-                HStack {
-                    Text(session.status).lineLimit(1).help(session.status)
-                    Spacer()
-                    if !session.visualOnly {
-                        ProgressView(value: session.level).tint(session.level > 0.8 ? .orange : .green)
-                            .frame(width: 100).accessibilityLabel("Microphone level")
-                    }
-                    Button(recordButton.title) { session.controller.toggleRecording() }
-                        .disabled(!recordButton.enabled)
-                }
-                Text(session.caption).lineLimit(1).truncationMode(.head).foregroundStyle(.yellow)
-                    .font(.system(.callout, design: .monospaced, weight: .semibold))
-                ScrollViewReader { reader in
-                    ScrollView {
-                        Text(session.transcript.joined(separator: "\n"))
-                            .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(8).id("transcript")
-                    }
-                    .frame(height: 150).background(.background, in: RoundedRectangle(cornerRadius: 6))
-                    .onChange(of: session.transcript.count) { reader.scrollTo("transcript", anchor: .bottom) }
-                }
+            HStack(spacing: 0) {
+                preview
+                if session.showLipDepth { LipDepthInspector(session: session) }
             }
-            .padding([.horizontal, .bottom], 14)
+            if let wizard = session.wizard {
+                LipDepthWizardView(session: session, wizard: wizard)
+            } else {
+                controls
+            }
         }
         .frame(minWidth: 680, minHeight: 680)
         .task {
@@ -299,6 +429,67 @@ private struct LiveView: View {
                 try? await Task.sleep(for: .seconds(1))
             }
         }
+    }
+
+    @ViewBuilder private var controls: some View {
+        @Bindable var session = session
+        let decibels = session.micDb <= -90 ? "silent" : String(format: "%.0f dB", session.micDb)
+        let mic = session.visualOnly ? "Mic off · VSR" : "Mic: \(session.micName) (\(decibels))"
+        VStack(alignment: .leading, spacing: 8) {
+            if session.depthRecording != nil {
+                HStack {
+                    Text("Unsaved sample").font(.headline)
+                    Spacer()
+                    Button("Discard", role: .destructive, action: session.discardTake)
+                    Button("Save Sample…") { Task { await session.saveDepthRecording() } }
+                }
+            }
+            if session.showLipDepth {
+                LipDepthView(session: session).recordingPanel
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session.frame?.metrics(camera: session.cameraName) ?? "Video: waiting for frames…")
+                Text("\(mic)  |  Last: \(session.lastDecode)")
+                Text(resources).help("CPU 100% = one core. RAM includes shared MLX. GPU covers the whole Mac.")
+            }
+            .font(.system(.caption, design: .monospaced)).lineLimit(1)
+            .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+            selectors.disabled(session.state != .idle || session.depthRecording != nil)
+            HStack {
+                Text(session.status).lineLimit(1).help(session.status)
+                Spacer()
+                if session.depthCamera != nil {
+                    Button("Fine-tune…", action: session.beginWizard)
+                        .disabled(session.state != .idle || session.depthRecording != nil
+                            || session.config.mode == .asr || session.config.language != "en")
+                        .help("Collect labeled English VSR or AVSR clips and fine-tune the depth adapter locally.")
+                    Toggle("Lip Depth", isOn: $session.showLipDepth)
+                        .fixedSize()
+                        .disabled(session.state != .idle)
+                        .help("Measure lip motion and use calibrated depth when a trained adapter is loaded.")
+                }
+                if !session.visualOnly {
+                    ProgressView(value: session.level).tint(session.level > 0.8 ? .orange : .green)
+                        .frame(width: 100).accessibilityLabel("Microphone level")
+                }
+                Button(recordButton.title) { session.toggleRecording() }
+                    .disabled(!recordButton.enabled)
+            }
+            Text(session.caption).lineLimit(1).truncationMode(.head).foregroundStyle(.yellow)
+                .font(.system(.callout, design: .monospaced, weight: .semibold))
+            ScrollViewReader { reader in
+                ScrollView {
+                    Text(session.transcript.joined(separator: "\n"))
+                        .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(8).id("transcript")
+                }
+                .frame(height: session.showLipDepth ? 80 : 150)
+                .background(.background, in: RoundedRectangle(cornerRadius: 6))
+                .onChange(of: session.transcript.count) { reader.scrollTo("transcript", anchor: .bottom) }
+            }
+        }
+        .padding([.horizontal, .bottom], 14)
     }
 
     private var selectors: some View {
@@ -360,7 +551,7 @@ private struct LiveView: View {
 
     private var recordButton: (title: String, enabled: Bool) {
         switch session.state {
-        case .idle: ("Start Recording", true)
+        case .idle: ("Start Recording", session.depthRecording == nil && session.lipDepthMetrics?.isCalibrating != true)
         case .recording: ("Stop & Decode", true)
         case .decoding: ("Decoding…", false)
         case .loading: ("Loading…", false)
@@ -374,44 +565,63 @@ private struct LiveView: View {
         }
         return USR2Variant.allCases.first { $0.filename == url.lastPathComponent }.map { "\($0.name) · VSR" } ?? stem
     }
+
     private var preview: some View {
-        ZStack {
-            Color(white: 0.08)
-            if let frame = session.frame, let image = frame.cameraImage {
-                Image(decorative: image, scale: 1).resizable().scaledToFit()
-                    .overlay { GeometryReader { proxy in frame.outline(in: proxy.size) } }
-            } else { Text("Waiting for camera frames…").foregroundStyle(.gray) }
-        }
-        .overlay(alignment: .topLeading) {
-            VStack(alignment: .leading) {
-                Text("\(session.config.mode.rawValue) · \(session.config.language)  ·  "
-                    + (session.frame?.tracking ?? "Mouth: waiting"))
-                    .foregroundStyle(session.frame?.trackingColor ?? .gray)
-                switch session.state {
-                case let .recording(start):
-                    Text("● REC \(start, style: .timer) · \(session.frame?.recordedFrameCount ?? 0) frames")
-                        .foregroundStyle(.red)
-                case .decoding, .loading: Text(session.status).foregroundStyle(.yellow)
-                case .idle: EmptyView()
+        session.cameraPreview
+            .overlay(alignment: .topLeading) {
+                VStack(alignment: .leading) {
+                    Text("\(session.config.mode.rawValue) · \(session.config.language)  ·  "
+                        + (session.frame?.tracking ?? "Mouth: waiting"))
+                        .foregroundStyle(session.frame?.trackingColor ?? .gray)
+                    switch session.state {
+                    case let .recording(start):
+                        Text("● REC \(start, style: .timer) · \(session.frame?.recordedFrameCount ?? 0) frames")
+                            .foregroundStyle(.red)
+                    case .decoding, .loading: Text(session.status).foregroundStyle(.yellow)
+                    case .idle: EmptyView()
+                    }
                 }
+                .padding(8).background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 8)).padding()
             }
-            .padding(8).background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 8)).padding()
-        }
-        .overlay(alignment: .topTrailing) {
-            if let frame = session.frame, let crop = frame.mouthImage {
-                VStack {
-                    Image(decorative: crop, scale: 1).interpolation(.none).resizable().frame(width: 176, height: 176)
+            .overlay(alignment: .topTrailing) {
+                if let frame = session.frame, let crop = frame.mouthImage {
+                    let edge: CGFloat = session.showLipDepth ? 112 : 176
+                    VStack {
+                        Image(decorative: crop, scale: 1).interpolation(.none).resizable().frame(
+                            width: edge,
+                            height: edge
+                        )
                         .border(frame.trackingColor, width: 2)
-                    Text("88×88 crop").foregroundStyle(.white)
+                        Text("88×88 crop").foregroundStyle(.white)
+                    }
+                    .background(.black.opacity(0.75)).padding()
                 }
-                .background(.black.opacity(0.75)).padding()
             }
-        }
-        .font(.system(.callout, design: .monospaced, weight: .semibold))
+            .font(.system(.callout, design: .monospaced, weight: .semibold))
     }
 }
 
-private extension LiveVideoFrame {
+extension LiveWindowApp {
+    var cameraPreview: some View {
+        ZStack {
+            Color(white: 0.08)
+            if let frame, let image = frame.cameraImage {
+                Image(decorative: image, scale: 1).resizable().scaledToFit()
+                    .overlay {
+                        if showLipDepth || config.lipDepthEnabled {
+                            LipDepthView.samplingOverlay(frame)
+                        } else {
+                            GeometryReader { proxy in frame.outline(in: proxy.size) }
+                        }
+                    }
+            } else {
+                Text("Waiting for camera frames…").foregroundStyle(.gray)
+            }
+        }
+    }
+}
+
+extension LiveVideoFrame {
     var trackingColor: Color {
         switch crop.status {
         case .tracked where poseOk != false: .green
@@ -422,7 +632,7 @@ private extension LiveVideoFrame {
 
     var tracking: String {
         switch crop.status {
-        case .tracked: "Mouth: tracked"
+        case .tracked: poseOk == false ? "Mouth: off-axis" : "Mouth: tracked"
         case let .fallback(missed): "Mouth: fallback (\(missed))"
         case .lost: "Mouth: lost"
         }

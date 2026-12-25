@@ -1,0 +1,338 @@
+import MWhisperFlamingo
+import SwiftUI
+
+@MainActor @Observable
+final class LipDepthWizard {
+    enum Step: Int {
+        case capture = 1, review, dataset, training, results
+    }
+
+    static let prompts = [
+        "I said see. I said Sue.",
+        "I said tea. I said two.",
+        "I said sheet. I said shoot.",
+        "We wore blue shoes.",
+        "She sees six seals."
+    ]
+
+    let restoreOverlay: Bool
+    var stability = LipDepthStability()
+    var step = Step.capture
+    var reference = ""
+    var message = ""
+    struct Clip: Identifiable {
+        let id: URL
+        var take: LipDepthRecording
+        var label: String {
+            get { take.transcript ?? "" }
+            set { take.transcript = newValue }
+        }
+    }
+
+    var clips = [Clip]()
+    var trial: LipDepthTrial?
+    var saving = false
+    var progress = ""
+    var trainingTask: Task<Void, Never>?
+    private var directory: URL?
+    private(set) var promptIndex = 0
+
+    init(restoreOverlay: Bool) {
+        self.restoreOverlay = restoreOverlay
+    }
+
+    var prompt: String { Self.prompts[promptIndex] }
+    var finished: Bool { promptIndex == Self.prompts.count }
+
+    func review(_ recording: LipDepthRecording?) {
+        guard let recording else {
+            message = "Missing depth, frozen video or incomplete capture. Check tracking and repeat this line."
+            return
+        }
+        reference = prompt
+        message = recording.qualityIssue ?? ""
+        step = .review
+    }
+
+    func save(_ session: LiveWindowApp) async {
+        guard var recording = session.depthRecording, recording.qualityIssue == nil, !saving else { return }
+        saving = true
+        defer { saving = false }
+        if directory == nil {
+            guard let window = session.window else { return }
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canCreateDirectories = true
+            panel.canChooseFiles = false
+            panel.message = "Choose a folder for the reviewed mouth crops, depth and any recorded audio."
+            panel.prompt = "Save Here"
+            guard await panel.beginSheetModal(for: window) == .OK else { return }
+            directory = panel.url
+        }
+        guard let directory else { return }
+        let name = "lip-depth-\(UUID().uuidString)-\(recording.mode.rawValue).safetensors"
+        do {
+            let url = directory.appendingPathComponent(name)
+            try await recording.save(to: url, transcript: reference)
+            recording.transcript = reference
+            clips.append(Clip(id: url, take: recording))
+            session.discardTake()
+            promptIndex += 1
+            step = finished ? .dataset : .capture
+            message = ""
+        } catch { message = error.localizedDescription }
+    }
+
+    func chooseClips(_ session: LiveWindowApp) async {
+        guard let window = session.window else { return }
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.directoryURL = session.config.weightsURL.deletingLastPathComponent()
+        panel.message = "Select reviewed \(session.config.mode.rawValue.uppercased()) lip-depth recordings."
+        panel.prompt = "Use Selected Clips"
+        guard await panel.beginSheetModal(for: window) == .OK else { return }
+        guard panel.urls.allSatisfy({ $0.pathExtension == "safetensors" }) else {
+            message = "Choose only .safetensors recordings."
+            return
+        }
+        let urls = panel.urls
+        saving = true
+        step = .dataset
+        message = "Reading recordings…"
+        defer { saving = false }
+        do {
+            let mode = session.config.mode
+            clips = try await Task.detached(priority: .userInitiated) {
+                try urls.map { url in
+                    let take = try LipDepthRecording.load(from: url)
+                    guard take.mode == mode, take.language == "en" else {
+                        throw CocoaError(.fileReadCorruptFile, userInfo: [
+                            NSLocalizedDescriptionKey: "Choose English \(mode.rawValue.uppercased()) clips only."
+                        ])
+                    }
+                    return Clip(id: url, take: take)
+                }
+            }.value
+            message = ""
+        } catch { message = error.localizedDescription }
+    }
+
+    func train(_ controller: LiveSessionController) {
+        guard step == .dataset, trainingTask == nil else { return }
+        progress = "Preparing recordings…"
+        step = .training
+        message = ""
+        trainingTask = Task {
+            defer { trainingTask = nil }
+            do {
+                let result = try await controller.trainLipDepth(clips.map(\.take)) { [self] update in
+                    DispatchQueue.main.async { self.progress = update }
+                }
+                try Task.checkCancellation()
+                trial = result
+                step = .results
+            } catch {
+                step = .dataset
+                message = Task.isCancelled ? "Training cancelled." : error.localizedDescription
+            }
+        }
+    }
+
+    func install(_ trial: LipDepthTrial, window: NSWindow?) async {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Install this depth adapter?"
+        let replace = FileManager.default.fileExists(atPath: trial.destination.path)
+        alert.informativeText = "\(replace ? "Replace" : "Create") \(trial.destination.path)\n"
+            + "Reload the model to use it. Your base checkpoint stays unchanged."
+        alert.addButton(withTitle: replace ? "Replace Adapter" : "Install Adapter")
+        alert.addButton(withTitle: "Cancel")
+        guard await alert.beginSheetModal(for: window) == .alertFirstButtonReturn else { return }
+        do {
+            try trial.weights.write(to: trial.destination, options: .atomic)
+            message = "Adapter saved. Reload the model and calibrate Lip Depth to use it."
+        } catch { message = error.localizedDescription }
+    }
+}
+
+struct LipDepthWizardView: View {
+    let session: LiveWindowApp
+    @Bindable var wizard: LipDepthWizard
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Fine-tune lip depth · \(wizard.step.rawValue)/5", systemImage: "waveform.path.ecg")
+                    .font(.headline)
+                Text(session.visualOnly ? "VSR · Mic off" : "AVSR · \(session.micName)")
+                    .foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                if wizard.step == .training {
+                    Button("Cancel Training") { wizard.trainingTask?.cancel() }
+                } else {
+                    Button(wizard.step == .results ? "Done" : "Exit Wizard") {
+                        if !wizard.stability.calibrated { session.resetLipDepth() }
+                        session.wizard = nil
+                        session.showLipDepth = wizard.restoreOverlay
+                    }
+                    .disabled(session.state != .idle || wizard.saving)
+                }
+            }
+            Divider()
+            switch wizard.step {
+            case .capture: capture
+            case .review: review
+            case .dataset: dataset
+            case .training:
+                ProgressView(wizard.progress).progressViewStyle(.linear)
+                Text("Camera paused. Only the depth adapter is being updated.").foregroundStyle(.secondary)
+            case .results:
+                if let trial = wizard.trial { results(trial) }
+            }
+            if !wizard.message.isEmpty {
+                Text(wizard.message).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .task {
+            while !Task.isCancelled {
+                if wizard.step == .capture, session.state == .idle {
+                    wizard.stability.expire(tracker: session.lipDepthTracker)
+                }
+                try? await Task.sleep(for: .milliseconds(125))
+            }
+        }
+    }
+
+    @ViewBuilder private var capture: some View {
+        let stability = wizard.stability
+        if session.state == .idle {
+            HStack {
+                Text(stability.stage).font(.headline)
+                ProgressView(value: stability.progress).tint(stability.ready ? .green : .accentColor)
+                if let noise = session.lipDepthMetrics?.calibratedBaselineSDMM {
+                    Text(String(format: "Noise %.2f mm", noise)).monospacedDigit()
+                }
+            }
+            Text(stability.guidance).foregroundStyle(.secondary)
+        }
+        if stability.calibrated {
+            Text("Line \(wizard.promptIndex + 1) of \(LipDepthWizard.prompts.count)").font(.caption)
+            Text(wizard.prompt).font(.title.bold()).textSelection(.enabled)
+        }
+        if session.state != .idle {
+            Text(session.caption).lineLimit(2)
+        }
+        HStack {
+            if session.state == .idle {
+                Button("Use Saved Clips…") { Task { await wizard.chooseClips(session) } }
+                if stability.calibrated {
+                    Button("Recalibrate") {
+                        session.resetLipDepth()
+                        wizard.stability = LipDepthStability()
+                    }
+                }
+            }
+            Spacer()
+            if !session.visualOnly {
+                ProgressView(value: session.level).frame(width: 92).accessibilityLabel("Microphone level")
+            }
+            Text("Space or Enter").font(.caption).foregroundStyle(.secondary)
+            Button(session.state == .idle ? "Record" : "Stop & Decode", action: session.toggleRecording)
+                .buttonStyle(.borderedProminent)
+                .disabled(session.state == .decoding || (session.state == .idle && !stability.ready))
+        }
+    }
+
+    @ViewBuilder private var review: some View {
+        if let take = session.depthRecording {
+            let valid = take.depthMM.count { $0 != nil }
+            Text("Review line \(wizard.promptIndex + 1) · \(valid)/\(take.frames.count) frames with depth")
+                .font(.headline)
+            Text("Model prediction   \(take.hypothesis.isEmpty ? "—" : take.hypothesis)")
+                .foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
+            TextField("Words you spoke", text: $wizard.reference).textFieldStyle(.roundedBorder)
+            HStack {
+                Text("Correct the words before saving.").foregroundStyle(.secondary)
+                Spacer()
+                Button("Retake") {
+                    session.discardTake()
+                    wizard.message = ""
+                    wizard.step = .capture
+                }
+                Button("Save & Continue") { Task { await wizard.save(session) } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(take.qualityIssue != nil || WhisperTextNormalizer.normalize(wizard.reference).isEmpty)
+            }
+            .disabled(wizard.saving)
+        }
+    }
+
+    private var dataset: some View {
+        let takes = wizard.clips.map(\.take)
+        let holdout = LipDepthRecording.heldOutPrompts(takes)
+        let ready = Set(takes.map(\.promptWords)).count >= 3
+            && takes.allSatisfy { !$0.promptWords.isEmpty && $0.qualityIssue == nil }
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Review \(takes.count) recordings").font(.title2.bold())
+            Text("Use at least three different lines. Correct labels for this run or remove poor takes. "
+                + "Original files stay unchanged.")
+            ScrollView {
+                VStack(alignment: .leading) {
+                    ForEach($wizard.clips) { $clip in
+                        HStack {
+                            Text(holdout.contains(clip.take.promptWords) ? "Held out" : "Train")
+                                .frame(width: 65, alignment: .leading)
+                            TextField("Spoken words", text: $clip.label)
+                                .textFieldStyle(.roundedBorder).help(clip.id.lastPathComponent)
+                            Button("Remove") { wizard.clips.removeAll { $0.id == clip.id } }
+                        }
+                        if let issue = clip.take.qualityIssue {
+                            Text(issue).foregroundStyle(.orange).font(.caption)
+                        }
+                    }
+                }
+            }.frame(height: 140)
+            HStack {
+                Button("Choose Clips…") { Task { await wizard.chooseClips(session) } }
+                if !wizard.finished { Button("Resume Recording") { wizard.step = .capture } }
+                Spacer()
+                Button("Train & Evaluate Locally") { wizard.train(session.controller) }
+                    .buttonStyle(.borderedProminent).disabled(!ready)
+            }
+        }.disabled(wizard.saving)
+    }
+
+    private func results(_ trial: LipDepthTrial) -> some View {
+        let baseline = trial.wer(\.baseline)
+        let adapted = trial.wer(\.adapted)
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Word error rate · \(trial.trainingCount) training clips · \(trial.comparisons.count) held out")
+                .font(.headline)
+            Text(String(format: "Baseline %.1f%%     Adapter %.1f%%", baseline * 100, adapted * 100))
+                .font(.title2.bold()).monospacedDigit()
+            if let first = trial.loss.first, let last = trial.loss.last {
+                Text(String(format: "Training loss %.3f → %.3f", first, last)).foregroundStyle(.secondary)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(trial.comparisons.indices, id: \.self) { index in
+                        let row = trial.comparisons[index]
+                        Text("Reference   \(row.reference)\nBaseline     \(row.baseline)\nAdapter      \(row.adapted)")
+                            .textSelection(.enabled)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(height: 100)
+            HStack {
+                Text(adapted < baseline ? "Lower error on this split." : "No improvement. Keep the baseline.")
+                Spacer()
+                Button("Change Clips") {
+                    wizard.trial = nil
+                    wizard.message = ""
+                    wizard.step = .dataset
+                }
+                Button("Install Adapter…") { Task { await wizard.install(trial, window: session.window) } }
+            }
+        }
+    }
+}

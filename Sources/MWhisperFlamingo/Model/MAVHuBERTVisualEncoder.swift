@@ -3,10 +3,10 @@ import MLXNN
 
 final class ResNetDownsample: Module, UnaryLayer {
     @ModuleInfo(key: "0") var conv: Conv2d
-    @ModuleInfo(key: "1") var bn: EvalBatchNorm
+    @ModuleInfo(key: "1") var batchNorm: EvalBatchNorm
 
     init(inChannels: Int, outChannels: Int, stride: Int) {
-        self._conv.wrappedValue = Conv2d(
+        _conv.wrappedValue = Conv2d(
             inputChannels: inChannels,
             outputChannels: outChannels,
             kernelSize: 1,
@@ -14,11 +14,11 @@ final class ResNetDownsample: Module, UnaryLayer {
             padding: 0,
             bias: false
         )
-        self._bn.wrappedValue = EvalBatchNorm(outChannels)
+        _batchNorm.wrappedValue = EvalBatchNorm(outChannels)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        bn(conv(x))
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
+        batchNorm(conv(input))
     }
 }
 
@@ -32,7 +32,7 @@ final class ResNetBasicBlock: Module, UnaryLayer {
     let downsample: ResNetDownsample?
 
     init(inChannels: Int, outChannels: Int, stride: Int = 1, downsample: ResNetDownsample? = nil, swish: Bool) {
-        self.conv1 = Conv2d(
+        conv1 = Conv2d(
             inputChannels: inChannels,
             outputChannels: outChannels,
             kernelSize: 3,
@@ -40,9 +40,9 @@ final class ResNetBasicBlock: Module, UnaryLayer {
             padding: 1,
             bias: false
         )
-        self.bn1 = EvalBatchNorm(outChannels)
-        self.relu1 = swish ? SiLU() : PReLU(count: outChannels)
-        self.conv2 = Conv2d(
+        bn1 = EvalBatchNorm(outChannels)
+        relu1 = swish ? SiLU() : PReLU(count: outChannels)
+        conv2 = Conv2d(
             inputChannels: outChannels,
             outputChannels: outChannels,
             kernelSize: 3,
@@ -50,14 +50,14 @@ final class ResNetBasicBlock: Module, UnaryLayer {
             padding: 1,
             bias: false
         )
-        self.bn2 = EvalBatchNorm(outChannels)
-        self.relu2 = swish ? SiLU() : PReLU(count: outChannels)
+        bn2 = EvalBatchNorm(outChannels)
+        relu2 = swish ? SiLU() : PReLU(count: outChannels)
         self.downsample = downsample
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let out = bn2(conv2(relu1(bn1(conv1(x)))))
-        return relu2(out + (downsample.map { $0(x) } ?? x))
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
+        let out = bn2(conv2(relu1(bn1(conv1(input)))))
+        return relu2(out + (downsample.map { $0(input) } ?? input))
     }
 }
 
@@ -68,19 +68,19 @@ final class ResNetTrunk: Module, UnaryLayer {
     let layer4: [ResNetBasicBlock]
 
     init(swish: Bool = false) {
-        self.layer1 = Self.makeLayer(inChannels: 64, outChannels: 64, stride: 1, swish: swish)
-        self.layer2 = Self.makeLayer(inChannels: 64, outChannels: 128, stride: 2, swish: swish)
-        self.layer3 = Self.makeLayer(inChannels: 128, outChannels: 256, stride: 2, swish: swish)
-        self.layer4 = Self.makeLayer(inChannels: 256, outChannels: 512, stride: 2, swish: swish)
+        layer1 = Self.makeLayer(inChannels: 64, outChannels: 64, stride: 1, swish: swish)
+        layer2 = Self.makeLayer(inChannels: 64, outChannels: 128, stride: 2, swish: swish)
+        layer3 = Self.makeLayer(inChannels: 128, outChannels: 256, stride: 2, swish: swish)
+        layer4 = Self.makeLayer(inChannels: 256, outChannels: 512, stride: 2, swish: swish)
     }
 
     private static func makeLayer(inChannels: Int, outChannels: Int, stride: Int, swish: Bool) -> [ResNetBasicBlock] {
-        let ds: ResNetDownsample? = (stride != 1 || inChannels != outChannels)
+        let downsample: ResNetDownsample? = (stride != 1 || inChannels != outChannels)
             ? ResNetDownsample(inChannels: inChannels, outChannels: outChannels, stride: stride)
             : nil
         return [
             ResNetBasicBlock(
-                inChannels: inChannels, outChannels: outChannels, stride: stride, downsample: ds, swish: swish
+                inChannels: inChannels, outChannels: outChannels, stride: stride, downsample: downsample, swish: swish
             ),
             ResNetBasicBlock(
                 inChannels: outChannels, outChannels: outChannels, stride: 1, downsample: nil, swish: swish
@@ -88,20 +88,20 @@ final class ResNetTrunk: Module, UnaryLayer {
         ]
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let h = [layer1, layer2, layer3, layer4].joined().reduce(x) { $1($0) }
-        return h.mean(axes: [1, 2])
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
+        let hidden = [layer1, layer2, layer3, layer4].joined().reduce(input) { $1($0) }
+        return hidden.mean(axes: [1, 2])
     }
 }
 
 final class Frontend3D: Module, UnaryLayer {
     @ModuleInfo(key: "0") var conv: Conv3d
-    @ModuleInfo(key: "1") var bn: EvalBatchNorm
+    @ModuleInfo(key: "1") var batchNorm: EvalBatchNorm
     @ModuleInfo(key: "2") var relu: any UnaryLayer
     private let maxPool = MaxPool3d(kernelSize: [1, 3, 3], stride: [1, 2, 2], padding: [0, 1, 1])
 
     init(swish: Bool = false) {
-        self._conv.wrappedValue = Conv3d(
+        _conv.wrappedValue = Conv3d(
             inputChannels: 1,
             outputChannels: 64,
             kernelSize: [5, 7, 7],
@@ -109,12 +109,12 @@ final class Frontend3D: Module, UnaryLayer {
             padding: [2, 3, 3],
             bias: false
         )
-        self._bn.wrappedValue = EvalBatchNorm(64)
-        self._relu.wrappedValue = swish ? SiLU() : PReLU(count: 64)
+        _batchNorm.wrappedValue = EvalBatchNorm(64)
+        _relu.wrappedValue = swish ? SiLU() : PReLU(count: 64)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        maxPool(relu(bn(conv(x))))
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
+        maxPool(relu(batchNorm(conv(input))))
     }
 }
 
@@ -123,34 +123,26 @@ final class ResEncoder: Module, UnaryLayer {
     let trunk: ResNetTrunk
 
     init(swish: Bool = false) {
-        self.frontend3D = Frontend3D(swish: swish)
-        self.trunk = ResNetTrunk(swish: swish)
+        frontend3D = Frontend3D(swish: swish)
+        trunk = ResNetTrunk(swish: swish)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
         // Input NDHWC: [B, T_v, 88, 88, 1] -> [B, T_v, 22, 22, 64]
-        let h = frontend3D(x)
-        let tLen = h.dim(1)
-        let pooled = trunk(h.reshaped(x.dim(0) * tLen, h.dim(2), h.dim(3), h.dim(4)))
-        return pooled.reshaped(x.dim(0), tLen, 512)
+        let hidden = frontend3D(input)
+        let tLen = hidden.dim(1)
+        let pooled = trunk(hidden.reshaped(input.dim(0) * tLen, hidden.dim(2), hidden.dim(3), hidden.dim(4)))
+        return pooled.reshaped(input.dim(0), tLen, 512)
     }
 }
 
-final class FeatureExtractorVideo: Module, UnaryLayer {
+final class FeatureExtractorVideo: Module {
     let resnet: ResEncoder
     let proj: Linear
 
     init(embedDim: Int) {
-        self.resnet = ResEncoder()
-        self.proj = Linear(512, embedDim, bias: true)
-    }
-
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        project(resnet(x))
-    }
-
-    func project(_ resnetFeatures: MLXArray) -> MLXArray {
-        proj(resnetFeatures)
+        resnet = ResEncoder()
+        proj = Linear(512, embedDim, bias: true)
     }
 }
 
@@ -158,7 +150,7 @@ final class PosConv: Module, UnaryLayer {
     @ModuleInfo(key: "0") var conv: Conv1d
 
     init(embedDim: Int, kernelSize: Int = 128, groups: Int = 16) {
-        self._conv.wrappedValue = Conv1d(
+        _conv.wrappedValue = Conv1d(
             inputChannels: embedDim,
             outputChannels: embedDim,
             kernelSize: kernelSize,
@@ -169,11 +161,11 @@ final class PosConv: Module, UnaryLayer {
         )
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let tLen = x.dim(1)
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
+        let tLen = input.dim(1)
         // SamePad for even kernel size (k=128, pad=64): drop trailing frame.
-        let y = conv(x)[0..., 0..<tLen, 0...]
-        return gelu(y)
+        let cropped = conv(input)[0..., 0 ..< tLen, 0...]
+        return gelu(cropped)
     }
 }
 
@@ -187,23 +179,20 @@ final class FairseqTransformerLayer: Module, UnaryLayer {
 
     init(embedDim: Int, ffnDim: Int, heads: Int, layerNormFirst: Bool) {
         self.layerNormFirst = layerNormFirst
-        self._selfAttn.wrappedValue = FairseqMultiHeadAttention(width: embedDim, heads: heads)
-        self._selfAttnLayerNorm.wrappedValue = LayerNorm(dimensions: embedDim)
-        self.fc1 = Linear(embedDim, ffnDim, bias: true)
-        self.fc2 = Linear(ffnDim, embedDim, bias: true)
-        self._finalLayerNorm.wrappedValue = LayerNorm(dimensions: embedDim)
+        _selfAttn.wrappedValue = FairseqMultiHeadAttention(width: embedDim, heads: heads)
+        _selfAttnLayerNorm.wrappedValue = LayerNorm(dimensions: embedDim)
+        fc1 = Linear(embedDim, ffnDim, bias: true)
+        fc2 = Linear(ffnDim, embedDim, bias: true)
+        _finalLayerNorm.wrappedValue = LayerNorm(dimensions: embedDim)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        var h = x
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
         if layerNormFirst {
-            h = h + selfAttn(selfAttnLayerNorm(h))
-            h = h + fc2(gelu(fc1(finalLayerNorm(h))))
-        } else {
-            h = selfAttnLayerNorm(h + selfAttn(h))
-            h = finalLayerNorm(h + fc2(gelu(fc1(h))))
+            let hidden = input + selfAttn(selfAttnLayerNorm(input))
+            return hidden + fc2(gelu(fc1(finalLayerNorm(hidden))))
         }
-        return h
+        let hidden = selfAttnLayerNorm(input + selfAttn(input))
+        return finalLayerNorm(hidden + fc2(gelu(fc1(hidden))))
     }
 }
 
@@ -215,24 +204,24 @@ final class FairseqTransformerEncoder: Module, UnaryLayer {
 
     init(embedDim: Int, ffnDim: Int, heads: Int, numLayers: Int, layerNormFirst: Bool) {
         self.layerNormFirst = layerNormFirst
-        self._posConv.wrappedValue = PosConv(embedDim: embedDim, kernelSize: 128, groups: 16)
-        self.layers = (0..<numLayers).map { _ in
+        _posConv.wrappedValue = PosConv(embedDim: embedDim, kernelSize: 128, groups: 16)
+        layers = (0 ..< numLayers).map { _ in
             FairseqTransformerLayer(embedDim: embedDim, ffnDim: ffnDim, heads: heads, layerNormFirst: layerNormFirst)
         }
-        self._layerNorm.wrappedValue = LayerNorm(dimensions: embedDim)
+        _layerNorm.wrappedValue = LayerNorm(dimensions: embedDim)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        var h = x + posConv(x)
+    func callAsFunction(_ input: MLXArray) -> MLXArray {
+        var hidden = input + posConv(input)
         if !layerNormFirst {
-            h = layerNorm(h)
+            hidden = layerNorm(hidden)
         }
-        h = layers.reduce(h) { $1($0) }
-        return layerNormFirst ? layerNorm(h) : h
+        hidden = layers.reduce(hidden) { $1($0) }
+        return layerNormFirst ? layerNorm(hidden) : hidden
     }
 }
 
-final class MAVHuBERTVisualEncoder: Module, UnaryLayer {
+final class MAVHuBERTVisualEncoder: Module {
     @ModuleInfo(key: "feature_extractor_video") var featureExtractorVideo: FeatureExtractorVideo
     @ModuleInfo(key: "layer_norm") var layerNorm: LayerNorm
     @ModuleInfo(key: "post_extract_proj") var postExtractProj: Linear
@@ -240,26 +229,22 @@ final class MAVHuBERTVisualEncoder: Module, UnaryLayer {
     let videoLayerNormDim: Int
 
     init(config: WhisperFlamingoConfig) {
-        let d = config.nVideoState
-        self.videoLayerNormDim = config.videoLayerNormDim
-        self._featureExtractorVideo.wrappedValue = FeatureExtractorVideo(embedDim: config.videoFeatureDim)
-        self._layerNorm.wrappedValue = LayerNorm(dimensions: config.videoLayerNormDim)
-        self._postExtractProj.wrappedValue = Linear(config.videoLayerNormDim, d, bias: true)
-        self.encoder = FairseqTransformerEncoder(
-            embedDim: d,
-            ffnDim: d * 4,
+        let width = config.nVideoState
+        videoLayerNormDim = config.videoLayerNormDim
+        _featureExtractorVideo.wrappedValue = FeatureExtractorVideo(embedDim: config.videoFeatureDim)
+        _layerNorm.wrappedValue = LayerNorm(dimensions: config.videoLayerNormDim)
+        _postExtractProj.wrappedValue = Linear(config.videoLayerNormDim, width, bias: true)
+        encoder = FairseqTransformerEncoder(
+            embedDim: width,
+            ffnDim: width * 4,
             heads: config.nVideoHead,
             numLayers: config.nVideoLayer,
             layerNormFirst: config.layerNormFirst
         )
     }
 
-    func callAsFunction(_ video: MLXArray) -> MLXArray {
-        forwardFromResNet(featureExtractorVideo.resnet(video))
-    }
-
     func forwardFromResNet(_ resnetFeatures: MLXArray) -> MLXArray {
-        let featuresVideo = featureExtractorVideo.project(resnetFeatures)
+        let featuresVideo = featureExtractorVideo.proj(resnetFeatures)
         let padDim = videoLayerNormDim - featuresVideo.dim(-1)
         var fused = featuresVideo
         if padDim > 0 {
