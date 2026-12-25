@@ -158,6 +158,7 @@ public final class LiveAudioCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
     }
 
     func receive(_ sampleBuffer: CMSampleBuffer) {
+        guard onAudioStats != nil || lock.withLock({ isRecording && samples.count < Self.maxSamples }) else { return }
         guard let format = sampleBuffer.formatDescription?.audioStreamBasicDescription,
               format.mSampleRate == Double(AudioPreprocessor.sampleRate), format.mChannelsPerFrame == 1,
               format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
@@ -181,7 +182,8 @@ public final class LiveAudioCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
             samples.append(contentsOf: chunk)
             endNs = timestamp + UInt64(chunk.count) * 1_000_000_000 / UInt64(AudioPreprocessor.sampleRate)
         }
+        guard let onAudioStats else { return }
         let rms = vDSP.rootMeanSquare(values)
-        onAudioStats?(min(1, rms * 4.5), AudioConditioner.toDb(rms))
+        onAudioStats(min(1, rms * 4.5), AudioConditioner.toDb(rms))
     }
 }

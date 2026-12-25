@@ -100,8 +100,20 @@ public final class LiveSessionController: @unchecked Sendable {
     private var streamingTimer: DispatchSourceTimer?
 
     @LockedCallback public var onStateChange: (@Sendable (LiveSessionState) -> Void)?
-    @LockedCallback public var onVideoFrame: (@Sendable (LiveVideoFrame) -> Void)?
-    @LockedCallback public var onAudioStats: (@Sendable (_ level: Float, _ rmsDb: Float) -> Void)?
+    private var frameHandler: (@Sendable (LiveVideoFrame) -> Void)?
+    public var onVideoFrame: (@Sendable (LiveVideoFrame) -> Void)? {
+        get { stateLock.withLock { frameHandler } }
+        set {
+            stateLock.withLock {
+                frameHandler = newValue
+                currentSource?.onFrame = newValue
+            }
+        }
+    }
+    public var onAudioStats: (@Sendable (_ level: Float, _ rmsDb: Float) -> Void)? {
+        get { audioCapture.onAudioStats }
+        set { audioCapture.onAudioStats = newValue }
+    }
     @LockedCallback public var onPartialResult: (@Sendable (DecodeResult) -> Void)?
     @LockedCallback public var onUtteranceDiagnostics:
         (@Sendable (DecodeResult, AudioDiagnostics?, AVSyncDiagnostics) -> Void)?
@@ -149,11 +161,6 @@ public final class LiveSessionController: @unchecked Sendable {
         }
 
         persistentD435Source = currentSource as? LiveD435Capture
-        self.audioCapture.onAudioStats = { [weak self] level, rmsDb in
-            self?.onAudioStats?(level, rmsDb)
-        }
-        self.videoSource?.onFrame = forwardFrame
-        attachANEPrecomputer(to: self.videoSource)
     }
 
     public func startCapture() throws {
@@ -230,8 +237,6 @@ public final class LiveSessionController: @unchecked Sendable {
             let (previousSource, parkedD435) = stateLock.withLock {
                 (currentSource, persistentD435Source)
             }
-            previousSource?.onFrame = nil
-            (previousSource as? RecordingCaptureSource)?.recorder.onFiveFrameWindow = nil
             if let parkedD435, previousSource === parkedD435 {
                 parkedD435.setPaused(true)
             } else {
@@ -243,38 +248,35 @@ public final class LiveSessionController: @unchecked Sendable {
                 switch device.kind {
                 case .d435i:
                     if let d435 = parkedD435, d435.isStreamAlive {
-                        d435.onFrame = self.forwardFrame
                         d435.setPaused(false)
                         newSource = d435
                     } else {
                         let d435 = try LiveD435Capture(includePreviewImage: includePreview)
-                        d435.onFrame = self.forwardFrame
                         try d435.start()
                         newSource = d435
                     }
                 case .avCamera(let uniqueID):
                     let cam = try LiveCameraCapture(cameraQuery: uniqueID, includePreviewImage: includePreview)
-                    cam.onFrame = self.forwardFrame
                     try cam.start()
                     newSource = cam
                 }
                 stateLock.withLock {
+                    previousSource?.onFrame = nil
+                    (previousSource as? RecordingCaptureSource)?.recorder.onFiveFrameWindow = nil
+                    newSource.onFrame = frameHandler
                     currentSource = newSource
                     if let d435 = newSource as? LiveD435Capture { persistentD435Source = d435 }
                 }
-                self.attachANEPrecomputer(to: newSource)
                 self.setState(.idle)
                 completion(.success(newSource.selectedCameraName))
             } catch {
                 if let prev = previousSource {
-                    prev.onFrame = self.forwardFrame
                     if let parkedD435, prev === parkedD435, parkedD435.isStreamAlive {
                         parkedD435.setPaused(false)
                     } else {
                         try? prev.start()
                     }
                 }
-                self.attachANEPrecomputer(to: previousSource)
                 self.setState(.idle)
                 completion(.failure(error))
             }
@@ -366,6 +368,9 @@ public final class LiveSessionController: @unchecked Sendable {
             recordingGeneration += 1
             let gen = recordingGeneration
             partialInFlight = false
+            if let source = currentSource as? RecordingCaptureSource {
+                source.recorder.onFiveFrameWindow = currentConfig.mode == .asr ? nil : precomputeWindow
+            }
             currentSource?.beginUtterance(atNs: fenceNs)
             recordingStartNs = fenceNs
             if !currentEngine.visualOnly { audioCapture.beginUtterance(atNs: fenceNs) }
@@ -494,12 +499,12 @@ public final class LiveSessionController: @unchecked Sendable {
             stateLock.unlock()
             return
         }
-        let videoSnapshot = currentSource?.currentRecordedFramesSnapshot(
+        let config = currentConfig
+        let videoSnapshot: [[Float]] = config.mode == .asr ? [] : currentSource?.currentRecordedFramesSnapshot(
             audioStartNs: bounds.startNs,
             audioEndNs: bounds.endNs,
             targetFrameCount: targetFrames
         ) ?? []
-        let config = currentConfig
         partialInFlight = true
         stateLock.unlock()
 
@@ -519,9 +524,8 @@ public final class LiveSessionController: @unchecked Sendable {
         }
     }
 
-    private func attachANEPrecomputer(to source: (any LiveVideoCaptureSource)?) {
-        guard let recording = source as? RecordingCaptureSource else { return }
-        recording.recorder.onFiveFrameWindow = { [weak self] fiveFrames in
+    private var precomputeWindow: @Sendable ([[Float]]) -> Void {
+        { [weak self] fiveFrames in
             guard let self, let ane = engine.aneResEncoder else { return }
             self.aneWindowCache.enqueueLiveWindow(fiveFrames, encoder: ane)
         }
@@ -556,10 +560,6 @@ public final class LiveSessionController: @unchecked Sendable {
             code: code,
             userInfo: [NSLocalizedDescriptionKey: message]
         )
-    }
-
-    private var forwardFrame: @Sendable (LiveVideoFrame) -> Void {
-        { [weak self] frame in self?.onVideoFrame?(frame) }
     }
 
     private func setState(_ newState: LiveSessionState) {

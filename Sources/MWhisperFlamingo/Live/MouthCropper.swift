@@ -28,10 +28,10 @@ public struct MouthROI: Sendable, Equatable {
             (half, half),
             (-half, half)
         ]
-        return local.map { (u, v) in
+        return local.map { localX, localY in
             (
-                x: centerX + u * cosR - v * sinR,
-                y: centerY + u * sinR + v * cosR
+                x: centerX + localX * cosR - localY * sinR,
+                y: centerY + localX * sinR + localY * cosR
             )
         }
     }
@@ -61,6 +61,7 @@ public final class MouthCropper {
 
     private var smoothedROI: MouthROI?
     private var missedFrames: Int = 0
+    private let landmarkRequest = VNDetectFaceLandmarksRequest()
 
     static let neutralNormalized = [Float](repeating: 0, count: VideoPreprocessor.cropPixels)
     static let neutralGrayscale = [UInt8](
@@ -120,27 +121,23 @@ public final class MouthCropper {
         let height = Double(CVPixelBufferGetHeight(pixelBuffer))
         guard width > 0, height > 0 else { return nil }
 
-        let request = VNDetectFaceLandmarksRequest()
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         do {
-            try handler.perform([request])
+            try handler.perform([landmarkRequest])
         } catch {
             return nil
         }
 
-        guard let observation = request.results?.max(by: {
+        guard let observation = landmarkRequest.results?.max(by: {
             $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height
         }), let landmarks = observation.landmarks else {
             return nil
         }
         let box = observation.boundingBox
+        let imageSize = CGSize(width: width, height: height)
 
         func toTopDownPixels(_ region: VNFaceLandmarkRegion2D) -> [(x: Double, y: Double)] {
-            region.normalizedPoints.map { p in
-                let nx = Double(box.origin.x) + Double(p.x) * Double(box.size.width)
-                let ny = Double(box.origin.y) + Double(p.y) * Double(box.size.height)
-                return (x: nx * width, y: (1.0 - ny) * height)
-            }
+            region.pointsInImage(imageSize: imageSize).map { (x: Double($0.x), y: height - Double($0.y)) }
         }
 
         func centroid(_ pts: [(x: Double, y: Double)]) -> (x: Double, y: Double)? {
@@ -157,10 +154,13 @@ public final class MouthCropper {
         if let mouthCenter = centroid(lipPoints) {
             cx = mouthCenter.x
             cy = mouthCenter.y
-            for i in 0..<lipPoints.count {
-                for j in (i + 1)..<lipPoints.count {
-                    let d = hypot(lipPoints[j].x - lipPoints[i].x, lipPoints[j].y - lipPoints[i].y)
-                    if d > mouthWidth { mouthWidth = d }
+            for first in 0..<lipPoints.count {
+                for second in (first + 1)..<lipPoints.count {
+                    let dist = hypot(
+                        lipPoints[second].x - lipPoints[first].x,
+                        lipPoints[second].y - lipPoints[first].y
+                    )
+                    if dist > mouthWidth { mouthWidth = dist }
                 }
             }
         } else {

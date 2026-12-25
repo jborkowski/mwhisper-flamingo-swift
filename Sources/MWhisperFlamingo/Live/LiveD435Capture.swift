@@ -22,9 +22,13 @@ public enum LiveD435CaptureError: Error, CustomStringConvertible {
 }
 
 final class TrackedFace: FaceLandmarkDetecting {
+    private static let outerLip = [
+        61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146
+    ]
     private let detector: FaceLandmarkDetecting
     private(set) var missed = 0
     private var points: [LandmarkPoint] = []
+    private var depths: [Float] = []
     private var previousCenter: (point: SIMD3<Float>, ns: UInt64)?
 
     init(_ detector: FaceLandmarkDetecting) { self.detector = detector }
@@ -54,12 +58,9 @@ final class TrackedFace: FaceLandmarkDetecting {
         let sharp = variance == 0 || variance >= 18
         let intr = raw.intrinsics
         guard missed == 0, let depth = raw.z16Data, intr.fx > 1, intr.fy > 1 else { return sharp }
-        let lip = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146]
         var sum = SIMD3<Float>.zero
         var count: Float = 0
-        var depths: [Float] = []
-        depths.reserveCapacity(9)
-        for index in lip where index < points.count {
+        for index in Self.outerLip where index < points.count {
             let point = points[index]
             let pixelX = min(raw.width - 1, max(0, Int((point.x * Float(raw.width)).rounded())))
             let pixelY = min(raw.height - 1, max(0, Int((point.y * Float(raw.height)).rounded())))
@@ -253,7 +254,8 @@ public final class LiveD435Capture: RecordingCaptureSource {
             }
             do {
                 try autoreleasepool {
-                    guard let (raw, step) = try pipeline.step(timeoutMs: 250, captureDiagnostics: includePreviewImage),
+                    let preview = includePreviewImage && onFrame != nil
+                    guard let (raw, step) = try pipeline.step(timeoutMs: 250, captureDiagnostics: preview),
                           step.pacedOut, lock.withLock({ isRunning && !isPaused }) else { return }
                     publish(raw, step)
                 }

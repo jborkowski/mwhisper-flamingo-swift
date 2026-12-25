@@ -84,7 +84,6 @@ public protocol LiveVideoCaptureSource: AnyObject {
     var onFrame: (@Sendable (LiveVideoFrame) -> Void)? { get set }
     func start() throws
     func stop()
-    func beginUtterance()
     func beginUtterance(atNs fenceNs: UInt64)
     func endUtterance(
         audioStartNs: UInt64,
@@ -96,10 +95,6 @@ public protocol LiveVideoCaptureSource: AnyObject {
         audioEndNs: UInt64,
         targetFrameCount: Int
     ) -> [[Float]]
-}
-
-extension LiveVideoCaptureSource {
-    public func beginUtterance(atNs fenceNs: UInt64) { beginUtterance() }
 }
 
 public struct LiveVideoFrame: Sendable {
@@ -139,7 +134,6 @@ public protocol RecordingCaptureSource: LiveVideoCaptureSource {
 }
 
 extension RecordingCaptureSource {
-    public func beginUtterance() { recorder.begin() }
     public func beginUtterance(atNs fenceNs: UInt64) { recorder.begin(atNs: fenceNs) }
     public func endUtterance(
         audioStartNs: UInt64,
@@ -203,15 +197,6 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func end() -> [[Float]] {
-        lock.lock()
-        defer { lock.unlock() }
-        isRecording = false
-        let recorded = frames.map(\.normalized88x88)
-        frames.removeAll(keepingCapacity: true)
-        return recorded
-    }
-
     public func end(
         audioStartNs: UInt64,
         audioEndNs: UInt64,
@@ -230,12 +215,6 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
             targetFrameCount: targetFrameCount,
             maxHoldSlots: maxHoldSlots
         )
-    }
-
-    public func snapshot() -> [[Float]] {
-        lock.lock()
-        defer { lock.unlock() }
-        return frames.map(\.normalized88x88)
     }
 
     public func snapshotAligned(
@@ -611,17 +590,17 @@ public final class LiveCameraCapture: NSObject, RecordingCaptureSource, AVCaptur
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let crop = mouthCropper.process(pixelBuffer: pixelBuffer)
 
-        var cgImage: CGImage?
-        if includePreviewImage {
-            _ = VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImage)
-        }
-
         let recordedCount = recorder.append(
             crop.status == .lost ? nil : crop.normalized88x88,
             timestampNs: hostNs,
             poseOk: crop.status == .tracked
         )
-        onFrame?(LiveVideoFrame(
+        guard let onFrame else { return }
+        var cgImage: CGImage?
+        if includePreviewImage {
+            _ = VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImage)
+        }
+        onFrame(LiveVideoFrame(
             cameraImage: cgImage,
             crop: crop,
             recordedFrameCount: recordedCount,
