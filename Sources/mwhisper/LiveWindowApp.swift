@@ -40,6 +40,12 @@ private final class CameraPreviewView: NSView {
         needsDisplay = true
     }
 
+    func clearFrame() {
+        self.currentFrame = nil
+        self.mouthCGImage = nil
+        needsDisplay = true
+    }
+
     private static func makeGrayscaleCGImage(from pixels: [UInt8], size: Int) -> CGImage? {
         guard pixels.count == size * size else { return nil }
         let data = Data(pixels)
@@ -308,6 +314,8 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     private var langPopup: NSPopUpButton!
     private var langOptions: [String] = []
     private var modePopup: NSPopUpButton!
+    private var cameraPopup: NSPopUpButton!
+    private var cameraDevices: [VideoInputDevice] = []
     private var micPopup: NSPopUpButton!
     private var micDevices: [AudioInputDevice] = []
     private var levelBar: LevelBarView!
@@ -389,6 +397,14 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         modePopup.addItem(withTitle: "asr")
         modePopup.selectItem(at: controller.config.mode == .avsr ? 0 : 1)
 
+        cameraPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        cameraPopup.controlSize = .small
+        cameraPopup.font = NSFont.systemFont(ofSize: 11)
+        cameraPopup.target = self
+        cameraPopup.action = #selector(handleCameraChanged)
+        cameraPopup.translatesAutoresizingMaskIntoConstraints = false
+        reloadCameraMenu()
+
         micPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         micPopup.controlSize = .small
         micPopup.font = NSFont.systemFont(ofSize: 11)
@@ -397,11 +413,23 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         micPopup.translatesAutoresizingMaskIntoConstraints = false
         reloadMicMenu()
 
-        let selectorsRow = NSStackView(views: [modelPopup, langPopup, modePopup, micPopup])
-        selectorsRow.orientation = .horizontal
-        selectorsRow.alignment = .centerY
-        selectorsRow.spacing = 8
-        selectorsRow.translatesAutoresizingMaskIntoConstraints = false
+        let modelRow = NSStackView(views: [makeSelectorLabel("Model:"), modelPopup, langPopup, modePopup])
+        modelRow.orientation = .horizontal
+        modelRow.alignment = .centerY
+        modelRow.spacing = 8
+        modelRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let devicesRow = NSStackView(views: [makeSelectorLabel("Cam:"), cameraPopup, makeSelectorLabel("Mic:"), micPopup])
+        devicesRow.orientation = .horizontal
+        devicesRow.alignment = .centerY
+        devicesRow.spacing = 8
+        devicesRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let selectorsStack = NSStackView(views: [modelRow, devicesRow])
+        selectorsStack.orientation = .vertical
+        selectorsStack.alignment = .leading
+        selectorsStack.spacing = 6
+        selectorsStack.translatesAutoresizingMaskIntoConstraints = false
 
         statusLabel = NSTextField(labelWithString: "Ready — press Space or Enter to record")
         statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
@@ -447,7 +475,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         let contentView = NSView()
         contentView.addSubview(previewView)
         contentView.addSubview(metricsBox)
-        contentView.addSubview(selectorsRow)
+        contentView.addSubview(selectorsStack)
         contentView.addSubview(controlsRow)
         contentView.addSubview(liveCaptionLabel)
         contentView.addSubview(scrollView)
@@ -467,16 +495,17 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             metricsStack.leadingAnchor.constraint(equalTo: metricsBox.leadingAnchor, constant: 10),
             metricsStack.trailingAnchor.constraint(equalTo: metricsBox.trailingAnchor, constant: -10),
 
-            selectorsRow.topAnchor.constraint(equalTo: metricsBox.bottomAnchor, constant: 8),
-            selectorsRow.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
-            selectorsRow.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -14),
+            selectorsStack.topAnchor.constraint(equalTo: metricsBox.bottomAnchor, constant: 8),
+            selectorsStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+            selectorsStack.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -14),
 
-            modelPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 300),
+            modelPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 340),
             langPopup.widthAnchor.constraint(equalToConstant: 64),
             modePopup.widthAnchor.constraint(equalToConstant: 72),
-            micPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 240),
+            cameraPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 280),
+            micPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 280),
 
-            controlsRow.topAnchor.constraint(equalTo: selectorsRow.bottomAnchor, constant: 6),
+            controlsRow.topAnchor.constraint(equalTo: selectorsStack.bottomAnchor, constant: 6),
             controlsRow.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
             controlsRow.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
 
@@ -495,13 +524,13 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         ])
 
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 920, height: 730),
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 760),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = "mwhisper live · \(controller.engine.model.config.presetName)"
-        window.minSize = NSSize(width: 680, height: 640)
+        window.minSize = NSSize(width: 680, height: 660)
         window.contentView = contentView
         window.delegate = self
         window.center()
@@ -601,6 +630,63 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         fflush(stdout)
     }
 
+    private func makeSelectorLabel(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }
+
+    private func reloadCameraMenu() {
+        cameraDevices = controller.listVideoDevices()
+        cameraPopup.removeAllItems()
+        var selectedIdx = 0
+        let activeID = controller.selectedCameraID
+        for (idx, dev) in cameraDevices.enumerated() {
+            cameraPopup.addItem(withTitle: dev.name)
+            if dev.id == activeID {
+                selectedIdx = idx
+            }
+        }
+        cameraPopup.addItem(withTitle: "Refresh Cameras…")
+        if !cameraDevices.isEmpty {
+            cameraPopup.selectItem(at: selectedIdx)
+        }
+    }
+
+    @objc private func handleCameraChanged() {
+        let idx = cameraPopup.indexOfSelectedItem
+        if idx >= cameraDevices.count {
+            reloadCameraMenu()
+            return
+        }
+        let chosen = cameraDevices[idx]
+        if chosen.id == controller.selectedCameraID {
+            return
+        }
+        previewView.clearFrame()
+        videoMetricsLabel.stringValue = "Video: switching to \(chosen.name)…"
+        controller.switchVideoDevice(chosen) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let name):
+                    print("Camera switched: \(name)")
+                    fflush(stdout)
+                    self.statusLabel.stringValue = "Camera: \(name)"
+                    self.reloadCameraMenu()
+                case .failure(let error):
+                    let msg = "Camera switch failed: \(error.localizedDescription)"
+                    fputs("\(msg)\n", stderr)
+                    fflush(stderr)
+                    self.statusLabel.stringValue = msg
+                    self.reloadCameraMenu()
+                }
+            }
+        }
+    }
+
     private func reloadMicMenu() {
         micDevices = LiveAudioCapture.listInputDevices()
         micPopup.removeAllItems()
@@ -640,7 +726,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     }
 
     private func updateVideoMetricsLabel(frame: LiveVideoFrame) {
-        let src = frame.warpModeLabel.map { "D435i (\($0))" } ?? "Camera"
+        let src = frame.warpModeLabel.map { "D435i (\($0))" } ?? (controller.selectedCameraName ?? "Camera")
         let fpsStr = frame.videoFPS.map { String(format: "%.1f fps", $0) } ?? "—"
         let poseStr: String
         if let yaw = frame.yawDeg, let pitch = frame.pitchDeg {
@@ -739,12 +825,14 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             recordButton.title = "Start Recording"
             recordButton.isEnabled = true
             modelPopup.isEnabled = true
+            cameraPopup.isEnabled = true
             liveCaptionLabel.isHidden = true
         case .recording:
             statusLabel.stringValue = "Recording — press Space or Enter to stop"
             recordButton.title = "Stop & Decode"
             recordButton.isEnabled = true
             modelPopup.isEnabled = false
+            cameraPopup.isEnabled = false
             liveCaptionLabel.isHidden = false
             liveCaptionLabel.stringValue = "LIVE: listening…"
         case .decoding:
@@ -752,11 +840,13 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             recordButton.title = "Decoding…"
             recordButton.isEnabled = false
             modelPopup.isEnabled = false
+            cameraPopup.isEnabled = false
         case .loading(let name):
             statusLabel.stringValue = "Loading \(name)…"
             recordButton.title = "Loading…"
             recordButton.isEnabled = false
             modelPopup.isEnabled = false
+            cameraPopup.isEnabled = false
             liveCaptionLabel.isHidden = true
         }
     }

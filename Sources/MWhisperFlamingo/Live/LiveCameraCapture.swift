@@ -29,7 +29,25 @@ public enum LiveCameraCaptureError: Error, CustomStringConvertible {
     }
 }
 
+public enum VideoInputKind: Sendable, Equatable {
+    case d435i
+    case avCamera(uniqueID: String)
+}
+
+public struct VideoInputDevice: Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let kind: VideoInputKind
+
+    public init(id: String, name: String, kind: VideoInputKind) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+    }
+}
+
 public protocol LiveVideoCaptureSource: AnyObject {
+    var selectedCameraID: String { get }
     var selectedCameraName: String { get }
     var onFrame: ((LiveVideoFrame) -> Void)? { get set }
     func start() throws
@@ -84,6 +102,7 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
     public static let maxDurationSec: Int = 30
     public static let maxFrames: Int = maxDurationSec * 25 // 750 frames at 25 fps
 
+    public private(set) var selectedCameraID: String
     public private(set) var selectedCameraName: String
     public let includePreviewImage: Bool
     public var onFrame: ((LiveVideoFrame) -> Void)?
@@ -108,6 +127,7 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
         let candidates = try Self.selectCameras(matching: cameraQuery)
         self.candidateDevices = candidates
         self.device = candidates[0]
+        self.selectedCameraID = candidates[0].uniqueID
         self.selectedCameraName = candidates[0].localizedName
         self.includePreviewImage = includePreviewImage
         super.init()
@@ -156,6 +176,9 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
     public static func selectCameras(matching query: String?) throws -> [AVCaptureDevice] {
         let devices = discoverCameras()
         if let query = query?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
+            if let exact = devices.first(where: { $0.uniqueID == query }) {
+                return [exact]
+            }
             let needle = query.lowercased()
             if let match = devices.first(where: {
                 $0.localizedName.lowercased().contains(needle) || $0.uniqueID.lowercased().contains(needle)
@@ -273,6 +296,7 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
             throw LiveCameraCaptureError.cannotAddInput(selectedCameraName)
         }
         self.device = activeDevice
+        self.selectedCameraID = activeDevice.uniqueID
         self.selectedCameraName = activeDevice.localizedName
 
         // Request native 25 fps when supported; FramePacer still paces all streams (e.g., 30 fps cameras).

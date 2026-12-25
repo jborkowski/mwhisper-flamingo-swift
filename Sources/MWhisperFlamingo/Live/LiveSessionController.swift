@@ -43,8 +43,23 @@ public final class LiveSessionController {
     public private(set) var config: LiveSessionConfig
     public private(set) var engine: MWhisperFlamingoEngine
     public let audioCapture: LiveAudioCapture
-    public let videoSource: (any LiveVideoCaptureSource)?
+    public private(set) var videoSource: (any LiveVideoCaptureSource)?
+    private var persistentD435Source: LiveD435Capture?
     public var cameraCapture: LiveCameraCapture? { videoSource as? LiveCameraCapture }
+
+    public var selectedCameraID: String? {
+        stateLock.lock()
+        let id = videoSource?.selectedCameraID
+        stateLock.unlock()
+        return id
+    }
+
+    public var selectedCameraName: String? {
+        stateLock.lock()
+        let name = videoSource?.selectedCameraName
+        stateLock.unlock()
+        return name
+    }
 
     private let stateLock = NSLock()
     private let decodeQueue = DispatchQueue(label: "mwhisper.live.decode", qos: .userInitiated)
@@ -75,7 +90,9 @@ public final class LiveSessionController {
         self.audioCapture = LiveAudioCapture()
         if config.mode == .avsr || config.includePreviewImage {
             if let pipePath = config.d435PipePath?.trimmingCharacters(in: .whitespacesAndNewlines), !pipePath.isEmpty {
-                self.videoSource = try LiveD435Capture(fifoPath: pipePath, includePreviewImage: config.includePreviewImage)
+                let d435 = try LiveD435Capture(fifoPath: pipePath, includePreviewImage: config.includePreviewImage)
+                self.persistentD435Source = d435
+                self.videoSource = d435
             } else {
                 let trimmedQuery = config.cameraQuery?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let loweredQuery = trimmedQuery?.lowercased() ?? ""
@@ -130,8 +147,130 @@ public final class LiveSessionController {
 
     public func stopCapture() {
         stopStreamingTimer()
-        videoSource?.stop()
+        stateLock.lock()
+        let current = videoSource
+        let parked = persistentD435Source
+        stateLock.unlock()
+        current?.stop()
+        if let parked, parked !== current {
+            parked.stop()
+        }
         audioCapture.stop()
+    }
+
+    public func listVideoDevices() -> [VideoInputDevice] {
+        stateLock.lock()
+        let parkedD435 = persistentD435Source
+        let currentSource = videoSource
+        stateLock.unlock()
+
+        var devices: [VideoInputDevice] = []
+        if parkedD435?.isStreamAlive == true
+            || (currentSource is LiveD435Capture)
+            || LiveD435Capture.isRealSenseConnectedOnUSB() {
+            devices.append(VideoInputDevice(
+                id: LiveD435Capture.deviceID,
+                name: "Intel RealSense D435i (RGB-D 3D)",
+                kind: .d435i
+            ))
+        }
+        for dev in LiveCameraCapture.discoverCameras() {
+            devices.append(VideoInputDevice(
+                id: dev.uniqueID,
+                name: dev.localizedName,
+                kind: .avCamera(uniqueID: dev.uniqueID)
+            ))
+        }
+        return devices
+    }
+
+    public func switchVideoDevice(
+        _ device: VideoInputDevice,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        stateLock.lock()
+        guard _state == .idle else {
+            stateLock.unlock()
+            let err = NSError(
+                domain: "MWhisperFlamingo.Live",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Stop recording before switching cameras."]
+            )
+            completion(.failure(err))
+            return
+        }
+        if videoSource?.selectedCameraID == device.id {
+            let activeName = videoSource?.selectedCameraName ?? device.name
+            stateLock.unlock()
+            completion(.success(activeName))
+            return
+        }
+        _state = .loading(device.name)
+        recordingGeneration += 1
+        let previousSource = videoSource
+        let parkedD435 = persistentD435Source
+        let includePreview = config.includePreviewImage
+        stateLock.unlock()
+        onStateChange?(.loading(device.name))
+
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            previousSource?.onFrame = nil
+            if let parkedD435, previousSource === parkedD435 {
+                parkedD435.setPaused(true)
+            } else {
+                previousSource?.stop()
+            }
+
+            do {
+                let newSource: any LiveVideoCaptureSource
+                switch device.kind {
+                case .d435i:
+                    if let d435 = parkedD435, d435.isStreamAlive {
+                        d435.onFrame = { [weak self] frame in
+                            self?.onVideoFrame?(frame)
+                        }
+                        d435.setPaused(false)
+                        newSource = d435
+                    } else {
+                        let d435 = try LiveD435Capture(includePreviewImage: includePreview)
+                        d435.onFrame = { [weak self] frame in
+                            self?.onVideoFrame?(frame)
+                        }
+                        try d435.start()
+                        newSource = d435
+                    }
+                case .avCamera(let uniqueID):
+                    let cam = try LiveCameraCapture(cameraQuery: uniqueID, includePreviewImage: includePreview)
+                    cam.onFrame = { [weak self] frame in
+                        self?.onVideoFrame?(frame)
+                    }
+                    try cam.start()
+                    newSource = cam
+                }
+                self.stateLock.lock()
+                self.videoSource = newSource
+                self.stateLock.unlock()
+                self.setState(.idle)
+                completion(.success(newSource.selectedCameraName))
+            } catch {
+                if let prev = previousSource {
+                    prev.onFrame = { [weak self] frame in
+                        self?.onVideoFrame?(frame)
+                    }
+                    if let parkedD435, prev === parkedD435, parkedD435.isStreamAlive {
+                        parkedD435.setPaused(false)
+                    } else {
+                        try? prev.start()
+                    }
+                }
+                self.stateLock.lock()
+                self.videoSource = previousSource
+                self.stateLock.unlock()
+                self.setState(.idle)
+                completion(.failure(error))
+            }
+        }
     }
 
     public func setLanguage(_ language: String) {

@@ -608,6 +608,8 @@ public enum D435StreamHelper {
 /// When running as a normal user (`geteuid() != 0`), it spawns `sudo -n <self> d435-stream`
 /// over an anonymous pipe so Microphone TCC remains owned by the logged-in user.
 public final class LiveD435Capture: LiveVideoCaptureSource {
+    public static let deviceID = "realsense-d435i"
+    public let selectedCameraID: String = LiveD435Capture.deviceID
     public let selectedCameraName = "Intel RealSense D435i (RGB-D 3D, 25 fps)"
     public var onFrame: ((LiveVideoFrame) -> Void)?
 
@@ -624,12 +626,35 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
     private let lock = NSLock()
 
     private var isRunning = false
+    private var isPaused = false
+    private var streamEnded = false
     private var fifoClosed = false
     private var isRecording = false
     private var recordedFrames: [[Float]] = []
     private var fpsWindowStart: Double = 0
     private var fpsFrameCount: Int = 0
     private var currentFPS: Double = 0
+
+    public var isStreamAlive: Bool {
+        lock.lock()
+        let alive = isRunning && !streamEnded
+        lock.unlock()
+        return alive
+    }
+
+    public func setPaused(_ paused: Bool) {
+        lock.lock()
+        isPaused = paused
+        if paused {
+            isRecording = false
+            recordedFrames.removeAll(keepingCapacity: true)
+        } else {
+            fpsWindowStart = 0
+            fpsFrameCount = 0
+            currentFPS = 0
+        }
+        lock.unlock()
+    }
 
     private static let neutralNormalized = [Float](repeating: 0, count: VideoPreprocessor.cropPixels)
     private static let neutralGrayscale = [UInt8](
@@ -947,6 +972,11 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
     }
 
     private func runHelperLoop(readFd: Int32) {
+        defer {
+            lock.lock()
+            streamEnded = true
+            lock.unlock()
+        }
         var hdrBytes = [UInt8](repeating: 0, count: D435StreamProtocol.frameHeaderBytes)
         var tensorRaw = [UInt8](repeating: 0, count: VideoPreprocessor.cropPixels * 4)
         var roi96Buf = [UInt8](repeating: 0, count: 96 * 96)
@@ -961,23 +991,12 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
                 break
             }
 
-            var tensorFloats: [Float]? = nil
             if hdr.tensorByteCount > 0 {
                 let ok = tensorRaw.withUnsafeMutableBytes { raw in
                     guard let base = raw.baseAddress else { return false }
                     return D435StreamProtocol.readExact(fd: readFd, buffer: base, count: hdr.tensorByteCount)
                 }
                 guard ok else { break }
-                let count = hdr.tensorByteCount / 4
-                var out = [Float](repeating: 0, count: count)
-                tensorRaw.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return }
-                    for i in 0..<count {
-                        let bits = base.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self)
-                        out[i] = Float(bitPattern: UInt32(littleEndian: bits))
-                    }
-                }
-                tensorFloats = out
             }
 
             var hasRoi96 = false
@@ -990,7 +1009,6 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
                 hasRoi96 = (hdr.roi96ByteCount == 96 * 96)
             }
 
-            var rgbImage: CGImage? = nil
             if hdr.previewByteCount > 0 {
                 if previewBuf.count != hdr.previewByteCount {
                     previewBuf = [UInt8](repeating: 0, count: hdr.previewByteCount)
@@ -1000,12 +1018,35 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
                     return D435StreamProtocol.readExact(fd: readFd, buffer: base, count: hdr.previewByteCount)
                 }
                 guard ok else { break }
-                if includePreviewImage, hdr.previewWidth > 0, hdr.previewHeight > 0 {
-                    let stride = hdr.previewWidth * 3
-                    if hdr.previewByteCount == stride * hdr.previewHeight {
-                        let data = Data(previewBuf)
-                        rgbImage = Self.makeRGBCGImage(data: data, width: hdr.previewWidth, height: hdr.previewHeight, stride: stride)
+            }
+
+            lock.lock()
+            let paused = isPaused
+            lock.unlock()
+            if paused {
+                continue
+            }
+
+            var tensorFloats: [Float]? = nil
+            if hdr.tensorByteCount > 0 {
+                let count = hdr.tensorByteCount / 4
+                var out = [Float](repeating: 0, count: count)
+                tensorRaw.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    for i in 0..<count {
+                        let bits = base.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self)
+                        out[i] = Float(bitPattern: UInt32(littleEndian: bits))
                     }
+                }
+                tensorFloats = out
+            }
+
+            var rgbImage: CGImage? = nil
+            if hdr.previewByteCount > 0, includePreviewImage, hdr.previewWidth > 0, hdr.previewHeight > 0 {
+                let stride = hdr.previewWidth * 3
+                if hdr.previewByteCount == stride * hdr.previewHeight {
+                    let data = Data(previewBuf)
+                    rgbImage = Self.makeRGBCGImage(data: data, width: hdr.previewWidth, height: hdr.previewHeight, stride: stride)
                 }
             }
 
@@ -1066,12 +1107,24 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
     }
 
     private func runDirectLoop(pipeline: AvsrMouthPipeline) {
+        defer {
+            lock.lock()
+            streamEnded = true
+            lock.unlock()
+        }
         while shouldContinue() {
             do {
                 guard let (rawFrame, stepResult) = try pipeline.step(
                     timeoutMs: 1000,
                     captureDiagnostics: includePreviewImage
                 ) else {
+                    continue
+                }
+
+                lock.lock()
+                let paused = isPaused
+                lock.unlock()
+                if paused {
                     continue
                 }
 
