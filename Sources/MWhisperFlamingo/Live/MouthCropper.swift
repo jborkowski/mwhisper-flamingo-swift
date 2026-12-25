@@ -61,8 +61,8 @@ public final class MouthCropper {
     private var smoothedROI: MouthROI?
     private var missedFrames: Int = 0
 
-    private static let neutralNormalized = [Float](repeating: 0, count: VideoPreprocessor.cropPixels)
-    private static let neutralGrayscale = [UInt8](
+    static let neutralNormalized = [Float](repeating: 0, count: VideoPreprocessor.cropPixels)
+    static let neutralGrayscale = [UInt8](
         repeating: UInt8((VideoPreprocessor.imageMean * 255.0).rounded()),
         count: VideoPreprocessor.cropPixels
     )
@@ -88,21 +88,17 @@ public final class MouthCropper {
     public func updateState(detectedROI: MouthROI?) -> (roi: MouthROI?, status: MouthTrackingStatus) {
         if let detected = detectedROI {
             missedFrames = 0
-            if let prev = smoothedROI {
-                let jump = hypot(detected.centerX - prev.centerX, detected.centerY - prev.centerY)
-                if jump <= 0.75 * prev.sideLength {
-                    let cx = prev.centerX + positionAlpha * (detected.centerX - prev.centerX)
-                    let cy = prev.centerY + positionAlpha * (detected.centerY - prev.centerY)
-                    let side = prev.sideLength + sizeAlpha * (detected.sideLength - prev.sideLength)
-                    let deltaRoll = atan2(
-                        sin(detected.rollRadians - prev.rollRadians),
-                        cos(detected.rollRadians - prev.rollRadians)
-                    )
-                    let roll = prev.rollRadians + rollAlpha * deltaRoll
-                    smoothedROI = MouthROI(centerX: cx, centerY: cy, sideLength: side, rollRadians: roll)
-                } else {
-                    smoothedROI = detected
-                }
+            if let prev = smoothedROI,
+               hypot(detected.centerX - prev.centerX, detected.centerY - prev.centerY) <= 0.75 * prev.sideLength {
+                let cx = prev.centerX + positionAlpha * (detected.centerX - prev.centerX)
+                let cy = prev.centerY + positionAlpha * (detected.centerY - prev.centerY)
+                let side = prev.sideLength + sizeAlpha * (detected.sideLength - prev.sideLength)
+                let deltaRoll = atan2(
+                    sin(detected.rollRadians - prev.rollRadians),
+                    cos(detected.rollRadians - prev.rollRadians)
+                )
+                let roll = prev.rollRadians + rollAlpha * deltaRoll
+                smoothedROI = MouthROI(centerX: cx, centerY: cy, sideLength: side, rollRadians: roll)
             } else {
                 smoothedROI = detected
             }
@@ -131,20 +127,12 @@ public final class MouthCropper {
             return nil
         }
 
-        guard let observations = request.results, !observations.isEmpty else {
-            return nil
-        }
-
-        guard let observation = observations.max(by: {
+        guard let observation = request.results?.max(by: {
             $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height
-        }) else {
+        }), let landmarks = observation.landmarks else {
             return nil
         }
-
         let box = observation.boundingBox
-        guard let landmarks = observation.landmarks else {
-            return nil
-        }
 
         func toTopDownPixels(_ region: VNFaceLandmarkRegion2D) -> [(x: Double, y: Double)] {
             region.normalizedPoints.map { p in
@@ -157,13 +145,7 @@ public final class MouthCropper {
         func centroid(_ pts: [(x: Double, y: Double)]) -> (x: Double, y: Double)? {
             guard !pts.isEmpty else { return nil }
             let inv = 1.0 / Double(pts.count)
-            var sx = 0.0
-            var sy = 0.0
-            for p in pts {
-                sx += p.x
-                sy += p.y
-            }
-            return (x: sx * inv, y: sy * inv)
+            return (x: pts.reduce(0.0) { $0 + $1.x } * inv, y: pts.reduce(0.0) { $0 + $1.y } * inv)
         }
 
         let lipPoints = landmarks.outerLips.map(toTopDownPixels) ?? []
@@ -190,26 +172,18 @@ public final class MouthCropper {
         let leftEyeCenter = landmarks.leftEye.flatMap { centroid(toTopDownPixels($0)) }
         let rightEyeCenter = landmarks.rightEye.flatMap { centroid(toTopDownPixels($0)) }
 
-        let roll: Double
+        let rawRoll: Double
         let sideLength: Double
-
-        if let le = leftEyeCenter, let re = rightEyeCenter {
-            let eyeDist = hypot(re.x - le.x, re.y - le.y)
-            if eyeDist > 8.0 {
-                let (p1, p2) = le.x <= re.x ? (le, re) : (re, le)
-                let rawRoll = atan2(p2.y - p1.y, p2.x - p1.x)
-                roll = max(-maxRoll, min(maxRoll, rawRoll))
-                sideLength = max(1.45 * eyeDist, 1.55 * mouthWidth, 44.0)
-            } else {
-                let rawRoll = -(observation.roll?.doubleValue ?? 0.0)
-                roll = max(-maxRoll, min(maxRoll, rawRoll))
-                sideLength = max(1.8 * mouthWidth, 0.55 * Double(box.size.width) * width, 44.0)
-            }
+        if let le = leftEyeCenter, let re = rightEyeCenter,
+           case let eyeDist = hypot(re.x - le.x, re.y - le.y), eyeDist > 8.0 {
+            let (p1, p2) = le.x <= re.x ? (le, re) : (re, le)
+            rawRoll = atan2(p2.y - p1.y, p2.x - p1.x)
+            sideLength = max(1.45 * eyeDist, 1.55 * mouthWidth, 44.0)
         } else {
-            let rawRoll = -(observation.roll?.doubleValue ?? 0.0)
-            roll = max(-maxRoll, min(maxRoll, rawRoll))
+            rawRoll = -(observation.roll?.doubleValue ?? 0.0)
             sideLength = max(1.8 * mouthWidth, 0.55 * Double(box.size.width) * width, 44.0)
         }
+        let roll = max(-maxRoll, min(maxRoll, rawRoll))
 
         return MouthROI(centerX: cx, centerY: cy, sideLength: sideLength, rollRadians: roll)
     }
@@ -294,22 +268,12 @@ public final class MouthCropper {
         let detected = detectMouthROI(in: pixelBuffer)
         let (roi, status) = updateState(detectedROI: detected)
 
-        if let roi {
-            let (norm, gray) = Self.crop(pixelBuffer: pixelBuffer, roi: roi)
-            return MouthCropResult(
-                normalized88x88: norm,
-                grayscale88x88: gray,
-                roi: roi,
-                status: status,
-                frameWidth: width,
-                frameHeight: height
-            )
-        }
-
+        let (norm, gray) = roi.map { Self.crop(pixelBuffer: pixelBuffer, roi: $0) }
+            ?? (Self.neutralNormalized, Self.neutralGrayscale)
         return MouthCropResult(
-            normalized88x88: Self.neutralNormalized,
-            grayscale88x88: Self.neutralGrayscale,
-            roi: nil,
+            normalized88x88: norm,
+            grayscale88x88: gray,
+            roi: roi,
             status: status,
             frameWidth: width,
             frameHeight: height

@@ -97,8 +97,119 @@ public struct LiveVideoFrame: Sendable {
     }
 }
 
+/// Capture sources that buffer mouth frames per utterance through an `UtteranceFrameRecorder`.
+public protocol RecordingCaptureSource: LiveVideoCaptureSource {
+    var recorder: UtteranceFrameRecorder { get }
+}
+
+extension RecordingCaptureSource {
+    public func beginUtterance() { recorder.begin() }
+    public func endUtterance() -> [[Float]] { recorder.end() }
+    public func currentRecordedFramesSnapshot() -> [[Float]] { recorder.snapshot() }
+}
+
+/// Thread-safe buffer of normalized mouth frames recorded while an utterance is active.
+public final class UtteranceFrameRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var frames: [[Float]] = []
+    private var isRecording = false
+
+    public func begin() {
+        lock.lock()
+        frames.removeAll(keepingCapacity: true)
+        isRecording = true
+        lock.unlock()
+    }
+
+    public func end() -> [[Float]] {
+        lock.lock()
+        defer { lock.unlock() }
+        isRecording = false
+        let recorded = frames
+        frames.removeAll(keepingCapacity: true)
+        return recorded
+    }
+
+    public func snapshot() -> [[Float]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return frames
+    }
+
+    public func reset() {
+        lock.lock()
+        isRecording = false
+        frames.removeAll(keepingCapacity: true)
+        lock.unlock()
+    }
+
+    /// Appends `frame` while recording (up to `LiveCameraCapture.maxFrames`) and returns the recorded frame count.
+    public func append(_ frame: [Float]?) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        if let frame, !frame.isEmpty, isRecording, frames.count < LiveCameraCapture.maxFrames {
+            frames.append(frame)
+        }
+        return frames.count
+    }
+}
+
+/// Blocks until the user answers a pending permission prompt; returns whether capture access is granted.
+func isCaptureAccessGranted(for mediaType: AVMediaType) -> Bool {
+    switch AVCaptureDevice.authorizationStatus(for: mediaType) {
+    case .authorized:
+        return true
+    case .notDetermined:
+        let sem = DispatchSemaphore(value: 0)
+        var granted = false
+        AVCaptureDevice.requestAccess(for: mediaType) { ok in
+            granted = ok
+            sem.signal()
+        }
+        sem.wait()
+        return granted
+    default:
+        return false
+    }
+}
+
+/// Frames-per-second over a rolling half-second window.
+final class RollingFPS: @unchecked Sendable {
+    private let lock = NSLock()
+    private var windowStart: Double = 0
+    private var frameCount = 0
+    private var current: Double = 0
+
+    func tick() -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = CFAbsoluteTimeGetCurrent()
+        if windowStart == 0 {
+            windowStart = now
+            frameCount = 0
+            return nil
+        }
+        frameCount += 1
+        let elapsed = now - windowStart
+        if elapsed >= 0.5 {
+            current = Double(frameCount) / elapsed
+            frameCount = 0
+            windowStart = now
+        }
+        return current > 0 ? current : nil
+    }
+
+    func reset() {
+        lock.lock()
+        windowStart = 0
+        frameCount = 0
+        current = 0
+        lock.unlock()
+    }
+}
+
 /// Captures camera frames paced to 25 fps and produces roll-aligned `88x88` grayscale mouth crops.
-public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptureVideoDataOutputSampleBufferDelegate {
+public final class LiveCameraCapture: NSObject, RecordingCaptureSource, AVCaptureVideoDataOutputSampleBufferDelegate {
     public static let maxDurationSec: Int = 30
     public static let maxFrames: Int = maxDurationSec * 25 // 750 frames at 25 fps
 
@@ -111,16 +222,11 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
     private let candidateDevices: [AVCaptureDevice]
     private let session = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "mwhisper.live.video", qos: .userInitiated)
-    private let lock = NSLock()
     private let mouthCropper = MouthCropper()
     private var framePacer = FramePacer(targetFPS: VideoPreprocessor.defaultVideoFPS)
-
-    private var isRecording = false
-    private var recordedFrames: [[Float]] = []
+    public let recorder = UtteranceFrameRecorder()
+    private let fps = RollingFPS()
     private var configured = false
-    private var fpsWindowStart: Double = 0
-    private var fpsFrameCount: Int = 0
-    private var currentFPS: Double = 0
 
     public init(cameraQuery: String? = nil, includePreviewImage: Bool) throws {
         try Self.ensurePermission()
@@ -138,24 +244,7 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
     }
 
     public static func ensurePermission() throws {
-        let status = AVCaptureDevice.authorizationStatus(for: .video)
-        switch status {
-        case .authorized:
-            return
-        case .notDetermined:
-            let sem = DispatchSemaphore(value: 0)
-            var granted = false
-            AVCaptureDevice.requestAccess(for: .video) { ok in
-                granted = ok
-                sem.signal()
-            }
-            sem.wait()
-            if !granted {
-                throw LiveCameraCaptureError.permissionDenied
-            }
-        case .denied, .restricted:
-            throw LiveCameraCaptureError.permissionDenied
-        @unknown default:
+        guard isCaptureAccessGranted(for: .video) else {
             throw LiveCameraCaptureError.permissionDenied
         }
     }
@@ -165,12 +254,11 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
         if #available(macOS 14.0, *) {
             deviceTypes.append(.continuityCamera)
         }
-        let discovery = AVCaptureDevice.DiscoverySession(
+        return AVCaptureDevice.DiscoverySession(
             deviceTypes: deviceTypes,
             mediaType: .video,
             position: .unspecified
-        )
-        return discovery.devices
+        ).devices
     }
 
     public static func selectCameras(matching query: String?) throws -> [AVCaptureDevice] {
@@ -192,26 +280,15 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
         }
 
         // Prefer built-in wide-angle camera, then non-virtual external devices, then any remaining cameras.
-        var ordered: [AVCaptureDevice] = []
-        var seen = Set<String>()
-        func appendIfNew(_ dev: AVCaptureDevice) {
-            if seen.insert(dev.uniqueID).inserted {
-                ordered.append(dev)
+        let preferred = devices.filter { $0.deviceType == .builtInWideAngleCamera }
+            + devices.filter {
+                let name = $0.localizedName.lowercased()
+                return !name.contains("virtual") && !name.contains("corsair")
             }
-        }
-        for dev in devices where dev.deviceType == .builtInWideAngleCamera {
-            appendIfNew(dev)
-        }
-        for dev in devices where !dev.localizedName.lowercased().contains("virtual")
-            && !dev.localizedName.lowercased().contains("corsair") {
-            appendIfNew(dev)
-        }
-        if let def = AVCaptureDevice.default(for: .video) {
-            appendIfNew(def)
-        }
-        for dev in devices {
-            appendIfNew(dev)
-        }
+            + [AVCaptureDevice.default(for: .video)].compactMap { $0 }
+            + devices
+        var seen = Set<String>()
+        let ordered = preferred.filter { seen.insert($0.uniqueID).inserted }
         guard !ordered.isEmpty else {
             throw LiveCameraCaptureError.noCameraAvailable
         }
@@ -236,33 +313,7 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
         if session.isRunning {
             session.stopRunning()
         }
-        lock.lock()
-        isRecording = false
-        recordedFrames.removeAll(keepingCapacity: false)
-        lock.unlock()
-    }
-
-    public func beginUtterance() {
-        lock.lock()
-        recordedFrames.removeAll(keepingCapacity: true)
-        isRecording = true
-        lock.unlock()
-    }
-
-    public func endUtterance() -> [[Float]] {
-        lock.lock()
-        isRecording = false
-        let frames = recordedFrames
-        recordedFrames.removeAll(keepingCapacity: true)
-        lock.unlock()
-        return frames
-    }
-
-    public func currentRecordedFramesSnapshot() -> [[Float]] {
-        lock.lock()
-        let copy = recordedFrames
-        lock.unlock()
-        return copy
+        recorder.reset()
     }
 
     private func configureSession() throws {
@@ -299,21 +350,16 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
         self.selectedCameraID = activeDevice.uniqueID
         self.selectedCameraName = activeDevice.localizedName
 
-        // Request native 25 fps when supported; FramePacer still paces all streams (e.g., 30 fps cameras).
+        // Best effort: FramePacer guarantees the 25 fps cadence even when this fails or is unsupported.
         let targetFPS = VideoPreprocessor.defaultVideoFPS
         let supports25 = activeDevice.activeFormat.videoSupportedFrameRateRanges.contains {
             $0.minFrameRate <= targetFPS && targetFPS <= $0.maxFrameRate
         }
-        if supports25 {
-            do {
-                try activeDevice.lockForConfiguration()
-                let duration = CMTime(value: 1, timescale: 25)
-                activeDevice.activeVideoMinFrameDuration = duration
-                activeDevice.activeVideoMaxFrameDuration = duration
-                activeDevice.unlockForConfiguration()
-            } catch {
-                // Non-fatal: FramePacer guarantees 25 fps output cadence.
-            }
+        if supports25, (try? activeDevice.lockForConfiguration()) != nil {
+            let duration = CMTime(value: 1, timescale: 25)
+            activeDevice.activeVideoMinFrameDuration = duration
+            activeDevice.activeVideoMaxFrameDuration = duration
+            activeDevice.unlockForConfiguration()
         }
 
         let output = AVCaptureVideoDataOutput()
@@ -346,39 +392,14 @@ public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptur
 
         var cgImage: CGImage?
         if includePreviewImage {
-            var created: CGImage?
-            if VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &created) == noErr {
-                cgImage = created
-            }
+            _ = VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImage)
         }
-
-        let now = CFAbsoluteTimeGetCurrent()
-        if fpsWindowStart == 0 {
-            fpsWindowStart = now
-            fpsFrameCount = 0
-        } else {
-            fpsFrameCount += 1
-            let elapsed = now - fpsWindowStart
-            if elapsed >= 0.5 {
-                currentFPS = Double(fpsFrameCount) / elapsed
-                fpsFrameCount = 0
-                fpsWindowStart = now
-            }
-        }
-        let fpsSnapshot = currentFPS > 0 ? currentFPS : nil
-
-        lock.lock()
-        if isRecording && recordedFrames.count < Self.maxFrames {
-            recordedFrames.append(crop.normalized88x88)
-        }
-        let frameCount = recordedFrames.count
-        lock.unlock()
 
         onFrame?(LiveVideoFrame(
             cameraImage: cgImage,
             crop: crop,
-            recordedFrameCount: frameCount,
-            videoFPS: fpsSnapshot
+            recordedFrameCount: recorder.append(crop.normalized88x88),
+            videoFPS: fps.tick()
         ))
     }
 }

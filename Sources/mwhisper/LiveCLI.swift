@@ -18,20 +18,27 @@ private func handleSigInt(_ signal: Int32) {
     Darwin._exit(130)
 }
 
+func parseDecodeMode(_ options: [String: String]) -> DecodeMode {
+    let modeStr = options["mode"] ?? "avsr"
+    guard let mode = DecodeMode(rawValue: modeStr) else {
+        fputs("Invalid --mode '\(modeStr)' (expected avsr or asr)\n", stderr)
+        exit(1)
+    }
+    return mode
+}
+
+func directoryURL(_ raw: String?) -> URL? {
+    let expanded = ModelPaths.expandTilde(raw ?? "")
+    return expanded.isEmpty ? nil : URL(fileURLWithPath: expanded).standardizedFileURL
+}
+
 enum LiveCLI {
     static func run(flags: Set<String>, options: [String: String]) throws {
         let lang = options["lang"] ?? "en"
-        let modeStr = options["mode"] ?? "avsr"
-        guard let mode = DecodeMode(rawValue: modeStr) else {
-            fputs("Invalid --mode '\(modeStr)' (expected avsr or asr)\n", stderr)
-            exit(1)
-        }
+        let mode = parseDecodeMode(options)
         let cameraQuery = options["camera"]
         let headless = flags.contains("headless")
-        let modelsDir: URL? = options["models-dir"].flatMap { raw in
-            let expanded = ModelPaths.expandTilde(raw)
-            return expanded.isEmpty ? nil : URL(fileURLWithPath: expanded).standardizedFileURL
-        }
+        let modelsDir = directoryURL(options["models-dir"])
 
         let weightsURL: URL
         if let explicitWeights = options["weights"] {
@@ -73,17 +80,8 @@ enum LiveCLI {
             )
             controller = try LiveSessionController(engine: engine, config: config)
             try controller.startCapture()
-        } catch let error as LiveCameraCaptureError {
-            fputs("Error: \(error)\n", stderr)
-            fflush(stderr)
-            exit(1)
-        } catch let error as LiveAudioCaptureError {
-            fputs("Error: \(error)\n", stderr)
-            fflush(stderr)
-            exit(1)
         } catch {
             fputs("Error: \(error)\n", stderr)
-            fflush(stderr)
             exit(1)
         }
 
@@ -103,6 +101,11 @@ enum LiveCLI {
         }
     }
 
+    private static func printReadyPrompt() {
+        print("Ready — press Space or Enter to record (q to quit).")
+        fflush(stdout)
+    }
+
     private static func runHeadless(controller: LiveSessionController) {
         var utteranceIndex = 0
         controller.onStateChange = { state in
@@ -120,7 +123,6 @@ enum LiveCLI {
         }
         controller.onStatusMessage = { msg in
             fputs("\(msg)\n", stderr)
-            fflush(stderr)
         }
         controller.onPartialResult = { result in
             print(String(
@@ -140,12 +142,10 @@ enum LiveCLI {
                 result.encodeTimeSec, result.decodeTimeSec, result.totalTimeSec,
                 result.rtf, peakMB, result.text
             ))
-            print("Ready — press Space or Enter to record (q to quit).")
-            fflush(stdout)
+            printReadyPrompt()
         }
 
-        print("Ready — press Space or Enter to record (q to quit).")
-        fflush(stdout)
+        printReadyPrompt()
 
         defer {
             restoreTerminalMode()
@@ -173,7 +173,7 @@ enum LiveCLI {
                 }
             }
         } else {
-            while let _ = readLine(strippingNewline: true) {
+            while readLine(strippingNewline: true) != nil {
                 controller.toggleRecording()
             }
         }

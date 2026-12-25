@@ -7,10 +7,7 @@ public enum AudioNoiseMixer {
     public static func mix(signal: [Float], noise: [Float], snrDb: Float) -> [Float] {
         guard !signal.isEmpty, !noise.isEmpty else { return signal }
 
-        var alignedNoise = [Float](repeating: 0, count: signal.count)
-        for i in 0..<signal.count {
-            alignedNoise[i] = noise[i % noise.count]
-        }
+        let alignedNoise = (0..<signal.count).map { noise[$0 % noise.count] }
 
         var signalPower: Float = 0
         var noisePower: Float = 0

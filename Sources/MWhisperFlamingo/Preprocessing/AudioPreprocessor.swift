@@ -19,11 +19,9 @@ public final class AudioPreprocessor {
 
     public init() {
         // Periodic Hann window matching torch.hann_window(400).
-        var win = [Float](repeating: 0, count: Self.nFFT)
-        for n in 0..<Self.nFFT {
-            win[n] = Float(0.5 * (1.0 - cos(2.0 * Double.pi * Double(n) / Double(Self.nFFT))))
+        self.window = (0..<Self.nFFT).map {
+            Float(0.5 * (1.0 - cos(2.0 * Double.pi * Double($0) / Double(Self.nFFT))))
         }
-        self.window = win
 
         // Exact 400-point DFT basis matrices (vDSP_DFT does not support length 400).
         var cosMat = [Float](repeating: 0, count: Self.nFFT * Self.nFreqs)
@@ -66,7 +64,7 @@ public final class AudioPreprocessor {
             if f >= minLogHz {
                 return minLogMel + log(f / minLogHz) / logStep
             }
-            return (f - 0.0) / fSp
+            return f / fSp
         }
 
         func melToHz(_ m: Double) -> Double {
@@ -77,18 +75,13 @@ public final class AudioPreprocessor {
         }
 
         let nFreqs = nFFT / 2 + 1
-        var fftFreqs = [Double](repeating: 0, count: nFreqs)
-        for k in 0..<nFreqs {
-            fftFreqs[k] = Double(k) * (sampleRate / Double(nFFT))
-        }
+        let fftFreqs = (0..<nFreqs).map { Double($0) * (sampleRate / Double(nFFT)) }
 
         let melMin = hzToMel(fMin)
         let melMax = hzToMel(fMax)
         let nEdges = nMels + 2
-        var melFreqs = [Double](repeating: 0, count: nEdges)
-        for i in 0..<nEdges {
-            let m = melMin + (melMax - melMin) * Double(i) / Double(nEdges - 1)
-            melFreqs[i] = melToHz(m)
+        let melFreqs = (0..<nEdges).map {
+            melToHz(melMin + (melMax - melMin) * Double($0) / Double(nEdges - 1))
         }
 
         var weights = [Float](repeating: 0, count: nMels * nFreqs)
@@ -105,8 +98,7 @@ public final class AudioPreprocessor {
                 let f = fftFreqs[k]
                 let lower = (f - lowerEdge) / downDiff
                 let upper = (upperEdge - f) / upDiff
-                let w = max(0.0, min(lower, upper)) * enorm
-                weights[row + k] = Float(w)
+                weights[row + k] = Float(max(0.0, min(lower, upper)) * enorm)
             }
         }
         return weights
@@ -116,33 +108,18 @@ public final class AudioPreprocessor {
     /// Returns `[nMels, nFrames]` row-major Float32 array.
     public func logMelSpectrogramArray(audio: [Float]) -> (values: [Float], nFrames: Int) {
         let pad = Self.nFFT / 2 // 200
-        guard !audio.isEmpty else {
-            return ([], 0)
-        }
+        guard !audio.isEmpty else { return ([], 0) }
 
         // Reflect padding matching torch.stft(..., center=True, pad_mode='reflect').
-        let paddedLen = audio.count + 2 * pad
-        var padded = [Float](repeating: 0, count: paddedLen)
-        for i in 0..<pad {
-            let leftIdx = min(pad - i, audio.count - 1)
-            padded[i] = audio[leftIdx]
-        }
-        for i in 0..<audio.count {
-            padded[pad + i] = audio[i]
-        }
-        for i in 0..<pad {
-            let rightIdx = max(0, audio.count - 2 - i)
-            padded[pad + audio.count + i] = audio[rightIdx]
-        }
+        let padded = (0..<pad).map { audio[min(pad - $0, audio.count - 1)] }
+            + audio
+            + (0..<pad).map { audio[max(0, audio.count - 2 - $0)] }
+        let paddedLen = padded.count
 
         // torch.stft gives (paddedLen - nFFT) / hop + 1 frames; Whisper drops the last frame (stft[..., :-1]).
-        let totalSTFTFrames = 1 + (paddedLen - Self.nFFT) / Self.hopLength
-        let nFrames = max(0, totalSTFTFrames - 1)
-        if nFrames == 0 {
-            return ([], 0)
-        }
+        let nFrames = max(0, (paddedLen - Self.nFFT) / Self.hopLength)
+        guard nFrames > 0 else { return ([], 0) }
 
-        // Build windowed frames matrix [nFrames, nFFT].
         var frames = [Float](repeating: 0, count: nFrames * Self.nFFT)
         padded.withUnsafeBufferPointer { padBuf in
             window.withUnsafeBufferPointer { winBuf in
@@ -156,7 +133,7 @@ public final class AudioPreprocessor {
             }
         }
 
-        // DFT via BLAS: real = frames * cosMatrix, imag = frames * sinMatrix -> [nFrames, nFreqs].
+        // DFT via BLAS: real = frames * cosMatrix, imag = frames * sinMatrix.
         var real = [Float](repeating: 0, count: nFrames * Self.nFreqs)
         var imag = [Float](repeating: 0, count: nFrames * Self.nFreqs)
         cblas_sgemm(
@@ -174,7 +151,6 @@ public final class AudioPreprocessor {
             0.0, &imag, Int32(Self.nFreqs)
         )
 
-        // Power magnitudes [nFrames, nFreqs] = real^2 + imag^2.
         let count = nFrames * Self.nFreqs
         var mag = [Float](repeating: 0, count: count)
         var imagSq = [Float](repeating: 0, count: count)
@@ -192,7 +168,6 @@ public final class AudioPreprocessor {
             0.0, &melSpec, Int32(nFrames)
         )
 
-        // log10(max(x, 1e-10))
         let melCount = melSpec.count
         var minVal: Float = 1e-10
         var maxVal: Float = .greatestFiniteMagnitude
@@ -202,18 +177,15 @@ public final class AudioPreprocessor {
         var n = Int32(melCount)
         vvlog10f(&logSpec, melSpec, &n)
 
-        // clamp >= globalMax - 8.0
         var globalMax: Float = -.greatestFiniteMagnitude
         vDSP_maxv(logSpec, 1, &globalMax, vDSP_Length(melCount))
         var lowClamp = globalMax - 8.0
         var highClamp: Float = .greatestFiniteMagnitude
         vDSP_vclip(logSpec, 1, &lowClamp, &highClamp, &logSpec, 1, vDSP_Length(melCount))
 
-        // (logSpec + 4.0) / 4.0
-        var addFour: Float = 4.0
-        var divFour: Float = 4.0
-        vDSP_vsadd(logSpec, 1, &addFour, &logSpec, 1, vDSP_Length(melCount))
-        vDSP_vsdiv(logSpec, 1, &divFour, &logSpec, 1, vDSP_Length(melCount))
+        var four: Float = 4.0
+        vDSP_vsadd(logSpec, 1, &four, &logSpec, 1, vDSP_Length(melCount))
+        vDSP_vsdiv(logSpec, 1, &four, &logSpec, 1, vDSP_Length(melCount))
 
         return (logSpec, nFrames)
     }

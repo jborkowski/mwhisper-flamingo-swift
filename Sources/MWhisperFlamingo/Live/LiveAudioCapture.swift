@@ -61,24 +61,7 @@ public final class LiveAudioCapture {
     }
 
     public static func ensurePermission() throws {
-        let status = AVCaptureDevice.authorizationStatus(for: .audio)
-        switch status {
-        case .authorized:
-            return
-        case .notDetermined:
-            let sem = DispatchSemaphore(value: 0)
-            var granted = false
-            AVCaptureDevice.requestAccess(for: .audio) { ok in
-                granted = ok
-                sem.signal()
-            }
-            sem.wait()
-            if !granted {
-                throw LiveAudioCaptureError.permissionDenied
-            }
-        case .denied, .restricted:
-            throw LiveAudioCaptureError.permissionDenied
-        @unknown default:
+        guard isCaptureAccessGranted(for: .audio) else {
             throw LiveAudioCaptureError.permissionDenied
         }
     }
@@ -188,16 +171,12 @@ public final class LiveAudioCapture {
         }
 
         let defaultDev = devices.first(where: \.isDefault) ?? devices[0]
-        let lower = defaultDev.name.lowercased()
-        if lower.contains("capture inactive") || lower.contains("inactive") {
-            if let activeAlt = devices.first(where: {
-                let n = $0.name.lowercased()
-                return !n.contains("capture inactive") && !n.contains("inactive")
-            }) {
-                fputs("Audio: skipping inactive default input '\(defaultDev.name)' -> using '\(activeAlt.name)'\n", stderr)
-                fflush(stderr)
-                return activeAlt
-            }
+        func isInactive(_ device: AudioInputDevice) -> Bool {
+            device.name.lowercased().contains("inactive")
+        }
+        if isInactive(defaultDev), let activeAlt = devices.first(where: { !isInactive($0) }) {
+            fputs("Audio: skipping inactive default input '\(defaultDev.name)' -> using '\(activeAlt.name)'\n", stderr)
+            return activeAlt
         }
         return defaultDev
     }
@@ -220,7 +199,6 @@ public final class LiveAudioCapture {
                 )
                 if status != noErr {
                     fputs("Audio: warning setting input device '\(chosen.name)' failed (OSStatus \(status))\n", stderr)
-                    fflush(stderr)
                 }
             }
             selectedDeviceID = chosen.id
@@ -312,54 +290,31 @@ public final class LiveAudioCapture {
 
     public func currentSamplesSnapshot() -> [Float] {
         lock.lock()
-        let copy = samples
-        lock.unlock()
-        return copy
+        defer { lock.unlock() }
+        return samples
     }
 
     public func currentRecordedSampleCount() -> Int {
         lock.lock()
-        let count = samples.count
-        lock.unlock()
-        return count
+        defer { lock.unlock() }
+        return samples.count
     }
 
     private func handleTapBuffer(_ buffer: AVAudioPCMBuffer) {
-        let converted: [Float]
-        let levelCallback: ((Float) -> Void)?
-        let statsCallback: ((Float, Float) -> Void)?
-
         lock.lock()
-        guard let resampler else {
+        guard let resampler, let converted = try? resampler.convert(buffer) else {
             lock.unlock()
             return
         }
-        do {
-            converted = try resampler.convert(buffer)
-        } catch {
-            lock.unlock()
-            return
+        if isRecording {
+            samples.append(contentsOf: converted.prefix(max(0, Self.maxSamples - samples.count)))
         }
-        if isRecording && !converted.isEmpty {
-            let remaining = Self.maxSamples - samples.count
-            if remaining > 0 {
-                if converted.count <= remaining {
-                    samples.append(contentsOf: converted)
-                } else {
-                    samples.append(contentsOf: converted.prefix(remaining))
-                }
-            }
-        }
-        levelCallback = onLevel
-        statsCallback = onAudioStats
+        let levelCallback = onLevel
+        let statsCallback = onAudioStats
         lock.unlock()
 
-        if (levelCallback != nil || statsCallback != nil), !converted.isEmpty {
-            var sumSq = 0.0
-            for s in converted {
-                let d = Double(s)
-                sumSq += d * d
-            }
+        if levelCallback != nil || statsCallback != nil, !converted.isEmpty {
+            let sumSq = converted.reduce(0.0) { $0 + Double($1) * Double($1) }
             let rms = Float((sumSq / Double(converted.count)).squareRoot())
             let level = min(1.0, rms * 4.5)
             let rmsDb: Float = rms > 1e-6 ? 20.0 * log10f(rms) : -96.0

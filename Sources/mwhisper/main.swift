@@ -41,6 +41,10 @@ private func parseArgs(_ args: [String]) -> (flags: Set<String>, options: [Strin
     return (flags, options, positional)
 }
 
+private func fileURL(_ path: String) -> URL {
+    URL(fileURLWithPath: ModelPaths.expandTilde(path))
+}
+
 private func formatStats(_ s: TensorStats) -> String {
     String(
         format: "%@ shape=%@ dtype=%@ finite=%@ mean=%.5f std=%.5f min=%.5f max=%.5f",
@@ -69,11 +73,10 @@ do {
         guard let inputPath = options["input"], let outputPath = options["output"] else {
             usage()
         }
-        let manifestURL = options["manifest"].map { URL(fileURLWithPath: ModelPaths.expandTilde($0)) }
         let manifest = try SafetensorsConverter.convert(.init(
-            inputURL: URL(fileURLWithPath: ModelPaths.expandTilde(inputPath)),
-            outputURL: URL(fileURLWithPath: ModelPaths.expandTilde(outputPath)),
-            manifestURL: manifestURL,
+            inputURL: fileURL(inputPath),
+            outputURL: fileURL(outputPath),
+            manifestURL: options["manifest"].map(fileURL),
             fp16: flags.contains("fp16")
         ))
         print("Skipped keys (\(manifest.skippedKeys.count)):")
@@ -86,17 +89,11 @@ do {
             usage()
         }
         let lang = options["lang"] ?? "en"
-        let modeStr = options["mode"] ?? "avsr"
-        guard let mode = DecodeMode(rawValue: modeStr) else {
-            fputs("Invalid --mode '\(modeStr)' (expected avsr or asr)\n", stderr)
-            exit(1)
-        }
-        let videoURL = options["video"].map { URL(fileURLWithPath: ModelPaths.expandTilde($0)) }
-        let noiseURL = options["noise"].map { URL(fileURLWithPath: ModelPaths.expandTilde($0)) }
+        let mode = parseDecodeMode(options)
         let snrDb = options["snr"].flatMap { Float($0) }
 
         let tLoad0 = CFAbsoluteTimeGetCurrent()
-        let engine = try MWhisperFlamingoEngine(weightsURL: URL(fileURLWithPath: ModelPaths.expandTilde(weightsPath)))
+        let engine = try MWhisperFlamingoEngine(weightsURL: fileURL(weightsPath))
         let loadSec = CFAbsoluteTimeGetCurrent() - tLoad0
 
         let r = engine.loadReport
@@ -110,9 +107,9 @@ do {
         }
 
         let result = try engine.decode(
-            audioURL: URL(fileURLWithPath: ModelPaths.expandTilde(audioPath)),
-            videoURL: videoURL,
-            noiseURL: noiseURL,
+            audioURL: fileURL(audioPath),
+            videoURL: options["video"].map(fileURL),
+            noiseURL: options["noise"].map(fileURL),
             snrDb: snrDb,
             options: DecodeOptions(
                 language: lang,
@@ -148,10 +145,7 @@ do {
         }
 
     case "download":
-        let explicitDir: URL? = options["dir"].flatMap { raw in
-            let expanded = ModelPaths.expandTilde(raw)
-            return expanded.isEmpty ? nil : URL(fileURLWithPath: expanded).standardizedFileURL
-        }
+        let explicitDir = directoryURL(options["dir"])
         let targetDir = ModelCatalog.defaultDownloadDirectory(explicitDir: explicitDir)
         var requested = positional
         if let modelOpt = options["model"] {
@@ -181,18 +175,15 @@ do {
         let removeSourcePt = flags.contains("remove-pt")
         var entriesToFetch: [ModelCatalogEntry] = []
         for rawName in requested {
+            let candidates: [ModelCatalogEntry]
             if rawName.lowercased() == "all" {
-                for id in ModelCatalog.allBundleIDs {
-                    if let entry = ModelCatalog.entry(named: id), !entriesToFetch.contains(entry) {
-                        entriesToFetch.append(entry)
-                    }
-                }
-                continue
-            }
-            guard let entry = ModelCatalog.entry(named: rawName) else {
+                candidates = ModelCatalog.allBundleIDs.compactMap(ModelCatalog.entry(named:))
+            } else if let entry = ModelCatalog.entry(named: rawName) {
+                candidates = [entry]
+            } else {
                 throw ModelDownloaderError.unknownModel(rawName)
             }
-            if !entriesToFetch.contains(entry) {
+            for entry in candidates where !entriesToFetch.contains(entry) {
                 entriesToFetch.append(entry)
             }
         }
@@ -209,35 +200,28 @@ do {
                 switch event {
                 case .alreadyInstalled(let e, let url):
                     print("[\(e.id)] Already installed: \(url.path)")
-                    fflush(stdout)
                 case .downloading(let e, let got, let total, let bps):
-                    let gotMB = Double(got) / (1024.0 * 1024.0)
-                    let totalMB = total > 0 ? Double(total) / (1024.0 * 1024.0) : 0
-                    let pct = total > 0 ? (Double(got) * 100.0 / Double(total)) : 0
-                    let speedMBs = bps / (1024.0 * 1024.0)
-                    let line = total > 0
-                        ? String(format: "[%@] %.1f / %.1f MB (%.1f%%) · %.1f MB/s", e.id, gotMB, totalMB, pct, speedMBs)
-                        : String(format: "[%@] %.1f MB · %.1f MB/s", e.id, gotMB, speedMBs)
+                    let line = ModelDownloader.progressLine(
+                        prefix: "[\(e.id)]",
+                        downloadedBytes: got, totalBytes: total, bytesPerSecond: bps, fractionDigits: 1
+                    )
                     if isTTY {
                         print("\r\(line)   ", terminator: "")
-                        fflush(stdout)
                     } else {
                         let now = CFAbsoluteTimeGetCurrent()
                         if now - lastLinePrintTime >= 2.0 || (total > 0 && got >= total) {
                             lastLinePrintTime = now
                             print(line)
-                            fflush(stdout)
                         }
                     }
                 case .converting(let e, let inputURL, let outputURL):
                     if isTTY { print("") }
                     print("[\(e.id)] Converting \(inputURL.lastPathComponent) -> \(outputURL.lastPathComponent) (FP16)...")
-                    fflush(stdout)
                 case .finished(let e, let url):
                     if isTTY { print("") }
                     print("[\(e.id)] Ready: \(url.path)")
-                    fflush(stdout)
                 }
+                fflush(stdout)
             }
         }
 

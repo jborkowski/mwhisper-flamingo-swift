@@ -91,10 +91,7 @@ final class LivePipelineTests: XCTestCase {
                 }
 
                 let px = rowPtr.advanced(by: x * 4)
-                px[0] = b
-                px[1] = g
-                px[2] = r
-                px[3] = 255
+                (px[0], px[1], px[2], px[3]) = (b, g, r, 255)
             }
         }
         CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
@@ -132,7 +129,7 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertLessThan(gray[52 * 88 + 22], 35)
     }
 
-    func testMouthCropperSmoothingAndShortFallback() {
+    func testMouthCropperSmoothingAndShortFallback() throws {
         let cropper = MouthCropper(positionAlpha: 0.5, sizeAlpha: 0.5, rollAlpha: 0.5, maxFallbackFrames: 12)
 
         // Initial acquisition snaps immediately.
@@ -145,7 +142,7 @@ final class LivePipelineTests: XCTestCase {
         let r1 = MouthROI(centerX: 120, centerY: 100, sideLength: 100, rollRadians: 0.2)
         let s1 = cropper.updateState(detectedROI: r1)
         XCTAssertEqual(s1.status, .tracked)
-        let smoothed = try! XCTUnwrap(s1.roi)
+        let smoothed = try XCTUnwrap(s1.roi)
         XCTAssertEqual(smoothed.centerX, 110, accuracy: 1e-6)
         XCTAssertEqual(smoothed.sideLength, 90, accuracy: 1e-6)
         XCTAssertEqual(smoothed.rollRadians, 0.1, accuracy: 1e-6)
@@ -191,23 +188,15 @@ final class LivePipelineTests: XCTestCase {
             ))
             let resampler = try AudioResampler(inputFormat: format)
             let totalInputFrames = Int(cfg.sampleRate) // 1.0 s
-            let chunkFrames = 1024
             var output: [Float] = []
 
-            var pos = 0
-            while pos < totalInputFrames {
-                let count = min(chunkFrames, totalInputFrames - pos)
-                let buf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)))
-                buf.frameLength = AVAudioFrameCount(count)
-                for ch in 0..<Int(cfg.channels) {
-                    let dst = buf.floatChannelData![ch]
-                    for i in 0..<count {
-                        let t = Double(pos + i) / cfg.sampleRate
-                        dst[i] = Float(0.5 * sin(2.0 * Double.pi * 1000.0 * t))
-                    }
+            for start in stride(from: 0, to: totalInputFrames, by: 1024) {
+                let count = min(1024, totalInputFrames - start)
+                let buf = try makeBuffer(format: format, frames: count) { _, i in
+                    let t = Double(start + i) / cfg.sampleRate
+                    return Float(0.5 * sin(2.0 * Double.pi * 1000.0 * t))
                 }
                 output.append(contentsOf: try resampler.convert(buf))
-                pos += count
             }
 
             XCTAssertTrue(
@@ -227,6 +216,22 @@ final class LivePipelineTests: XCTestCase {
             let expectedBin = Int((15.0 * 81.0 / maxMel).rounded()) - 1
             XCTAssertLessThanOrEqual(abs(peakBin - expectedBin), 2, "\(cfg.label): peak bin \(peakBin) != ~\(expectedBin)")
         }
+    }
+
+    private func makeBuffer(
+        format: AVAudioFormat,
+        frames: Int,
+        sample: (_ channel: Int, _ index: Int) -> Float
+    ) throws -> AVAudioPCMBuffer {
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)))
+        buffer.frameLength = AVAudioFrameCount(frames)
+        for channel in 0..<Int(format.channelCount) {
+            let destination = try XCTUnwrap(buffer.floatChannelData)[channel]
+            for i in 0..<frames {
+                destination[i] = sample(channel, i)
+            }
+        }
+        return buffer
     }
 
     func testLiveBufferPipelineDecodesRealDemoClipInEngine() throws {
@@ -250,17 +255,10 @@ final class LivePipelineTests: XCTestCase {
         ))
         let resampler = try AudioResampler(inputFormat: format16k)
         var resampledAudio: [Float] = []
-        let chunk = 1024
-        var idx = 0
-        while idx < rawAudio.count {
-            let n = min(chunk, rawAudio.count - idx)
-            let buf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format16k, frameCapacity: AVAudioFrameCount(n)))
-            buf.frameLength = AVAudioFrameCount(n)
-            rawAudio.withUnsafeBufferPointer { src in
-                buf.floatChannelData![0].update(from: src.baseAddress!.advanced(by: idx), count: n)
-            }
+        for start in stride(from: 0, to: rawAudio.count, by: 1024) {
+            let count = min(1024, rawAudio.count - start)
+            let buf = try makeBuffer(format: format16k, frames: count) { _, i in rawAudio[start + i] }
             resampledAudio.append(contentsOf: try resampler.convert(buf))
-            idx += n
         }
 
         // Crop demo MP4 frames through MouthCropper.crop(pixelBuffer:roi:) into [[Float]] 88x88 frames.

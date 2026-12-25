@@ -286,53 +286,28 @@ public struct PickleReader {
                 stack.append(.string(Self.unquotePythonString(line)))
 
             case 0x54: // BINSTRING (T)
-                let n = Int(Int32(bitPattern: try readUInt32LE()))
-                let raw = try readBytes(n)
-                stack.append(.string(String(decoding: raw, as: UTF8.self)))
+                stack.append(try readString(Int(Int32(bitPattern: try readUInt32LE()))))
 
-            case 0x55: // SHORT_BINSTRING (U)
-                let n = Int(try readUInt8())
-                let raw = try readBytes(n)
-                stack.append(.string(String(decoding: raw, as: UTF8.self)))
+            case 0x55, 0x8C: // SHORT_BINSTRING (U), SHORT_BINUNICODE
+                stack.append(try readString(Int(try readUInt8())))
 
             case 0x56: // UNICODE (V)
-                let line = try readLineASCII()
-                stack.append(.string(line))
+                stack.append(.string(try readLineASCII()))
 
             case 0x58: // BINUNICODE (X)
-                let n = Int(try readUInt32LE())
-                let raw = try readBytes(n)
-                stack.append(.string(String(decoding: raw, as: UTF8.self)))
-
-            case 0x8C: // SHORT_BINUNICODE
-                let n = Int(try readUInt8())
-                let raw = try readBytes(n)
-                stack.append(.string(String(decoding: raw, as: UTF8.self)))
+                stack.append(try readString(Int(try readUInt32LE())))
 
             case 0x8D: // BINUNICODE8
-                let n = Int(try readUInt64LE())
-                let raw = try readBytes(n)
-                stack.append(.string(String(decoding: raw, as: UTF8.self)))
+                stack.append(try readString(Int(try readUInt64LE())))
 
             case 0x42: // BINBYTES (B)
-                let n = Int(try readUInt32LE())
-                let raw = try readBytes(n)
-                stack.append(.bytes(Data(raw)))
+                stack.append(.bytes(Data(try readBytes(Int(try readUInt32LE())))))
 
             case 0x43: // SHORT_BINBYTES (C)
-                let n = Int(try readUInt8())
-                let raw = try readBytes(n)
-                stack.append(.bytes(Data(raw)))
+                stack.append(.bytes(Data(try readBytes(Int(try readUInt8())))))
 
-            case 0x8E: // BINBYTES8
-                let n = Int(try readUInt64LE())
-                let raw = try readBytes(n)
-                stack.append(.bytes(Data(raw)))
-
-            case 0x96: // BYTEARRAY8
-                let n = Int(try readUInt64LE())
-                let raw = try readBytes(n)
-                stack.append(.bytes(Data(raw)))
+            case 0x8E, 0x96: // BINBYTES8, BYTEARRAY8
+                stack.append(.bytes(Data(try readBytes(Int(try readUInt64LE())))))
 
             case 0x29: // EMPTY_TUPLE ())
                 stack.append(.tuple([]))
@@ -340,20 +315,12 @@ public struct PickleReader {
             case 0x74: // TUPLE (t)
                 stack.append(.tuple(try popMark(opPos)))
 
-            case 0x85: // TUPLE1
-                let a = try pop("TUPLE1", opPos)
-                stack.append(.tuple([a]))
-
-            case 0x86: // TUPLE2
-                let b = try pop("TUPLE2", opPos)
-                let a = try pop("TUPLE2", opPos)
-                stack.append(.tuple([a, b]))
-
-            case 0x87: // TUPLE3
-                let c = try pop("TUPLE3", opPos)
-                let b = try pop("TUPLE3", opPos)
-                let a = try pop("TUPLE3", opPos)
-                stack.append(.tuple([a, b, c]))
+            case 0x85, 0x86, 0x87: // TUPLE1, TUPLE2, TUPLE3
+                let count = Int(op - 0x84)
+                guard stack.count >= count else { throw PickleError.stackUnderflow("TUPLE\(count)", opPos) }
+                let items = Array(stack.suffix(count))
+                stack.removeLast(count)
+                stack.append(.tuple(items))
 
             case 0x5D: // EMPTY_LIST (])
                 stack.append(.list(PickleList()))
@@ -362,18 +329,10 @@ public struct PickleReader {
                 stack.append(.list(PickleList(try popMark(opPos))))
 
             case 0x61: // APPEND (a)
-                let item = try pop("APPEND", opPos)
-                guard let container = stack.last else { throw PickleError.stackUnderflow("APPEND", opPos) }
-                if case .list(let list) = container {
-                    list.items.append(item)
-                }
+                try appendToList([try pop("APPEND", opPos)], "APPEND", opPos)
 
             case 0x65: // APPENDS (e)
-                let items = try popMark(opPos)
-                guard let container = stack.last else { throw PickleError.stackUnderflow("APPENDS", opPos) }
-                if case .list(let list) = container {
-                    list.items.append(contentsOf: items)
-                }
+                try appendToList(try popMark(opPos), "APPENDS", opPos)
 
             case 0x7D: // EMPTY_DICT (})
                 stack.append(.dict(PickleDict()))
@@ -381,31 +340,16 @@ public struct PickleReader {
             case 0x64: // DICT (d)
                 let items = try popMark(opPos)
                 let d = PickleDict()
-                var idx = 0
-                while idx + 1 < items.count {
-                    d.set(items[idx], items[idx + 1])
-                    idx += 2
-                }
+                Self.addPairs(items, to: d)
                 stack.append(.dict(d))
 
             case 0x73: // SETITEM (s)
                 let val = try pop("SETITEM", opPos)
                 let key = try pop("SETITEM", opPos)
-                guard let target = stack.last else { throw PickleError.stackUnderflow("SETITEM", opPos) }
-                if case .dict(let d) = target {
-                    d.set(key, val)
-                }
+                try setItems([key, val], "SETITEM", opPos)
 
             case 0x75: // SETITEMS (u)
-                let items = try popMark(opPos)
-                guard let target = stack.last else { throw PickleError.stackUnderflow("SETITEMS", opPos) }
-                if case .dict(let d) = target {
-                    var idx = 0
-                    while idx + 1 < items.count {
-                        d.set(items[idx], items[idx + 1])
-                        idx += 2
-                    }
-                }
+                try setItems(try popMark(opPos), "SETITEMS", opPos)
 
             case 0x8F: // EMPTY_SET
                 stack.append(.set([]))
@@ -421,8 +365,7 @@ public struct PickleReader {
                 }
 
             case 0x91: // FROZENSET
-                let items = try popMark(opPos)
-                stack.append(.set(items))
+                stack.append(.set(try popMark(opPos)))
 
             case 0x63: // GLOBAL (c)
                 let module = try readLineASCII()
@@ -469,8 +412,7 @@ public struct PickleReader {
                 stack.append(Self.reduce(callable: cls, args: items))
 
             case 0x50: // PERSID (P)
-                let pid = try readLineASCII()
-                stack.append(.string(pid))
+                stack.append(.string(try readLineASCII()))
 
             case 0x51: // BINPERSID (Q)
                 let pid = try pop("BINPERSID", opPos)
@@ -484,18 +426,13 @@ public struct PickleReader {
                 memo[idx] = top
 
             case 0x71: // BINPUT (q)
-                let idx = Int(try readUInt8())
-                guard let top = stack.last else { throw PickleError.stackUnderflow("BINPUT", opPos) }
-                memo[idx] = top
+                try memoize(Int(try readUInt8()), "BINPUT", opPos)
 
             case 0x72: // LONG_BINPUT (r)
-                let idx = Int(try readUInt32LE())
-                guard let top = stack.last else { throw PickleError.stackUnderflow("LONG_BINPUT", opPos) }
-                memo[idx] = top
+                try memoize(Int(try readUInt32LE()), "LONG_BINPUT", opPos)
 
             case 0x94: // MEMOIZE
-                guard let top = stack.last else { throw PickleError.stackUnderflow("MEMOIZE", opPos) }
-                memo[memo.count] = top
+                try memoize(memo.count, "MEMOIZE", opPos)
 
             case 0x67: // GET (g)
                 let line = try readLineASCII()
@@ -505,18 +442,10 @@ public struct PickleReader {
                 stack.append(val)
 
             case 0x68: // BINGET (h)
-                let idx = Int(try readUInt8())
-                guard let val = memo[idx] else {
-                    throw PickleError.invalidFormat("Missing BINGET memo \(idx)", opPos)
-                }
-                stack.append(val)
+                stack.append(try recall(Int(try readUInt8()), "BINGET", opPos))
 
             case 0x6A: // LONG_BINGET (j)
-                let idx = Int(try readUInt32LE())
-                guard let val = memo[idx] else {
-                    throw PickleError.invalidFormat("Missing LONG_BINGET memo \(idx)", opPos)
-                }
-                stack.append(val)
+                stack.append(try recall(Int(try readUInt32LE()), "LONG_BINGET", opPos))
 
             case 0x97: // READONLY_BUFFER
                 break
@@ -529,6 +458,40 @@ public struct PickleReader {
             }
         }
         throw PickleError.invalidFormat("Stream ended without STOP opcode", pos)
+    }
+
+    private mutating func readString(_ count: Int) throws -> PickleValue {
+        .string(String(decoding: try readBytes(count), as: UTF8.self))
+    }
+
+    private mutating func memoize(_ idx: Int, _ op: String, _ opPos: Int) throws {
+        guard let top = stack.last else { throw PickleError.stackUnderflow(op, opPos) }
+        memo[idx] = top
+    }
+
+    private func recall(_ idx: Int, _ op: String, _ opPos: Int) throws -> PickleValue {
+        guard let value = memo[idx] else { throw PickleError.invalidFormat("Missing \(op) memo \(idx)", opPos) }
+        return value
+    }
+
+    private func appendToList(_ items: [PickleValue], _ op: String, _ opPos: Int) throws {
+        guard let container = stack.last else { throw PickleError.stackUnderflow(op, opPos) }
+        if case .list(let list) = container {
+            list.items.append(contentsOf: items)
+        }
+    }
+
+    private func setItems(_ items: [PickleValue], _ op: String, _ opPos: Int) throws {
+        guard let target = stack.last else { throw PickleError.stackUnderflow(op, opPos) }
+        if case .dict(let d) = target {
+            Self.addPairs(items, to: d)
+        }
+    }
+
+    private static func addPairs(_ items: [PickleValue], to dict: PickleDict) {
+        for idx in stride(from: 0, to: items.count - 1, by: 2) {
+            dict.set(items[idx], items[idx + 1])
+        }
     }
 
     private static func resolvePersistentId(_ pid: PickleValue) -> PickleValue {
@@ -578,23 +541,8 @@ public struct PickleReader {
             }
             return .dict(d)
 
-        case "torch._utils._rebuild_tensor_v2", "torch._utils._rebuild_tensor":
+        case "torch._utils._rebuild_tensor_v2", "torch._utils._rebuild_tensor", "torch._utils._rebuild_tensor_v3":
             // (storage, storage_offset, size, stride, requires_grad, backward_hooks)
-            if args.count >= 4, case .storage(let storage) = args[0] {
-                let offset = args[1].intValue ?? 0
-                let shape = args[2].intArray ?? []
-                let stride = args[3].intArray ?? []
-                let reqGrad = (args.count >= 5 ? args[4].boolValue : nil) ?? false
-                return .tensor(TorchTensorRef(
-                    storage: storage,
-                    storageOffset: offset,
-                    shape: shape,
-                    stride: stride,
-                    requiresGrad: reqGrad
-                ))
-            }
-
-        case "torch._utils._rebuild_tensor_v3":
             if args.count >= 4, case .storage(let storage) = args[0] {
                 let offset = args[1].intValue ?? 0
                 let shape = args[2].intArray ?? []
@@ -617,7 +565,7 @@ public struct PickleReader {
 
         case "_codecs.encode":
             if let str = args.first?.stringValue {
-                return .bytes(Data(str.utf8.map { $0 }))
+                return .bytes(Data(str.utf8))
             }
             if let b = args.first, case .bytes(let data) = b {
                 return .bytes(data)
@@ -659,32 +607,20 @@ public struct PickleReader {
     }
 
     private static func decodeSignedLittleEndian(_ raw: [UInt8]) -> PickleValue {
-        guard !raw.isEmpty else { return .int(0) }
-        if raw.count <= 8 {
-            var val: UInt64 = 0
-            for (i, b) in raw.enumerated() {
-                val |= UInt64(b) << (8 * i)
-            }
-            // Sign extend if highest bit is set.
-            if (raw.last! & 0x80) != 0 && raw.count < 8 {
-                for i in raw.count..<8 {
-                    val |= UInt64(0xFF) << (8 * i)
-                }
-            }
-            return .int(Int64(bitPattern: val))
+        guard raw.count <= 8 else { return .bytes(Data(raw)) }
+        var val: UInt64 = 0
+        for (i, b) in raw.enumerated() {
+            val |= UInt64(b) << (8 * i)
         }
-        return .bytes(Data(raw))
+        if let last = raw.last, last & 0x80 != 0, raw.count < 8 {
+            val |= UInt64.max << (8 * raw.count)
+        }
+        return .int(Int64(bitPattern: val))
     }
 
     private static func unquotePythonString(_ s: String) -> String {
-        var out = s
-        if (out.hasPrefix("'") && out.hasSuffix("'")) || (out.hasPrefix("\"") && out.hasSuffix("\"")) {
-            if out.count >= 2 {
-                out.removeFirst()
-                out.removeLast()
-            }
-        }
-        return out
+        guard s.count >= 2, let quote = s.first, quote == "'" || quote == "\"", s.last == quote else { return s }
+        return String(s.dropFirst().dropLast())
     }
 
     private mutating func pop(_ op: String, _ opPos: Int) throws -> PickleValue {
@@ -717,28 +653,28 @@ public struct PickleReader {
 
     @inline(__always)
     private mutating func readUInt16LE() throws -> UInt16 {
-        guard pos + 2 <= bytes.count else { throw PickleError.unexpectedEOF(pos) }
-        let v = UInt16(bytes[pos]) | (UInt16(bytes[pos + 1]) << 8)
-        pos += 2
-        return v
+        UInt16(try readLE(width: 2))
     }
 
     @inline(__always)
     private mutating func readUInt32LE() throws -> UInt32 {
-        guard pos + 4 <= bytes.count else { throw PickleError.unexpectedEOF(pos) }
-        let v = UInt32(bytes[pos])
-            | (UInt32(bytes[pos + 1]) << 8)
-            | (UInt32(bytes[pos + 2]) << 16)
-            | (UInt32(bytes[pos + 3]) << 24)
-        pos += 4
-        return v
+        UInt32(try readLE(width: 4))
     }
 
     @inline(__always)
     private mutating func readUInt64LE() throws -> UInt64 {
-        let lo = UInt64(try readUInt32LE())
-        let hi = UInt64(try readUInt32LE())
-        return lo | (hi << 32)
+        try readLE(width: 8)
+    }
+
+    @inline(__always)
+    private mutating func readLE(width: Int) throws -> UInt64 {
+        guard pos + width <= bytes.count else { throw PickleError.unexpectedEOF(pos) }
+        var v: UInt64 = 0
+        for i in (0..<width).reversed() {
+            v = (v << 8) | UInt64(bytes[pos + i])
+        }
+        pos += width
+        return v
     }
 
     @inline(__always)

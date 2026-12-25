@@ -93,13 +93,8 @@ public enum ModelCatalog {
         if let explicitDir {
             return explicitDir.standardizedFileURL
         }
-        if let envVal = ProcessInfo.processInfo.environment[ModelPaths.envKey] {
-            for part in envVal.split(separator: ":") {
-                let expanded = ModelPaths.expandTilde(String(part))
-                if !expanded.isEmpty {
-                    return URL(fileURLWithPath: expanded).standardizedFileURL
-                }
-            }
+        if let envDir = ModelPaths.environmentDirectories().first {
+            return envDir.standardizedFileURL
         }
         if let saved = ModelPaths.savedModelsDir {
             return saved
@@ -154,26 +149,38 @@ public enum ModelDownloader {
         in directory: URL,
         preferSafetensors: Bool = true
     ) -> URL? {
-        let fm = FileManager.default
-        if preferSafetensors, let stName = entry.safetensorsFilename {
-            let stURL = directory.appendingPathComponent(stName)
-            if fileSize(at: stURL, fm: fm) ?? 0 > 0 {
-                return stURL.standardizedFileURL
-            }
+        let converted = entry.safetensorsFilename.map { directory.appendingPathComponent($0) }
+        let source = directory.appendingPathComponent(entry.sourceFilename)
+
+        func installedConverted() -> URL? {
+            guard let converted, (fileSize(at: converted) ?? 0) > 0 else { return nil }
+            return converted.standardizedFileURL
         }
-        let srcURL = directory.appendingPathComponent(entry.sourceFilename)
-        if let sz = fileSize(at: srcURL, fm: fm), sz > 0 {
-            if entry.expectedBytes <= 0 || sz == entry.expectedBytes {
-                return srcURL.standardizedFileURL
-            }
+        func installedSource() -> URL? {
+            hasCompleteSource(entry, at: source) ? source.standardizedFileURL : nil
         }
-        if !preferSafetensors, let stName = entry.safetensorsFilename {
-            let stURL = directory.appendingPathComponent(stName)
-            if fileSize(at: stURL, fm: fm) ?? 0 > 0 {
-                return stURL.standardizedFileURL
-            }
+        return preferSafetensors ? installedConverted() ?? installedSource() : installedSource() ?? installedConverted()
+    }
+
+    public static func progressLine(
+        prefix: String,
+        downloadedBytes: Int64,
+        totalBytes: Int64,
+        bytesPerSecond: Double,
+        fractionDigits: Int
+    ) -> String {
+        let mb = 1024.0 * 1024.0
+        let digits = Int32(fractionDigits)
+        let got = Double(downloadedBytes) / mb
+        let speed = bytesPerSecond / mb
+        guard totalBytes > 0 else {
+            return String(format: "%@ %.*f MB · %.1f MB/s", prefix, digits, got, speed)
         }
-        return nil
+        let pct = Double(downloadedBytes) * 100.0 / Double(totalBytes)
+        return String(
+            format: "%@ %.*f / %.*f MB (%.1f%%) · %.1f MB/s",
+            prefix, digits, got, digits, Double(totalBytes) / mb, pct, speed
+        )
     }
 
     @discardableResult
@@ -192,7 +199,7 @@ public enum ModelDownloader {
 
         if convertToFP16, let stName = entry.safetensorsFilename {
             let stURL = destDir.appendingPathComponent(stName)
-            if (fileSize(at: stURL, fm: fm) ?? 0) > 0 {
+            if (fileSize(at: stURL) ?? 0) > 0 {
                 onEvent?(.alreadyInstalled(entry: entry, url: stURL))
                 return stURL
             }
@@ -201,29 +208,13 @@ public enum ModelDownloader {
         let sourceURL = destDir.appendingPathComponent(entry.sourceFilename)
         let partURL = partsDir.appendingPathComponent("\(entry.sourceFilename).part")
 
-        let sourceReady: Bool
-        if let existingSize = fileSize(at: sourceURL, fm: fm), existingSize > 0 {
-            sourceReady = (entry.expectedBytes <= 0 || existingSize == entry.expectedBytes)
-        } else {
-            sourceReady = false
-        }
-
-        if !sourceReady {
-            if let partSize = fileSize(at: partURL, fm: fm),
-               entry.expectedBytes > 0,
-               partSize == entry.expectedBytes {
+        if !hasCompleteSource(entry, at: sourceURL) {
+            if entry.expectedBytes > 0, fileSize(at: partURL) == entry.expectedBytes {
                 try replaceFileAtomically(from: partURL, to: sourceURL, fm: fm)
             } else {
                 try downloadFileWithResume(entry: entry, partURL: partURL, onEvent: onEvent)
-                let finalPartSize = fileSize(at: partURL, fm: fm) ?? 0
-                if entry.expectedBytes > 0 && finalPartSize != entry.expectedBytes {
-                    throw ModelDownloaderError.incompleteDownload(
-                        expectedBytes: entry.expectedBytes,
-                        actualBytes: finalPartSize,
-                        partURL: partURL
-                    )
-                }
-                if finalPartSize <= 0 {
+                let finalPartSize = fileSize(at: partURL) ?? 0
+                if finalPartSize <= 0 || (entry.expectedBytes > 0 && finalPartSize != entry.expectedBytes) {
                     throw ModelDownloaderError.incompleteDownload(
                         expectedBytes: entry.expectedBytes,
                         actualBytes: finalPartSize,
@@ -257,12 +248,14 @@ public enum ModelDownloader {
         return sourceURL
     }
 
-    private static func fileSize(at url: URL, fm: FileManager) -> Int64? {
-        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-              let num = attrs[.size] as? NSNumber else {
-            return nil
-        }
-        return num.int64Value
+    private static func fileSize(at url: URL) -> Int64? {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attrs?[.size] as? NSNumber)?.int64Value
+    }
+
+    private static func hasCompleteSource(_ entry: ModelCatalogEntry, at url: URL) -> Bool {
+        guard let size = fileSize(at: url), size > 0 else { return false }
+        return entry.expectedBytes <= 0 || size == entry.expectedBytes
     }
 
     private static func replaceFileAtomically(from src: URL, to dst: URL, fm: FileManager) throws {
@@ -277,10 +270,9 @@ public enum ModelDownloader {
         partURL: URL,
         onEvent: ((ModelDownloadEvent) -> Void)?
     ) throws {
-        let fm = FileManager.default
-        var resumeOffset: Int64 = fileSize(at: partURL, fm: fm) ?? 0
+        var resumeOffset = fileSize(at: partURL) ?? 0
         if entry.expectedBytes > 0 && resumeOffset > entry.expectedBytes {
-            try? fm.removeItem(at: partURL)
+            try? FileManager.default.removeItem(at: partURL)
             resumeOffset = 0
         }
 
@@ -302,8 +294,7 @@ public enum ModelDownloader {
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        let task = session.dataTask(with: request)
-        task.resume()
+        session.dataTask(with: request).resume()
         delegate.wait()
 
         if let error = delegate.failure {
@@ -376,25 +367,21 @@ private final class ResumableDownloadDelegate: NSObject, URLSessionDataDelegate,
         }
 
         do {
-            if status == 206 && initialOffset > 0 && fm.fileExists(atPath: partURL.path) {
-                let handle = try FileHandle(forWritingTo: partURL)
+            let partExists = fm.fileExists(atPath: partURL.path)
+            let resuming = status == 206 && initialOffset > 0 && partExists
+            if !partExists {
+                fm.createFile(atPath: partURL.path, contents: nil)
+            }
+            let handle = try FileHandle(forWritingTo: partURL)
+            if resuming {
                 try handle.seekToEnd()
-                fileHandle = handle
-                downloadedBytes = initialOffset
-                if http.expectedContentLength > 0 {
-                    totalBytes = initialOffset + http.expectedContentLength
-                }
             } else {
-                if !fm.fileExists(atPath: partURL.path) {
-                    fm.createFile(atPath: partURL.path, contents: nil)
-                }
-                let handle = try FileHandle(forWritingTo: partURL)
                 try handle.truncate(atOffset: 0)
-                fileHandle = handle
-                downloadedBytes = 0
-                if http.expectedContentLength > 0 {
-                    totalBytes = http.expectedContentLength
-                }
+            }
+            fileHandle = handle
+            downloadedBytes = resuming ? initialOffset : 0
+            if http.expectedContentLength > 0 {
+                totalBytes = downloadedBytes + http.expectedContentLength
             }
             sessionStartBytes = downloadedBytes
             startTime = CFAbsoluteTimeGetCurrent()
@@ -407,6 +394,17 @@ private final class ResumableDownloadDelegate: NSObject, URLSessionDataDelegate,
         }
     }
 
+    private func emitProgress(now: CFAbsoluteTime) {
+        let elapsed = max(1e-3, now - startTime)
+        let bps = Double(downloadedBytes - sessionStartBytes) / elapsed
+        onEvent?(.downloading(
+            entry: entry,
+            downloadedBytes: downloadedBytes,
+            totalBytes: totalBytes,
+            bytesPerSecond: max(0, bps)
+        ))
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard receivedValidResponse, failure == nil, let handle = fileHandle else { return }
         do {
@@ -415,14 +413,7 @@ private final class ResumableDownloadDelegate: NSObject, URLSessionDataDelegate,
             let now = CFAbsoluteTimeGetCurrent()
             if lastEmitTime == 0 || (now - lastEmitTime) >= 0.2 {
                 lastEmitTime = now
-                let elapsed = max(1e-3, now - startTime)
-                let bps = Double(downloadedBytes - sessionStartBytes) / elapsed
-                onEvent?(.downloading(
-                    entry: entry,
-                    downloadedBytes: downloadedBytes,
-                    totalBytes: totalBytes,
-                    bytesPerSecond: max(0, bps)
-                ))
+                emitProgress(now: now)
             }
         } catch {
             failure = ModelDownloaderError.ioError(error.localizedDescription)
@@ -439,15 +430,7 @@ private final class ResumableDownloadDelegate: NSObject, URLSessionDataDelegate,
         } else if let error, failure == nil {
             failure = ModelDownloaderError.networkError(error.localizedDescription)
         } else if failure == nil && receivedValidResponse {
-            let now = CFAbsoluteTimeGetCurrent()
-            let elapsed = max(1e-3, now - startTime)
-            let bps = Double(downloadedBytes - sessionStartBytes) / elapsed
-            onEvent?(.downloading(
-                entry: entry,
-                downloadedBytes: downloadedBytes,
-                totalBytes: totalBytes,
-                bytesPerSecond: max(0, bps)
-            ))
+            emitProgress(now: CFAbsoluteTimeGetCurrent())
         }
         semaphore.signal()
     }

@@ -18,16 +18,25 @@ final class PreflightVerificationTests: XCTestCase {
         repoRoot.appendingPathComponent("models/demo/muavic_en_aoGJP02CtPA_00002.mp4")
     }
 
-    func testRealDemoClipPreprocessingAndVisualCapture() throws {
-        guard FileManager.default.fileExists(atPath: Self.demoWav.path),
-              FileManager.default.fileExists(atPath: Self.demoMP4.path) else {
+    private static func loadDemoInputs(
+        audioSampleLimit: Int? = nil,
+        videoFrames: Int? = nil
+    ) throws -> (audio: [Float], mel: MLXArray, video: MLXArray) {
+        guard FileManager.default.fileExists(atPath: demoWav.path),
+              FileManager.default.fileExists(atPath: demoMP4.path) else {
             throw XCTSkip("Demo files not present in models/demo/")
         }
-
-        let audio = try WavReader.loadMono16k(url: Self.demoWav)
+        let fullAudio = try WavReader.loadMono16k(url: demoWav)
+        let audio = audioSampleLimit.map { Array(fullAudio.prefix($0)) } ?? fullAudio
         let mel = AudioPreprocessor.shared.logMelSpectrogram(audio: audio)
+        let frames = videoFrames ?? VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audio.count)
+        let video = try XCTUnwrap(VideoPreprocessor.loadVideoMP4(url: demoMP4, targetFrameCount: frames))
+        return (audio, mel, video)
+    }
+
+    func testRealDemoClipPreprocessingAndVisualCapture() throws {
+        let (audio, mel, video) = try Self.loadDemoInputs()
         let targetFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audio.count)
-        let video = try XCTUnwrap(VideoPreprocessor.loadVideoMP4(url: Self.demoMP4, targetFrameCount: targetFrames))
 
         XCTAssertEqual(mel.shape[0], 1)
         XCTAssertEqual(mel.shape[1], 80)
@@ -108,22 +117,16 @@ final class PreflightVerificationTests: XCTestCase {
 
         var expectedExported: [String: [Int]] = [:]
         var skipped: [String] = []
-        var handled = Set<String>()
 
         for key in rawShapes.keys.sorted() {
-            if handled.contains(key) { continue }
             if SafetensorsConverter.shouldSkipKey(key) {
                 skipped.append(key)
-                handled.insert(key)
                 continue
             }
             if key.hasSuffix(".weight_g") {
                 let prefix = String(key.dropLast(".weight_g".count))
-                let vKey = "\(prefix).weight_v"
-                if let vShape = rawShapes[vKey], vShape.count == 3 {
+                if let vShape = rawShapes["\(prefix).weight_v"], vShape.count == 3 {
                     expectedExported["\(prefix).weight"] = [vShape[0], vShape[2], vShape[1]]
-                    handled.insert(key)
-                    handled.insert(vKey)
                     continue
                 }
             }
@@ -140,7 +143,6 @@ final class PreflightVerificationTests: XCTestCase {
             } else {
                 expectedExported[key] = shape
             }
-            handled.insert(key)
         }
 
         let model = MWhisperFlamingoModel(config: .small)
@@ -175,16 +177,8 @@ final class PreflightVerificationTests: XCTestCase {
     }
 
     func testFullSmallModelMetalForwardAndKVCacheParity() throws {
-        guard FileManager.default.fileExists(atPath: Self.demoWav.path),
-              FileManager.default.fileExists(atPath: Self.demoMP4.path) else {
-            throw XCTSkip("Demo files not present in models/demo/")
-        }
-
         // Use a real 0.64 s slice (16 video frames, 10,240 audio samples) for fast GPU validation.
-        let fullAudio = try WavReader.loadMono16k(url: Self.demoWav)
-        let audioSlice = Array(fullAudio.prefix(10_240))
-        let mel = AudioPreprocessor.shared.logMelSpectrogram(audio: audioSlice)
-        let video = try XCTUnwrap(VideoPreprocessor.loadVideoMP4(url: Self.demoMP4, targetFrameCount: 16))
+        let (_, mel, video) = try Self.loadDemoInputs(audioSampleLimit: 10_240, videoFrames: 16)
 
         let model = MWhisperFlamingoModel(config: .small)
         let xa = model.encodeAudio(mel)
@@ -244,18 +238,8 @@ final class PreflightVerificationTests: XCTestCase {
     }
 
     private static func extractFirstStoredZipEntry(from chunk: Data) throws -> Data {
-        func u16(_ off: Int) -> UInt16 {
-            chunk.withUnsafeBytes { raw in
-                let p = raw.baseAddress!.advanced(by: off).assumingMemoryBound(to: UInt8.self)
-                return UInt16(p[0]) | (UInt16(p[1]) << 8)
-            }
-        }
-        func u32(_ off: Int) -> UInt32 {
-            chunk.withUnsafeBytes { raw in
-                let p = raw.baseAddress!.advanced(by: off).assumingMemoryBound(to: UInt8.self)
-                return UInt32(p[0]) | (UInt32(p[1]) << 8) | (UInt32(p[2]) << 16) | (UInt32(p[3]) << 24)
-            }
-        }
+        func u16(_ off: Int) -> UInt16 { ZipArchive.readUInt16LE(chunk, offset: off) }
+        func u32(_ off: Int) -> UInt32 { ZipArchive.readUInt32LE(chunk, offset: off) }
         guard chunk.count > 30, u32(0) == 0x04034b50 else {
             throw NSError(domain: "Preflight", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid local header"])
         }
@@ -267,14 +251,10 @@ final class PreflightVerificationTests: XCTestCase {
             return chunk[(chunk.startIndex + payloadStart)..<(chunk.startIndex + payloadStart + declaredSize)]
         }
         // PyTorch ZIP writes data descriptor (PK\x07\x08) after payload when bit 3 is set.
-        let sig: [UInt8] = [0x50, 0x4B, 0x07, 0x08]
-        let nextSig: [UInt8] = [0x50, 0x4B, 0x03, 0x04]
-        let bytes = [UInt8](chunk.prefix(min(chunk.count, 16 * 1024 * 1024)))
-        for i in payloadStart..<(bytes.count - 4) {
-            if bytes[i] == sig[0] && bytes[i + 1] == sig[1] && bytes[i + 2] == sig[2] && bytes[i + 3] == sig[3] {
-                return Data(bytes[payloadStart..<i])
-            }
-            if bytes[i] == nextSig[0] && bytes[i + 1] == nextSig[1] && bytes[i + 2] == nextSig[2] && bytes[i + 3] == nextSig[3] {
+        let bytes = [UInt8](chunk.prefix(16 * 1024 * 1024))
+        for i in payloadStart..<(bytes.count - 4) where bytes[i] == 0x50 && bytes[i + 1] == 0x4B {
+            let tail = (bytes[i + 2], bytes[i + 3])
+            if tail == (0x07, 0x08) || tail == (0x03, 0x04) {
                 return Data(bytes[payloadStart..<i])
             }
         }

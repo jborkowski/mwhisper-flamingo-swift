@@ -129,16 +129,10 @@ public final class WhisperTokenizer {
     public func encode(_ text: String) -> [Int] {
         let source = text as NSString
         let range = NSRange(location: 0, length: text.utf16.count)
-        var tokens: [Int] = []
-        for match in pattern.matches(in: text, range: range) {
+        return pattern.matches(in: text, range: range).flatMap { match -> [Int] in
             let bytes = Array(source.substring(with: match.range).utf8)
-            if let rank = mergeableRanks[bytes] {
-                tokens.append(rank)
-            } else {
-                tokens.append(contentsOf: bytePairEncode(bytes))
-            }
+            return mergeableRanks[bytes].map { [$0] } ?? bytePairEncode(bytes)
         }
-        return tokens
     }
 
     private func bytePairEncode(_ bytes: [UInt8]) -> [Int] {
@@ -162,10 +156,7 @@ public final class WhisperTokenizer {
     }
 
     public func decode(_ tokenIds: [Int]) -> String {
-        var bytes: [UInt8] = []
-        for token in tokenIds where decoderTable.indices.contains(token) {
-            bytes.append(contentsOf: decoderTable[token])
-        }
+        let bytes = tokenIds.filter(decoderTable.indices.contains).flatMap { decoderTable[$0] }
         return String(decoding: bytes, as: UTF8.self)
     }
 

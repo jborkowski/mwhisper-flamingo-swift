@@ -15,9 +15,8 @@ final class WhisperEncoderBlock: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        var h = x + attn(attnLn(x))
-        h = h + mlp(mlpLn(h))
-        return h
+        let h = x + attn(attnLn(x))
+        return h + mlp(mlpLn(h))
     }
 }
 
@@ -57,21 +56,14 @@ final class AudioEncoder: Module {
         x = gelu(conv1(x))
         x = gelu(conv2(x))
         let tA = min(x.dim(1), nAudioCtx)
-        if x.dim(1) > tA {
-            x = x[0..., 0..<tA, 0...]
-        }
+        x = x[0..., 0..<tA, 0...]
         x = x + positionalEmbedding[0..<tA, 0...].asType(x.dtype)
-        for block in blocks {
-            x = block(x)
-        }
-        return lnPost(x)
+        return lnPost(blocks.reduce(x) { $1($0) })
     }
 
     /// Expects video NDHWC shaped `[B, T_v, 88, 88, 1]`, returns `xv` shaped `[B, T_v, nAudioState]`.
     func forwardVideo(_ video: MLXArray) -> MLXArray {
-        let v = video.asType(computeDType)
-        let features = videoModel(v)
-        let projected = videoProjection(features)
+        let projected = videoProjection(videoModel(video.asType(computeDType)))
         return projected * videoProjectionScalar.asType(projected.dtype)
     }
 }

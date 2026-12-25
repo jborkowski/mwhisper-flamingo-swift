@@ -27,41 +27,36 @@ public enum ModelPaths {
         }
     }
 
+    static func environmentDirectories() -> [URL] {
+        (ProcessInfo.processInfo.environment[envKey] ?? "").split(separator: ":")
+            .map { expandTilde(String($0)) }
+            .filter { !$0.isEmpty }
+            .map { URL(fileURLWithPath: $0) }
+    }
+
+    private static func uniqueStandardized(_ urls: [URL]) -> [URL] {
+        var seen = Set<String>()
+        return urls.map(\.standardizedFileURL).filter { seen.insert($0.path).inserted }
+    }
+
     public static func searchDirectories(
         explicitDir: URL? = nil,
         weightsURL: URL? = nil
     ) -> [URL] {
-        var result: [URL] = []
-        var seen = Set<String>()
-        func appendIfNew(_ url: URL) {
-            let std = url.standardizedFileURL
-            if seen.insert(std.path).inserted {
-                result.append(std)
-            }
-        }
+        var candidates: [URL] = []
 
         if let explicitDir {
-            appendIfNew(explicitDir)
+            candidates.append(explicitDir)
         }
-
-        if let envVal = ProcessInfo.processInfo.environment[envKey] {
-            for part in envVal.split(separator: ":") {
-                let expanded = expandTilde(String(part))
-                if !expanded.isEmpty {
-                    appendIfNew(URL(fileURLWithPath: expanded))
-                }
-            }
-        }
-
+        candidates += environmentDirectories()
         if let saved = savedModelsDir {
-            appendIfNew(saved)
+            candidates.append(saved)
         }
-
         if let weightsURL {
-            appendIfNew(weightsURL.deletingLastPathComponent())
+            candidates.append(weightsURL.deletingLastPathComponent())
         }
 
-        appendIfNew(
+        candidates.append(
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
                 .appendingPathComponent("models")
         )
@@ -69,19 +64,19 @@ public enum ModelPaths {
         if Bundle.main.bundlePath.hasSuffix(".app") {
             var dir = Bundle.main.bundleURL.deletingLastPathComponent()
             for _ in 0..<4 {
-                appendIfNew(dir.appendingPathComponent("models"))
+                candidates.append(dir.appendingPathComponent("models"))
                 let parent = dir.deletingLastPathComponent()
                 if parent.path == dir.path { break }
                 dir = parent
             }
         }
 
-        appendIfNew(
+        candidates.append(
             FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("mwhisper-models")
         )
 
-        return result
+        return uniqueStandardized(candidates)
     }
 
     public static func discoverSafetensors(
@@ -89,46 +84,28 @@ public enum ModelPaths {
         weightsURL: URL? = nil
     ) -> [URL] {
         let fm = FileManager.default
-        var found: [URL] = []
-        var seen = Set<String>()
-        func appendIfNew(_ url: URL) {
-            let std = url.standardizedFileURL
-            if seen.insert(std.path).inserted {
-                found.append(std)
-            }
-        }
-
-        for dir in searchDirectories(explicitDir: explicitDir, weightsURL: weightsURL) {
-            let entries = (try? fm.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            )) ?? []
-            for entry in entries where entry.pathExtension.lowercased() == "safetensors" {
-                appendIfNew(entry)
-            }
+        var candidates = searchDirectories(explicitDir: explicitDir, weightsURL: weightsURL).flatMap { dir in
+            ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
+                .filter { $0.pathExtension.lowercased() == "safetensors" }
         }
 
         if let weightsURL, fm.fileExists(atPath: weightsURL.path) {
-            appendIfNew(weightsURL)
+            candidates.append(weightsURL)
         }
 
-        found.sort { lhs, rhs in
+        return uniqueStandardized(candidates).sorted { lhs, rhs in
             let nameL = lhs.lastPathComponent
             let nameR = rhs.lastPathComponent
-            if nameL != nameR { return nameL < nameR }
-            return lhs.path < rhs.path
+            return nameL != nameR ? nameL < nameR : lhs.path < rhs.path
         }
-        return found
     }
 
     public static func resolveDefaultWeightsURL(explicitDir: URL? = nil) -> URL {
-        let fm = FileManager.default
         let dirs = searchDirectories(explicitDir: explicitDir)
         for dir in dirs {
             let candidate = dir.appendingPathComponent(defaultWeightsFilename)
-            if fm.fileExists(atPath: candidate.path) {
-                return candidate.standardizedFileURL
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
             }
         }
         if let first = discoverSafetensors(explicitDir: explicitDir).first {
@@ -138,20 +115,9 @@ public enum ModelPaths {
     }
 
     public static func candidateFaceLandmarkerPaths(explicitDir: URL? = nil) -> [String] {
-        var paths: [String] = []
+        let dirs = [Bundle.main.resourceURL].compactMap { $0 } + searchDirectories(explicitDir: explicitDir)
         var seen = Set<String>()
-        func appendIfNew(_ path: String) {
-            if seen.insert(path).inserted {
-                paths.append(path)
-            }
-        }
-
-        if let resURL = Bundle.main.resourceURL {
-            appendIfNew(resURL.appendingPathComponent("face_landmarker.task").path)
-        }
-        for dir in searchDirectories(explicitDir: explicitDir) {
-            appendIfNew(dir.appendingPathComponent("face_landmarker.task").path)
-        }
-        return paths
+        return dirs.map { $0.appendingPathComponent("face_landmarker.task").path }
+            .filter { seen.insert($0).inserted }
     }
 }

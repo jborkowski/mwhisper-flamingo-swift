@@ -4,6 +4,12 @@ import CoreGraphics
 import Foundation
 import MWhisperFlamingo
 
+private func logLine(_ message: String, error: Bool = false) {
+    let stream = error ? stderr : stdout
+    fputs("\(message)\n", stream)
+    fflush(stream)
+}
+
 private final class CameraPreviewView: NSView {
     override var isFlipped: Bool { true }
 
@@ -112,16 +118,11 @@ private final class CameraPreviewView: NSView {
                 switch frame.crop.status {
                 case .tracked where frame.poseOk != false:
                     NSColor.systemGreen.setStroke()
-                case .fallback:
-                    NSColor.systemOrange.setStroke()
-                    let pattern: [CGFloat] = [6, 4]
-                    path.setLineDash(pattern, count: 2, phase: 0)
                 case .lost:
                     NSColor.systemRed.setStroke()
                 default:
                     NSColor.systemOrange.setStroke()
-                    let pattern: [CGFloat] = [6, 4]
-                    path.setLineDash(pattern, count: 2, phase: 0)
+                    path.setLineDash([6, 4], count: 2, phase: 0)
                 }
                 path.stroke()
             }
@@ -172,7 +173,6 @@ private final class CameraPreviewView: NSView {
         let borderColor: NSColor
         switch currentFrame?.crop.status {
         case .tracked where currentFrame?.poseOk != false: borderColor = .systemGreen
-        case .fallback: borderColor = .systemOrange
         case .lost, .none: borderColor = NSColor(calibratedWhite: 0.55, alpha: 1.0)
         default: borderColor = .systemOrange
         }
@@ -204,8 +204,6 @@ private final class CameraPreviewView: NSView {
             switch currentFrame?.crop.status {
             case .tracked where currentFrame?.poseOk != false:
                 trackingColor = .systemGreen
-            case .fallback:
-                trackingColor = .systemOrange
             case .lost:
                 trackingColor = .systemRed
             default:
@@ -287,16 +285,14 @@ private final class LevelBarView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let bg = NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3)
         NSColor(calibratedWhite: 0.22, alpha: 1.0).setFill()
-        bg.fill()
+        NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3).fill()
 
         let clamped = max(0, min(1, CGFloat(level)))
         if clamped > 0 {
             let fillRect = NSRect(x: 0, y: 0, width: bounds.width * clamped, height: bounds.height)
-            let fill = NSBezierPath(roundedRect: fillRect, xRadius: 3, yRadius: 3)
             (clamped > 0.8 ? NSColor.systemOrange : NSColor.systemGreen).setFill()
-            fill.fill()
+            NSBezierPath(roundedRect: fillRect, xRadius: 3, yRadius: 3).fill()
         }
     }
 }
@@ -338,21 +334,10 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         previewView = CameraPreviewView(modeLabel: modeLabel)
         previewView.translatesAutoresizingMaskIntoConstraints = false
 
-        videoMetricsLabel = NSTextField(labelWithString: "Video: waiting for frames…")
-        videoMetricsLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
-        videoMetricsLabel.textColor = .secondaryLabelColor
-        videoMetricsLabel.lineBreakMode = .byTruncatingTail
+        videoMetricsLabel = makeMetricsLabel("Video: waiting for frames…")
+        audioDecodeMetricsLabel = makeMetricsLabel("Mic: —  |  Last: —")
 
-        audioDecodeMetricsLabel = NSTextField(labelWithString: "Mic: —  |  Last: —")
-        audioDecodeMetricsLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
-        audioDecodeMetricsLabel.textColor = .secondaryLabelColor
-        audioDecodeMetricsLabel.lineBreakMode = .byTruncatingTail
-
-        let metricsStack = NSStackView(views: [videoMetricsLabel, audioDecodeMetricsLabel])
-        metricsStack.orientation = .vertical
-        metricsStack.alignment = .leading
-        metricsStack.spacing = 2
-        metricsStack.translatesAutoresizingMaskIntoConstraints = false
+        let metricsStack = makeStack([videoMetricsLabel, audioDecodeMetricsLabel], .vertical, alignment: .leading, spacing: 2)
 
         let metricsBox = NSView()
         metricsBox.wantsLayer = true
@@ -361,76 +346,31 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         metricsBox.translatesAutoresizingMaskIntoConstraints = false
         metricsBox.addSubview(metricsStack)
 
-        modelPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        modelPopup.controlSize = .small
-        modelPopup.font = NSFont.systemFont(ofSize: 11)
-        modelPopup.target = self
-        modelPopup.action = #selector(handleModelChanged)
-        modelPopup.translatesAutoresizingMaskIntoConstraints = false
+        modelPopup = makePopup(#selector(handleModelChanged))
         reloadModelMenu()
 
-        langPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        langPopup.controlSize = .small
-        langPopup.font = NSFont.systemFont(ofSize: 11)
-        langPopup.target = self
-        langPopup.action = #selector(handleLangChanged)
-        langPopup.translatesAutoresizingMaskIntoConstraints = false
-        var langs = ["en", "pl", "de", "es", "fr", "it", "pt", "ru", "ar", "el"]
+        langPopup = makePopup(#selector(handleLangChanged))
         let initialLang = controller.config.language.lowercased()
-        if !langs.contains(initialLang) {
-            langs.insert(initialLang, at: 0)
+        langOptions = ["en", "pl", "de", "es", "fr", "it", "pt", "ru", "ar", "el"]
+        if !langOptions.contains(initialLang) {
+            langOptions.insert(initialLang, at: 0)
         }
-        langOptions = langs
-        for lang in langOptions {
-            langPopup.addItem(withTitle: lang)
-        }
-        if let langIdx = langOptions.firstIndex(of: initialLang) {
-            langPopup.selectItem(at: langIdx)
-        }
+        langPopup.addItems(withTitles: langOptions)
+        langPopup.selectItem(withTitle: initialLang)
 
-        modePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        modePopup.controlSize = .small
-        modePopup.font = NSFont.systemFont(ofSize: 11)
-        modePopup.target = self
-        modePopup.action = #selector(handleModeChanged)
-        modePopup.translatesAutoresizingMaskIntoConstraints = false
-        modePopup.addItem(withTitle: "avsr")
-        modePopup.addItem(withTitle: "asr")
+        modePopup = makePopup(#selector(handleModeChanged))
+        modePopup.addItems(withTitles: ["avsr", "asr"])
         modePopup.selectItem(at: controller.config.mode == .avsr ? 0 : 1)
 
-        cameraPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        cameraPopup.controlSize = .small
-        cameraPopup.font = NSFont.systemFont(ofSize: 11)
-        cameraPopup.target = self
-        cameraPopup.action = #selector(handleCameraChanged)
-        cameraPopup.translatesAutoresizingMaskIntoConstraints = false
+        cameraPopup = makePopup(#selector(handleCameraChanged))
         reloadCameraMenu()
 
-        micPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        micPopup.controlSize = .small
-        micPopup.font = NSFont.systemFont(ofSize: 11)
-        micPopup.target = self
-        micPopup.action = #selector(handleMicChanged)
-        micPopup.translatesAutoresizingMaskIntoConstraints = false
+        micPopup = makePopup(#selector(handleMicChanged))
         reloadMicMenu()
 
-        let modelRow = NSStackView(views: [makeSelectorLabel("Model:"), modelPopup, langPopup, modePopup])
-        modelRow.orientation = .horizontal
-        modelRow.alignment = .centerY
-        modelRow.spacing = 8
-        modelRow.translatesAutoresizingMaskIntoConstraints = false
-
-        let devicesRow = NSStackView(views: [makeSelectorLabel("Cam:"), cameraPopup, makeSelectorLabel("Mic:"), micPopup])
-        devicesRow.orientation = .horizontal
-        devicesRow.alignment = .centerY
-        devicesRow.spacing = 8
-        devicesRow.translatesAutoresizingMaskIntoConstraints = false
-
-        let selectorsStack = NSStackView(views: [modelRow, devicesRow])
-        selectorsStack.orientation = .vertical
-        selectorsStack.alignment = .leading
-        selectorsStack.spacing = 6
-        selectorsStack.translatesAutoresizingMaskIntoConstraints = false
+        let modelRow = makeStack([makeSelectorLabel("Model:"), modelPopup, langPopup, modePopup], .horizontal, alignment: .centerY, spacing: 8)
+        let devicesRow = makeStack([makeSelectorLabel("Cam:"), cameraPopup, makeSelectorLabel("Mic:"), micPopup], .horizontal, alignment: .centerY, spacing: 8)
+        let selectorsStack = makeStack([modelRow, devicesRow], .vertical, alignment: .leading, spacing: 6)
 
         statusLabel = NSTextField(labelWithString: "Ready — press Space or Enter to record")
         statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
@@ -467,11 +407,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         transcriptTextView.textContainer?.widthTracksTextView = true
         scrollView.documentView = transcriptTextView
 
-        let controlsRow = NSStackView(views: [statusLabel, levelBar, recordButton])
-        controlsRow.orientation = .horizontal
-        controlsRow.alignment = .centerY
-        controlsRow.spacing = 10
-        controlsRow.translatesAutoresizingMaskIntoConstraints = false
+        let controlsRow = makeStack([statusLabel, levelBar, recordButton], .horizontal, alignment: .centerY, spacing: 10)
 
         let contentView = NSView()
         contentView.addSubview(previewView)
@@ -542,8 +478,39 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
-        print("Window ready — press Space or Enter to record (Cmd+Q or close window to quit).")
-        fflush(stdout)
+        logLine("Window ready — press Space or Enter to record (Cmd+Q or close window to quit).")
+    }
+
+    private func makeMetricsLabel(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.lineBreakMode = .byTruncatingTail
+        return label
+    }
+
+    private func makePopup(_ action: Selector) -> NSPopUpButton {
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.controlSize = .small
+        popup.font = NSFont.systemFont(ofSize: 11)
+        popup.target = self
+        popup.action = action
+        popup.translatesAutoresizingMaskIntoConstraints = false
+        return popup
+    }
+
+    private func makeStack(
+        _ views: [NSView],
+        _ orientation: NSUserInterfaceLayoutOrientation,
+        alignment: NSLayoutConstraint.Attribute,
+        spacing: CGFloat
+    ) -> NSStackView {
+        let stack = NSStackView(views: views)
+        stack.orientation = orientation
+        stack.alignment = alignment
+        stack.spacing = spacing
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        return stack
     }
 
     private func reloadModelMenu() {
@@ -553,10 +520,8 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             weightsURL: currentURL
         )
 
-        var stemCounts: [String: Int] = [:]
-        for url in urls {
-            let stem = url.deletingPathExtension().lastPathComponent
-            stemCounts[stem, default: 0] += 1
+        let stemCounts = urls.reduce(into: [String: Int]()) {
+            $0[$1.deletingPathExtension().lastPathComponent, default: 0] += 1
         }
 
         modelURLs = urls
@@ -564,12 +529,9 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         var selectedItem: NSMenuItem?
         for (idx, url) in urls.enumerated() {
             let stem = url.deletingPathExtension().lastPathComponent
-            let title: String
-            if (stemCounts[stem] ?? 0) > 1 {
-                title = "\(stem) (\(url.deletingLastPathComponent().lastPathComponent))"
-            } else {
-                title = stem
-            }
+            let title = (stemCounts[stem] ?? 0) > 1
+                ? "\(stem) (\(url.deletingLastPathComponent().lastPathComponent))"
+                : stem
             let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             item.tag = idx
             modelPopup.menu?.addItem(item)
@@ -602,12 +564,11 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         downloadItem.submenu = downloadSubmenu
         modelPopup.menu?.addItem(downloadItem)
 
-        let chooseItem = NSMenuItem(title: "Choose Models Folder…", action: nil, keyEquivalent: "")
-        chooseItem.tag = -1
-        modelPopup.menu?.addItem(chooseItem)
-        let refreshItem = NSMenuItem(title: "Refresh Models…", action: nil, keyEquivalent: "")
-        refreshItem.tag = -2
-        modelPopup.menu?.addItem(refreshItem)
+        for (title, tag) in [("Choose Models Folder…", -1), ("Refresh Models…", -2)] {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.tag = tag
+            modelPopup.menu?.addItem(item)
+        }
 
         if let selectedItem {
             modelPopup.select(selectedItem)
@@ -644,13 +605,10 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                         case .alreadyInstalled:
                             break
                         case .downloading(let e, let got, let total, let bps):
-                            let gotMB = Double(got) / (1024.0 * 1024.0)
-                            let totalMB = total > 0 ? Double(total) / (1024.0 * 1024.0) : 0
-                            let pct = total > 0 ? (Double(got) * 100.0 / Double(total)) : 0
-                            let speedMBs = bps / (1024.0 * 1024.0)
-                            self.statusLabel.stringValue = total > 0
-                                ? String(format: "Downloading %@: %.0f / %.0f MB (%.1f%%) · %.1f MB/s", e.id, gotMB, totalMB, pct, speedMBs)
-                                : String(format: "Downloading %@: %.0f MB · %.1f MB/s", e.id, gotMB, speedMBs)
+                            self.statusLabel.stringValue = ModelDownloader.progressLine(
+                                prefix: "Downloading \(e.id):",
+                                downloadedBytes: got, totalBytes: total, bytesPerSecond: bps, fractionDigits: 0
+                            )
                         case .converting(let e, _, _):
                             self.statusLabel.stringValue = "Converting \(e.id) to FP16…"
                         case .finished:
@@ -662,8 +620,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                     guard let self else { return }
                     self.isDownloadingModel = false
                     self.reloadModelMenu()
-                    print("Model ready: \(resultURL.path)")
-                    fflush(stdout)
+                    logLine("Model ready: \(resultURL.path)")
                     self.statusLabel.stringValue = "Ready: \(resultURL.lastPathComponent)"
                 }
             } catch {
@@ -672,8 +629,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                     self.isDownloadingModel = false
                     self.reloadModelMenu()
                     let msg = "Download failed (\(entry.id)): \(error)"
-                    fputs("\(msg)\n", stderr)
-                    fflush(stderr)
+                    logLine(msg, error: true)
                     self.statusLabel.stringValue = msg
                 }
             }
@@ -696,14 +652,13 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             panel.directoryURL = controller.config.modelsDir
                 ?? ModelPaths.savedModelsDir
                 ?? controller.config.weightsURL.deletingLastPathComponent()
-            let response = panel.runModal()
-            if response == .OK, let folderURL = panel.url {
+            if panel.runModal() == .OK, let folderURL = panel.url {
                 ModelPaths.savedModelsDir = folderURL
                 controller.setModelsDir(folderURL)
                 reloadModelMenu()
-                print("Models folder: \(folderURL.path) (\(modelURLs.count) models)")
-                fflush(stdout)
-                statusLabel.stringValue = "Models folder: \(folderURL.path) (\(modelURLs.count) models)"
+                let msg = "Models folder: \(folderURL.path) (\(modelURLs.count) models)"
+                logLine(msg)
+                statusLabel.stringValue = msg
             } else {
                 reloadModelMenu()
             }
@@ -715,9 +670,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             return
         }
         let targetURL = modelURLs[idx]
-        if targetURL.standardizedFileURL == controller.config.weightsURL.standardizedFileURL {
-            return
-        }
+        guard targetURL.standardizedFileURL != controller.config.weightsURL.standardizedFileURL else { return }
         controller.switchModel(weightsURL: targetURL) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -725,20 +678,18 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                 case .success(let payload):
                     let r = payload.engine.loadReport
                     let cfg = payload.engine.model.config
-                    print(String(
+                    logLine(String(
                         format: "Loaded %d tensors (%d params) in %.2fs | Config: %@",
                         r.tensorCount, r.totalParams, payload.loadSec, cfg.summary
                     ))
-                    fflush(stdout)
                     self.window.title = "mwhisper live · \(cfg.presetName)"
                     self.statusLabel.stringValue = String(format: "Loaded %@ in %.2fs", cfg.presetName, payload.loadSec)
-                    self.reloadModelMenu()
                 case .failure(let error):
-                    self.statusLabel.stringValue = "Model switch failed: \(error.localizedDescription)"
-                    fputs("Model switch failed: \(error.localizedDescription)\n", stderr)
-                    fflush(stderr)
-                    self.reloadModelMenu()
+                    let msg = "Model switch failed: \(error.localizedDescription)"
+                    self.statusLabel.stringValue = msg
+                    logLine(msg, error: true)
                 }
+                self.reloadModelMenu()
             }
         }
     }
@@ -748,21 +699,17 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         guard langOptions.indices.contains(idx) else { return }
         let lang = langOptions[idx]
         controller.setLanguage(lang)
-        let mode = controller.config.mode.rawValue
-        previewView.updateModeLabel("\(mode) · \(lang)")
+        previewView.updateModeLabel("\(controller.config.mode.rawValue) · \(lang)")
         statusLabel.stringValue = "Language: \(lang)"
-        print("Language switched: \(lang)")
-        fflush(stdout)
+        logLine("Language switched: \(lang)")
     }
 
     @objc private func handleModeChanged() {
         let mode: DecodeMode = (modePopup.indexOfSelectedItem == 0) ? .avsr : .asr
         controller.setMode(mode)
-        let lang = controller.config.language
-        previewView.updateModeLabel("\(mode.rawValue) · \(lang)")
+        previewView.updateModeLabel("\(mode.rawValue) · \(controller.config.language)")
         statusLabel.stringValue = "Mode: \(mode.rawValue)"
-        print("Mode switched: \(mode.rawValue)")
-        fflush(stdout)
+        logLine("Mode switched: \(mode.rawValue)")
     }
 
     private func makeSelectorLabel(_ text: String) -> NSTextField {
@@ -776,17 +723,10 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     private func reloadCameraMenu() {
         cameraDevices = controller.listVideoDevices()
         cameraPopup.removeAllItems()
-        var selectedIdx = 0
-        let activeID = controller.selectedCameraID
-        for (idx, dev) in cameraDevices.enumerated() {
-            cameraPopup.addItem(withTitle: dev.name)
-            if dev.id == activeID {
-                selectedIdx = idx
-            }
-        }
+        cameraPopup.addItems(withTitles: cameraDevices.map(\.name))
         cameraPopup.addItem(withTitle: "Refresh Cameras…")
         if !cameraDevices.isEmpty {
-            cameraPopup.selectItem(at: selectedIdx)
+            cameraPopup.selectItem(at: cameraDevices.firstIndex { $0.id == controller.selectedCameraID } ?? 0)
         }
     }
 
@@ -797,9 +737,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             return
         }
         let chosen = cameraDevices[idx]
-        if chosen.id == controller.selectedCameraID {
-            return
-        }
+        guard chosen.id != controller.selectedCameraID else { return }
         previewView.clearFrame()
         videoMetricsLabel.stringValue = "Video: switching to \(chosen.name)…"
         controller.switchVideoDevice(chosen) { [weak self] result in
@@ -807,17 +745,14 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                 guard let self else { return }
                 switch result {
                 case .success(let name):
-                    print("Camera switched: \(name)")
-                    fflush(stdout)
+                    logLine("Camera switched: \(name)")
                     self.statusLabel.stringValue = "Camera: \(name)"
-                    self.reloadCameraMenu()
                 case .failure(let error):
                     let msg = "Camera switch failed: \(error.localizedDescription)"
-                    fputs("\(msg)\n", stderr)
-                    fflush(stderr)
+                    logLine(msg, error: true)
                     self.statusLabel.stringValue = msg
-                    self.reloadCameraMenu()
                 }
+                self.reloadCameraMenu()
             }
         }
     }
@@ -825,17 +760,10 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     private func reloadMicMenu() {
         micDevices = LiveAudioCapture.listInputDevices()
         micPopup.removeAllItems()
-        var selectedIdx = 0
-        for (idx, dev) in micDevices.enumerated() {
-            let suffix = dev.channels == 1 ? "1ch" : "\(dev.channels)ch"
-            micPopup.addItem(withTitle: "\(dev.name) (\(suffix))")
-            if dev.id == controller.audioCapture.selectedDeviceID {
-                selectedIdx = idx
-            }
-        }
+        micPopup.addItems(withTitles: micDevices.map { "\($0.name) (\($0.channels)ch)" })
         micPopup.addItem(withTitle: "Refresh Mics…")
         if !micDevices.isEmpty {
-            micPopup.selectItem(at: selectedIdx)
+            micPopup.selectItem(at: micDevices.firstIndex { $0.id == controller.audioCapture.selectedDeviceID } ?? 0)
         }
     }
 
@@ -849,13 +777,11 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         do {
             try controller.audioCapture.selectInputDevice(id: chosen.id)
             statusLabel.stringValue = "Mic: \(chosen.name)"
-            print("Audio switched: \(controller.audioCapture.inputDescription)")
-            fflush(stdout)
+            logLine("Audio switched: \(controller.audioCapture.inputDescription)")
             updateAudioDecodeMetricsLabel()
         } catch {
             statusLabel.stringValue = "Mic switch failed: \(error)"
-            fputs("Mic switch failed: \(error)\n", stderr)
-            fflush(stderr)
+            logLine("Mic switch failed: \(error)", error: true)
             reloadMicMenu()
         }
     }
@@ -906,8 +832,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             }
         }
         controller.onStatusMessage = { [weak self] msg in
-            fputs("\(msg)\n", stderr)
-            fflush(stderr)
+            logLine(msg, error: true)
             DispatchQueue.main.async {
                 self?.statusLabel.stringValue = msg
             }
@@ -954,45 +879,40 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
 
     private func applyState(_ state: LiveSessionState) {
         previewView.updateState(state)
+        var isIdle = false
+        if case .idle = state { isIdle = true }
+        modelPopup.isEnabled = isIdle
+        cameraPopup.isEnabled = isIdle
         switch state {
         case .idle:
             statusLabel.stringValue = "Ready — press Space or Enter to record"
             recordButton.title = "Start Recording"
             recordButton.isEnabled = true
-            modelPopup.isEnabled = true
-            cameraPopup.isEnabled = true
             liveCaptionLabel.isHidden = true
         case .recording:
             statusLabel.stringValue = "Recording — press Space or Enter to stop"
             recordButton.title = "Stop & Decode"
             recordButton.isEnabled = true
-            modelPopup.isEnabled = false
-            cameraPopup.isEnabled = false
             liveCaptionLabel.isHidden = false
             liveCaptionLabel.stringValue = "LIVE: listening…"
         case .decoding:
             statusLabel.stringValue = "Decoding…"
             recordButton.title = "Decoding…"
             recordButton.isEnabled = false
-            modelPopup.isEnabled = false
-            cameraPopup.isEnabled = false
         case .loading(let name):
             statusLabel.stringValue = "Loading \(name)…"
             recordButton.title = "Loading…"
             recordButton.isEnabled = false
-            modelPopup.isEnabled = false
-            cameraPopup.isEnabled = false
             liveCaptionLabel.isHidden = true
         }
     }
 
     private func appendTranscript(_ text: String) {
-        let storage = transcriptTextView.textStorage
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
             .foregroundColor: NSColor.textColor,
         ]
-        storage?.append(NSAttributedString(string: text, attributes: attrs))
+        transcriptTextView.textStorage?.append(NSAttributedString(string: text, attributes: attrs))
         transcriptTextView.scrollToEndOfDocument(nil)
     }
 
@@ -1002,13 +922,11 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             let mods = event.modifierFlags.intersection([.command, .control, .option])
             guard mods.isEmpty else { return event }
             // Space (49), Return (36), Numpad Enter (76)
-            if event.keyCode == 49 || event.keyCode == 36 || event.keyCode == 76 {
-                if !event.isARepeat {
-                    self.controller.toggleRecording()
-                }
-                return nil
+            guard [49, 36, 76].contains(event.keyCode) else { return event }
+            if !event.isARepeat {
+                self.controller.toggleRecording()
             }
-            return event
+            return nil
         }
     }
 

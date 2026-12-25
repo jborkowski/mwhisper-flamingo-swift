@@ -33,13 +33,12 @@ public enum WeightTransforms {
         return try archive.withEntryBytes(named: entryName) { raw -> [Float] in
             let dtype = ref.storage.dtype
             let bw = dtype.byteWidth
-            let isContiguous = isContiguousLayout(shape: ref.shape, stride: ref.stride)
 
             guard let base = raw.baseAddress else {
                 throw WeightTransformError.storageBoundsError(name)
             }
 
-            if isContiguous {
+            if isContiguousLayout(shape: ref.shape, stride: ref.stride) {
                 let startByte = ref.storageOffset * bw
                 guard startByte + count * bw <= raw.count else {
                     throw WeightTransformError.storageBoundsError("\(name) (need \(startByte + count * bw), have \(raw.count))")
@@ -50,35 +49,32 @@ public enum WeightTransforms {
                     count: count,
                     dtype: dtype
                 )
-            } else {
-                var out = [Float](repeating: 0, count: count)
-                let dims = ref.shape.count
-                var coords = [Int](repeating: 0, count: dims)
-                let strideArr = ref.stride
-                let shapeArr = ref.shape
-                let baseOffset = ref.storageOffset
-
-                for outIdx in 0..<count {
-                    var elemIdx = baseOffset
-                    for d in 0..<dims {
-                        elemIdx += coords[d] * strideArr[d]
-                    }
-                    let byteOff = elemIdx * bw
-                    guard byteOff + bw <= raw.count else {
-                        throw WeightTransformError.storageBoundsError(name)
-                    }
-                    out[outIdx] = try readScalarAsFloat32(name: name, ptr: base.advanced(by: byteOff), dtype: dtype)
-
-                    var d = dims - 1
-                    while d >= 0 {
-                        coords[d] += 1
-                        if coords[d] < shapeArr[d] { break }
-                        coords[d] = 0
-                        d -= 1
-                    }
-                }
-                return out
             }
+
+            var out = [Float](repeating: 0, count: count)
+            let dims = ref.shape.count
+            var coords = [Int](repeating: 0, count: dims)
+
+            for outIdx in 0..<count {
+                var elemIdx = ref.storageOffset
+                for d in 0..<dims {
+                    elemIdx += coords[d] * ref.stride[d]
+                }
+                let byteOff = elemIdx * bw
+                guard byteOff + bw <= raw.count else {
+                    throw WeightTransformError.storageBoundsError(name)
+                }
+                out[outIdx] = try readScalarAsFloat32(name: name, ptr: base.advanced(by: byteOff), dtype: dtype)
+
+                var d = dims - 1
+                while d >= 0 {
+                    coords[d] += 1
+                    if coords[d] < ref.shape[d] { break }
+                    coords[d] = 0
+                    d -= 1
+                }
+            }
+            return out
         }
     }
 
@@ -101,37 +97,13 @@ public enum WeightTransforms {
         dtype: TorchDType
     ) throws -> [Float] {
         var out = [Float](repeating: 0, count: count)
-        switch dtype {
-        case .f32:
+        if dtype == .f32 {
             memcpy(&out, ptr, count * 4)
-        case .f16:
-            let p = ptr.assumingMemoryBound(to: UInt16.self)
-            for i in 0..<count {
-                out[i] = Float(Float16(bitPattern: p[i]))
-            }
-        case .bf16:
-            let p = ptr.assumingMemoryBound(to: UInt16.self)
-            for i in 0..<count {
-                let bits = UInt32(p[i]) << 16
-                out[i] = Float(bitPattern: bits)
-            }
-        case .f64:
-            let p = ptr.assumingMemoryBound(to: Double.self)
-            for i in 0..<count {
-                out[i] = Float(p[i])
-            }
-        case .i64:
-            let p = ptr.assumingMemoryBound(to: Int64.self)
-            for i in 0..<count {
-                out[i] = Float(p[i])
-            }
-        case .i32:
-            let p = ptr.assumingMemoryBound(to: Int32.self)
-            for i in 0..<count {
-                out[i] = Float(p[i])
-            }
-        default:
-            throw WeightTransformError.unsupportedDType(name, dtype)
+            return out
+        }
+        let bw = dtype.byteWidth
+        for i in 0..<count {
+            out[i] = try readScalarAsFloat32(name: name, ptr: ptr.advanced(by: i * bw), dtype: dtype)
         }
         return out
     }
@@ -146,6 +118,10 @@ public enum WeightTransforms {
             return Float(bitPattern: UInt32(ptr.loadUnaligned(as: UInt16.self)) << 16)
         case .f64:
             return Float(ptr.loadUnaligned(as: Double.self))
+        case .i64:
+            return Float(ptr.loadUnaligned(as: Int64.self))
+        case .i32:
+            return Float(ptr.loadUnaligned(as: Int32.self))
         default:
             throw WeightTransformError.unsupportedDType(name, dtype)
         }
@@ -170,33 +146,20 @@ public enum WeightTransforms {
             throw WeightTransformError.invalidShape("\(name) weight_g", shapeG)
         }
 
-        // Compute L2 norm over (O, I) for each k in 0..<K in Double for accuracy.
+        // L2 norm over (O, I) for each k, accumulated in Double for accuracy.
         var sumSq = [Double](repeating: 0, count: K)
-        for o in 0..<O {
-            let oOff = o * I * K
-            for i in 0..<I {
-                let rowOff = oOff + i * K
-                for k in 0..<K {
-                    let v = Double(weightV[rowOff + k])
-                    sumSq[k] += v * v
-                }
+        for row in 0..<(O * I) {
+            for k in 0..<K {
+                let v = Double(weightV[row * K + k])
+                sumSq[k] += v * v
             }
         }
-
-        var scale = [Double](repeating: 0, count: K)
-        for k in 0..<K {
-            let norm = max(sumSq[k].squareRoot(), 1e-12)
-            scale[k] = Double(weightG[k]) / norm
-        }
+        let scale = (0..<K).map { Double(weightG[$0]) / max(sumSq[$0].squareRoot(), 1e-12) }
 
         var out = [Float](repeating: 0, count: O * I * K)
-        for o in 0..<O {
-            let oOff = o * I * K
-            for i in 0..<I {
-                let rowOff = oOff + i * K
-                for k in 0..<K {
-                    out[rowOff + k] = Float(Double(weightV[rowOff + k]) * scale[k])
-                }
+        for row in 0..<(O * I) {
+            for k in 0..<K {
+                out[row * K + k] = Float(Double(weightV[row * K + k]) * scale[k])
             }
         }
         return out
@@ -205,54 +168,35 @@ public enum WeightTransforms {
     /// Conv1d: [O, I, K] -> [O, K, I]
     public static func transposeConv1d(_ src: [Float], shape: [Int]) -> ([Float], [Int]) {
         precondition(shape.count == 3)
-        let O = shape[0], I = shape[1], K = shape[2]
-        var dst = [Float](repeating: 0, count: O * K * I)
-        for o in 0..<O {
-            let oSrc = o * I * K
-            let oDst = o * K * I
-            for i in 0..<I {
-                for k in 0..<K {
-                    dst[oDst + k * I + i] = src[oSrc + i * K + k]
-                }
-            }
-        }
-        return (dst, [O, K, I])
+        return moveChannelsLast(src, shape: shape)
     }
 
     /// Conv2d: [O, I, kH, kW] -> [O, kH, kW, I]
     public static func transposeConv2d(_ src: [Float], shape: [Int]) -> ([Float], [Int]) {
         precondition(shape.count == 4)
-        let O = shape[0], I = shape[1], H = shape[2], W = shape[3]
-        let HW = H * W
-        var dst = [Float](repeating: 0, count: O * HW * I)
-        for o in 0..<O {
-            let oSrc = o * I * HW
-            let oDst = o * HW * I
-            for i in 0..<I {
-                for hw in 0..<HW {
-                    dst[oDst + hw * I + i] = src[oSrc + i * HW + hw]
-                }
-            }
-        }
-        return (dst, [O, H, W, I])
+        return moveChannelsLast(src, shape: shape)
     }
 
     /// Conv3d: [O, I, kD, kH, kW] -> [O, kD, kH, kW, I]
     public static func transposeConv3d(_ src: [Float], shape: [Int]) -> ([Float], [Int]) {
         precondition(shape.count == 5)
-        let O = shape[0], I = shape[1], D = shape[2], H = shape[3], W = shape[4]
-        let DHW = D * H * W
-        var dst = [Float](repeating: 0, count: O * DHW * I)
+        return moveChannelsLast(src, shape: shape)
+    }
+
+    /// [O, I, spatial...] -> [O, spatial..., I]
+    private static func moveChannelsLast(_ src: [Float], shape: [Int]) -> ([Float], [Int]) {
+        let O = shape[0], I = shape[1]
+        let spatial = elementCount(Array(shape[2...]))
+        var dst = [Float](repeating: 0, count: src.count)
         for o in 0..<O {
-            let oSrc = o * I * DHW
-            let oDst = o * DHW * I
+            let oOff = o * I * spatial
             for i in 0..<I {
-                for dhw in 0..<DHW {
-                    dst[oDst + dhw * I + i] = src[oSrc + i * DHW + dhw]
+                for s in 0..<spatial {
+                    dst[oOff + s * I + i] = src[oOff + i * spatial + s]
                 }
             }
         }
-        return (dst, [O, D, H, W, I])
+        return (dst, [O] + Array(shape[2...]) + [I])
     }
 
     public static func float32ToRawBytes(_ values: [Float], dtype: TorchDType) -> Data {
@@ -260,11 +204,7 @@ public enum WeightTransforms {
         case .f32:
             return values.withUnsafeBufferPointer { Data(buffer: $0) }
         case .f16:
-            var f16 = [UInt16](repeating: 0, count: values.count)
-            for i in 0..<values.count {
-                f16[i] = Float16(values[i]).bitPattern
-            }
-            return f16.withUnsafeBufferPointer { Data(buffer: $0) }
+            return values.map { Float16($0).bitPattern }.withUnsafeBufferPointer { Data(buffer: $0) }
         default:
             fatalError("Unsupported export dtype \(dtype)")
         }

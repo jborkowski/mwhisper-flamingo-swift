@@ -59,12 +59,12 @@ final class FlamingoDecoderBlock: Module {
         return h
     }
 
-    var attnGateTanh: Float {
-        Float(Foundation.tanh(Double(attnGate.asType(.float32).asArray(Float.self).first ?? 0)))
-    }
+    var attnGateTanh: Float { Self.scalarTanh(attnGate) }
 
-    var ffGateTanh: Float {
-        Float(Foundation.tanh(Double(ffGate.asType(.float32).asArray(Float.self).first ?? 0)))
+    var ffGateTanh: Float { Self.scalarTanh(ffGate) }
+
+    private static func scalarTanh(_ gate: MLXArray) -> Float {
+        Float(Foundation.tanh(Double(gate.asType(.float32).asArray(Float.self).first ?? 0)))
     }
 }
 
@@ -106,8 +106,7 @@ final class FlamingoTextDecoder: Module {
     ) -> MLXArray {
         let offset = cache.first?.selfKV?.keys.dim(1) ?? 0
         let seqLen = tokens.dim(1)
-        var x = tokenEmbedding(tokens) + positionalEmbedding[offset..<(offset + seqLen), 0...]
-        x = x.asType(xa.dtype)
+        var x = (tokenEmbedding(tokens) + positionalEmbedding[offset..<(offset + seqLen), 0...]).asType(xa.dtype)
 
         let mask: MLXArray? = (seqLen > 1) ? Self.makeCausalMask(length: seqLen) : nil
         for i in blocks.indices {

@@ -56,13 +56,8 @@ final class ResNetBasicBlock: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        var residual = x
-        var out = relu1(bn1(conv1(x)))
-        out = bn2(conv2(out))
-        if let downsample {
-            residual = downsample(x)
-        }
-        return relu2(out + residual)
+        let out = bn2(conv2(relu1(bn1(conv1(x)))))
+        return relu2(out + (downsample.map { $0(x) } ?? x))
     }
 }
 
@@ -90,12 +85,7 @@ final class ResNetTrunk: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        var h = x
-        for block in layer1 { h = block(h) }
-        for block in layer2 { h = block(h) }
-        for block in layer3 { h = block(h) }
-        for block in layer4 { h = block(h) }
-        // Global average pooling over (H, W) -> [B*T, 512].
+        let h = [layer1, layer2, layer3, layer4].joined().reduce(x) { $1($0) }
         return h.mean(axes: [1, 2])
     }
 }
@@ -135,15 +125,10 @@ final class ResEncoder: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         // Input NDHWC: [B, T_v, 88, 88, 1] -> [B, T_v, 22, 22, 64]
-        let batch = x.dim(0)
-        var h = frontend3D(x)
+        let h = frontend3D(x)
         let tLen = h.dim(1)
-        let height = h.dim(2)
-        let width = h.dim(3)
-        let channels = h.dim(4)
-        h = h.reshaped(batch * tLen, height, width, channels)
-        h = trunk(h)
-        return h.reshaped(batch, tLen, 512)
+        let pooled = trunk(h.reshaped(x.dim(0) * tLen, h.dim(2), h.dim(3), h.dim(4)))
+        return pooled.reshaped(x.dim(0), tLen, 512)
     }
 }
 
@@ -234,13 +219,8 @@ final class FairseqTransformerEncoder: Module, UnaryLayer {
         if !layerNormFirst {
             h = layerNorm(h)
         }
-        for layer in layers {
-            h = layer(h)
-        }
-        if layerNormFirst {
-            h = layerNorm(h)
-        }
-        return h
+        h = layers.reduce(h) { $1($0) }
+        return layerNormFirst ? layerNorm(h) : h
     }
 }
 
@@ -269,16 +249,11 @@ final class MAVHuBERTVisualEncoder: Module, UnaryLayer {
     func callAsFunction(_ video: MLXArray) -> MLXArray {
         let featuresVideo = featureExtractorVideo(video)
         let padDim = videoLayerNormDim - featuresVideo.dim(-1)
-        let fused: MLXArray
+        var fused = featuresVideo
         if padDim > 0 {
-            let batch = featuresVideo.dim(0)
-            let tLen = featuresVideo.dim(1)
-            let zeros = MLXArray.zeros([batch, tLen, padDim], dtype: featuresVideo.dtype)
+            let zeros = MLXArray.zeros([featuresVideo.dim(0), featuresVideo.dim(1), padDim], dtype: featuresVideo.dtype)
             fused = concatenated([zeros, featuresVideo], axis: -1)
-        } else {
-            fused = featuresVideo
         }
-        let projected = postExtractProj(layerNorm(fused))
-        return encoder(projected)
+        return encoder(postExtractProj(layerNorm(fused)))
     }
 }

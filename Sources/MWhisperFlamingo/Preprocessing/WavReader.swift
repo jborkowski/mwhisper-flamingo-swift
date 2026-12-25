@@ -21,13 +21,12 @@ public enum WavReader {
     /// Reads a WAV (or AVAudioFile-supported) audio file as 16 kHz mono Float32 samples in [-1, 1].
     public static func loadMono16k(url: URL) throws -> [Float] {
         // Fast path for standard RIFF/WAV files to avoid framework overhead.
-        if url.pathExtension.lowercased() == "wav", let data = try? Data(contentsOf: url) {
-            if let (samples, sampleRate) = try? parseRIFFWav(data: data) {
-                if sampleRate == targetSampleRate {
-                    return samples
-                }
-                return try resample(samples: samples, from: Double(sampleRate), to: Double(targetSampleRate))
-            }
+        if url.pathExtension.lowercased() == "wav",
+           let data = try? Data(contentsOf: url),
+           let (samples, sampleRate) = try? parseRIFFWav(data: data) {
+            return sampleRate == targetSampleRate
+                ? samples
+                : try resample(samples: samples, from: Double(sampleRate), to: Double(targetSampleRate))
         }
         return try loadViaAVAudioFile(url: url, targetRate: Double(targetSampleRate))
     }
@@ -40,18 +39,8 @@ public enum WavReader {
         func ascii(_ offset: Int, _ count: Int) -> String {
             String(decoding: data[(data.startIndex + offset)..<(data.startIndex + offset + count)], as: UTF8.self)
         }
-        func u16(_ offset: Int) -> UInt16 {
-            data.withUnsafeBytes { raw in
-                let p = raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
-                return UInt16(p[0]) | (UInt16(p[1]) << 8)
-            }
-        }
-        func u32(_ offset: Int) -> UInt32 {
-            data.withUnsafeBytes { raw in
-                let p = raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
-                return UInt32(p[0]) | (UInt32(p[1]) << 8) | (UInt32(p[2]) << 16) | (UInt32(p[3]) << 24)
-            }
-        }
+        func u16(_ offset: Int) -> UInt16 { ZipArchive.readUInt16LE(data, offset: offset) }
+        func u32(_ offset: Int) -> UInt32 { ZipArchive.readUInt32LE(data, offset: offset) }
 
         guard ascii(0, 4) == "RIFF" && ascii(8, 4) == "WAVE" else {
             throw WavReaderError.invalidFormat("Missing RIFF/WAVE header")
@@ -97,59 +86,37 @@ public enum WavReader {
         var mono = [Float](repeating: 0, count: frameCount)
         let invChannels = 1.0 / Float(numChannels)
 
-        data.withUnsafeBytes { raw in
+        try data.withUnsafeBytes { raw in
             let base = raw.baseAddress!.advanced(by: range.lowerBound)
+            let sample: (Int) -> Float
             switch (audioFormat, bitsPerSample) {
             case (1, 16):
                 let p = base.assumingMemoryBound(to: Int16.self)
-                let scale: Float = 1.0 / 32768.0
-                for f in 0..<frameCount {
-                    var sum: Float = 0
-                    for c in 0..<numChannels {
-                        sum += Float(Int16(littleEndian: p[f * numChannels + c])) * scale
-                    }
-                    mono[f] = sum * invChannels
-                }
+                sample = { Float(Int16(littleEndian: p[$0])) * (1.0 / 32768.0) }
             case (1, 24):
                 let p = base.assumingMemoryBound(to: UInt8.self)
-                let scale: Float = 1.0 / 8_388_608.0
-                for f in 0..<frameCount {
-                    var sum: Float = 0
-                    for c in 0..<numChannels {
-                        let off = (f * numChannels + c) * 3
-                        var v = Int32(p[off]) | (Int32(p[off + 1]) << 8) | (Int32(p[off + 2]) << 16)
-                        if (v & 0x0080_0000) != 0 { v |= Int32(bitPattern: 0xFF00_0000) }
-                        sum += Float(v) * scale
-                    }
-                    mono[f] = sum * invChannels
+                sample = {
+                    let off = $0 * 3
+                    var v = Int32(p[off]) | (Int32(p[off + 1]) << 8) | (Int32(p[off + 2]) << 16)
+                    if (v & 0x0080_0000) != 0 { v |= Int32(bitPattern: 0xFF00_0000) }
+                    return Float(v) * (1.0 / 8_388_608.0)
                 }
             case (1, 32):
                 let p = base.assumingMemoryBound(to: Int32.self)
-                let scale: Float = 1.0 / 2_147_483_648.0
-                for f in 0..<frameCount {
-                    var sum: Float = 0
-                    for c in 0..<numChannels {
-                        sum += Float(Int32(littleEndian: p[f * numChannels + c])) * scale
-                    }
-                    mono[f] = sum * invChannels
-                }
+                sample = { Float(Int32(littleEndian: p[$0])) * (1.0 / 2_147_483_648.0) }
             case (3, 32):
                 let p = base.assumingMemoryBound(to: UInt32.self)
-                for f in 0..<frameCount {
-                    var sum: Float = 0
-                    for c in 0..<numChannels {
-                        sum += Float(bitPattern: UInt32(littleEndian: p[f * numChannels + c]))
-                    }
-                    mono[f] = sum * invChannels
-                }
+                sample = { Float(bitPattern: UInt32(littleEndian: p[$0])) }
             default:
-                break
+                throw WavReaderError.invalidFormat("Unsupported WAV encoding format=\(audioFormat) bits=\(bitsPerSample)")
             }
-        }
-
-        if !((audioFormat == 1 && (bitsPerSample == 16 || bitsPerSample == 24 || bitsPerSample == 32))
-             || (audioFormat == 3 && bitsPerSample == 32)) {
-            throw WavReaderError.invalidFormat("Unsupported WAV encoding format=\(audioFormat) bits=\(bitsPerSample)")
+            for f in 0..<frameCount {
+                var sum: Float = 0
+                for c in 0..<numChannels {
+                    sum += sample(f * numChannels + c)
+                }
+                mono[f] = sum * invChannels
+            }
         }
 
         return (mono, sampleRate)

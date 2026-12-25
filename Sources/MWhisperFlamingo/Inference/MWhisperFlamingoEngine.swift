@@ -39,24 +39,10 @@ public struct TensorStats: Sendable {
     public let maxVal: Float
 
     public static func compute(name: String, array: MLXArray) -> TensorStats {
-        let f = array.asType(.float32)
-        let values = f.asArray(Float.self)
-        var finite = true
-        var sum = 0.0
-        var sumSq = 0.0
-        var minV: Float = .greatestFiniteMagnitude
-        var maxV: Float = -.greatestFiniteMagnitude
-        for v in values {
-            if !v.isFinite {
-                finite = false
-                continue
-            }
-            let d = Double(v)
-            sum += d
-            sumSq += d * d
-            if v < minV { minV = v }
-            if v > maxV { maxV = v }
-        }
+        let values = array.asType(.float32).asArray(Float.self)
+        let finiteValues = values.filter(\.isFinite)
+        let sum = finiteValues.reduce(0.0) { $0 + Double($1) }
+        let sumSq = finiteValues.reduce(0.0) { $0 + Double($1) * Double($1) }
         let n = Double(max(values.count, 1))
         let mean = sum / n
         let variance = max(0.0, sumSq / n - mean * mean)
@@ -64,11 +50,11 @@ public struct TensorStats: Sendable {
             name: name,
             shape: array.shape,
             dtype: String(describing: array.dtype),
-            allFinite: finite,
+            allFinite: finiteValues.count == values.count,
             mean: Float(mean),
             std: Float(variance.squareRoot()),
-            minVal: minV,
-            maxVal: maxV
+            minVal: finiteValues.min() ?? .greatestFiniteMagnitude,
+            maxVal: finiteValues.max() ?? -.greatestFiniteMagnitude
         )
     }
 }
@@ -122,11 +108,11 @@ public final class MWhisperFlamingoEngine {
         normalizedVideoFrames88x88: [[Float]]?,
         options: DecodeOptions = DecodeOptions()
     ) throws -> DecodeResult {
-        let targetFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audioSamples16k.count)
-        let videoTensor: MLXArray? = (options.mode == .avsr && normalizedVideoFrames88x88 != nil)
-            ? VideoPreprocessor.makeVideoTensor(fromNormalizedFrames88x88: normalizedVideoFrames88x88!, targetFrameCount: targetFrames)
-            : nil
-        return try runDecode(audioSamples16k: audioSamples16k, videoTensor: videoTensor, options: options)
+        try runDecode(audioSamples16k: audioSamples16k, options: options) { targetFrames in
+            normalizedVideoFrames88x88.flatMap {
+                VideoPreprocessor.makeVideoTensor(fromNormalizedFrames88x88: $0, targetFrameCount: targetFrames)
+            }
+        }
     }
 
     public func decode(
@@ -135,11 +121,12 @@ public final class MWhisperFlamingoEngine {
         frameCount: Int,
         options: DecodeOptions = DecodeOptions()
     ) throws -> DecodeResult {
-        let targetFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audioSamples16k.count)
-        let videoTensor: MLXArray? = (options.mode == .avsr && flatNormalizedVideo88x88 != nil)
-            ? VideoPreprocessor.makeVideoTensor(fromFlatNormalized88x88: flatNormalizedVideo88x88!, frameCount: frameCount, targetFrameCount: targetFrames)
-            : nil
-        return try runDecode(audioSamples16k: audioSamples16k, videoTensor: videoTensor, options: options)
+        try runDecode(audioSamples16k: audioSamples16k, options: options) { targetFrames in
+            flatNormalizedVideo88x88.flatMap {
+                VideoPreprocessor.makeVideoTensor(
+                    fromFlatNormalized88x88: $0, frameCount: frameCount, targetFrameCount: targetFrames)
+            }
+        }
     }
 
     public func decode(
@@ -147,11 +134,11 @@ public final class MWhisperFlamingoEngine {
         grayscaleVideoFrames96x96: [[UInt8]]?,
         options: DecodeOptions = DecodeOptions()
     ) throws -> DecodeResult {
-        let targetFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audioSamples16k.count)
-        let videoTensor: MLXArray? = (options.mode == .avsr && grayscaleVideoFrames96x96 != nil)
-            ? VideoPreprocessor.makeVideoTensor(fromGrayscale96x96Frames: grayscaleVideoFrames96x96!, targetFrameCount: targetFrames)
-            : nil
-        return try runDecode(audioSamples16k: audioSamples16k, videoTensor: videoTensor, options: options)
+        try runDecode(audioSamples16k: audioSamples16k, options: options) { targetFrames in
+            grayscaleVideoFrames96x96.flatMap {
+                VideoPreprocessor.makeVideoTensor(fromGrayscale96x96Frames: $0, targetFrameCount: targetFrames)
+            }
+        }
     }
 
     public func decode(
@@ -166,36 +153,27 @@ public final class MWhisperFlamingoEngine {
             let noise = try WavReader.loadMono16k(url: noiseURL)
             audio = AudioNoiseMixer.mix(signal: audio, noise: noise, snrDb: snrDb)
         }
-        let targetFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audio.count)
-        let videoTensor: MLXArray?
-        if options.mode == .avsr, let videoURL {
-            videoTensor = try VideoPreprocessor.loadVideoMP4(url: videoURL, targetFrameCount: targetFrames)
-        } else {
-            videoTensor = nil
+        return try runDecode(audioSamples16k: audio, options: options) { targetFrames in
+            try videoURL.flatMap { try VideoPreprocessor.loadVideoMP4(url: $0, targetFrameCount: targetFrames) }
         }
-        return try runDecode(audioSamples16k: audio, videoTensor: videoTensor, options: options)
     }
 
     private func runDecode(
         audioSamples16k: [Float],
-        videoTensor: MLXArray?,
-        options: DecodeOptions
+        options: DecodeOptions,
+        makeVideoTensor: (_ targetFrames: Int) throws -> MLXArray?
     ) throws -> DecodeResult {
+        let videoTensor = options.mode == .avsr
+            ? try makeVideoTensor(VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audioSamples16k.count))
+            : nil
+
         let tStart = CFAbsoluteTimeGetCurrent()
         let mel = AudioPreprocessor.shared.logMelSpectrogram(audio: audioSamples16k)
-        let audioFrames = mel.dim(2)
         let audioDuration = Double(audioSamples16k.count) / Double(AudioPreprocessor.sampleRate)
 
-        let effectiveMode: DecodeMode = (options.mode == .avsr && videoTensor != nil) ? .avsr : .asr
-        let videoFrames = videoTensor?.dim(1) ?? 0
-
         let xa = model.encodeAudio(mel)
-        let xv: MLXArray? = (effectiveMode == .avsr) ? videoTensor.map { model.encodeVideo($0) } : nil
-        if let xv {
-            eval(xa, xv)
-        } else {
-            eval(xa)
-        }
+        let xv = videoTensor.map { model.encodeVideo($0) }
+        eval([xa, xv].compactMap { $0 })
         let tEncode = CFAbsoluteTimeGetCurrent()
 
         let prompt = try tokenizer.sotPrompt(
@@ -203,14 +181,14 @@ public final class MWhisperFlamingoEngine {
             task: "transcribe",
             withoutTimestamps: options.withoutTimestamps
         )
+        let promptInput = MLXArray(prompt.map { Int32($0) }, [1, prompt.count])
         let suppressed = tokenizer.suppressTokens(withoutTimestamps: options.withoutTimestamps)
         let blankSuppressed = Array(Set(tokenizer.encode(" ") + [tokenizer.eot]))
 
         let maxSteps = min(options.maxNewTokens, model.config.nTextCtx - prompt.count)
         var cache = model.decoder.emptyCache()
         var generated: [Int] = []
-        var nextInput = MLXArray(prompt.map { Int32($0) }, [1, prompt.count])
-
+        var nextInput = promptInput
         var firstStepLogits: MLXArray?
 
         for step in 0..<max(0, maxSteps) {
@@ -232,15 +210,7 @@ public final class MWhisperFlamingoEngine {
                 }
             }
 
-            var bestIdx = 0
-            var bestVal: Float = -.greatestFiniteMagnitude
-            for i in 0..<scores.count {
-                if scores[i] > bestVal {
-                    bestVal = scores[i]
-                    bestIdx = i
-                }
-            }
-
+            let bestIdx = scores.indices.max { scores[$0] < scores[$1] } ?? 0
             if bestIdx == tokenizer.eot {
                 break
             }
@@ -250,69 +220,61 @@ public final class MWhisperFlamingoEngine {
 
         let tDecode = CFAbsoluteTimeGetCurrent()
 
-        var diagnostics: VisualPathDiagnostics?
-        if options.verifyVisualPath, let step0Logits = firstStepLogits {
-            let xaStats = TensorStats.compute(name: "audio_features(xa)", array: xa)
-            let videoStats = videoTensor.map { TensorStats.compute(name: "video_input(88x88)", array: $0) }
-            let xvStats = xv.map { TensorStats.compute(name: "visual_features(xv)", array: $0) }
-            let logitStats = TensorStats.compute(name: "decoder_logits_step0", array: step0Logits)
-
-            var maxDiff: Float?
-            var meanDiff: Float?
-            if let videoTensor {
-                let zeroVideo = MLXArray.zeros(like: videoTensor)
-                let zeroXv = model.encodeVideo(zeroVideo)
-                var zeroCache = model.decoder.emptyCache()
-                let promptArr = MLXArray(prompt.map { Int32($0) }, [1, prompt.count])
-                let zeroLogits = model.decode(tokens: promptArr, xa: xa, xv: zeroXv, cache: &zeroCache)[0, prompt.count - 1, 0...]
-                eval(zeroXv, zeroLogits)
-
-                let realVals = step0Logits.asArray(Float.self)
-                let zeroVals = zeroLogits.asArray(Float.self)
-                var mDiff: Float = 0
-                var sumDiff = 0.0
-                for i in 0..<min(realVals.count, zeroVals.count) {
-                    let d = abs(realVals[i] - zeroVals[i])
-                    if d > mDiff { mDiff = d }
-                    sumDiff += Double(d)
-                }
-                maxDiff = mDiff
-                meanDiff = Float(sumDiff / Double(max(realVals.count, 1)))
-            }
-
-            diagnostics = VisualPathDiagnostics(
-                audioFeatures: xaStats,
-                videoInput: videoStats,
-                visualFeatures: xvStats,
-                firstStepLogits: logitStats,
-                logitMaxAbsDiffVsZeroVideo: maxDiff,
-                logitMeanAbsDiffVsZeroVideo: meanDiff
-            )
+        let diagnostics = firstStepLogits.map {
+            visualPathDiagnostics(
+                xa: xa, xv: xv, videoTensor: videoTensor, promptInput: promptInput, step0Logits: $0)
         }
 
-        let encodeTime = tEncode - tStart
-        let decodeTime = tDecode - tEncode
         let totalTime = tDecode - tStart
-        let rtf = audioDuration > 0 ? totalTime / audioDuration : 0
-
-        let text = tokenizer.decode(generated).trimmingCharacters(in: .whitespacesAndNewlines)
         return DecodeResult(
-            text: text,
+            text: tokenizer.decode(generated).trimmingCharacters(in: .whitespacesAndNewlines),
             promptTokens: prompt,
             generatedTokens: generated,
             language: options.language,
             requestedMode: options.mode,
-            effectiveMode: effectiveMode,
+            effectiveMode: videoTensor == nil ? .asr : .avsr,
             audioDurationSec: audioDuration,
-            audioFrames: audioFrames,
-            videoFrames: videoFrames,
-            encodeTimeSec: encodeTime,
-            decodeTimeSec: decodeTime,
+            audioFrames: mel.dim(2),
+            videoFrames: videoTensor?.dim(1) ?? 0,
+            encodeTimeSec: tEncode - tStart,
+            decodeTimeSec: tDecode - tEncode,
             totalTimeSec: totalTime,
-            rtf: rtf,
+            rtf: audioDuration > 0 ? totalTime / audioDuration : 0,
             peakMemoryBytes: MLX.Memory.peakMemory,
             gateTanhValues: model.gateTanhValues(),
             diagnostics: diagnostics
+        )
+    }
+
+    private func visualPathDiagnostics(
+        xa: MLXArray,
+        xv: MLXArray?,
+        videoTensor: MLXArray?,
+        promptInput: MLXArray,
+        step0Logits: MLXArray
+    ) -> VisualPathDiagnostics {
+        var maxDiff: Float?
+        var meanDiff: Float?
+        if let videoTensor {
+            let zeroXv = model.encodeVideo(MLXArray.zeros(like: videoTensor))
+            var zeroCache = model.decoder.emptyCache()
+            let zeroLogits = model.decode(tokens: promptInput, xa: xa, xv: zeroXv, cache: &zeroCache)[
+                0, promptInput.dim(1) - 1, 0...]
+            eval(zeroXv, zeroLogits)
+
+            let realVals = step0Logits.asArray(Float.self)
+            let diffs = zip(realVals, zeroLogits.asArray(Float.self)).map { abs($0 - $1) }
+            maxDiff = diffs.max() ?? 0
+            meanDiff = Float(diffs.reduce(0.0) { $0 + Double($1) } / Double(max(realVals.count, 1)))
+        }
+
+        return VisualPathDiagnostics(
+            audioFeatures: TensorStats.compute(name: "audio_features(xa)", array: xa),
+            videoInput: videoTensor.map { TensorStats.compute(name: "video_input(88x88)", array: $0) },
+            visualFeatures: xv.map { TensorStats.compute(name: "visual_features(xv)", array: $0) },
+            firstStepLogits: TensorStats.compute(name: "decoder_logits_step0", array: step0Logits),
+            logitMaxAbsDiffVsZeroVideo: maxDiff,
+            logitMeanAbsDiffVsZeroVideo: meanDiff
         )
     }
 }

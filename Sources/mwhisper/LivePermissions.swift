@@ -26,9 +26,7 @@ private final class PermissionsHelperDelegate: NSObject, NSApplicationDelegate {
             return
         }
         AVCaptureDevice.requestAccess(for: mediaType) { _ in
-            DispatchQueue.main.async {
-                completion()
-            }
+            DispatchQueue.main.async(execute: completion)
         }
     }
 
@@ -69,10 +67,8 @@ enum LivePermissions {
     }
 
     static func privacySettingsURL(for mediaType: AVMediaType) -> URL {
-        if mediaType == .audio {
-            return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!
-        }
-        return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")!
+        let pane = mediaType == .audio ? "Privacy_Microphone" : "Privacy_Camera"
+        return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!
     }
 
     @discardableResult
@@ -83,24 +79,24 @@ enum LivePermissions {
     static func runPermissionsHelper(flags: Set<String>) {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
-        let delegate = PermissionsHelperDelegate(flags: flags)
-        activeDelegate = delegate
-        app.delegate = delegate
-        withExtendedLifetime(delegate) {
-            app.run()
-        }
+        activeDelegate = PermissionsHelperDelegate(flags: flags)
+        app.delegate = activeDelegate
+        app.run()
     }
 
-    static func presentPermissionDeniedAlert(mediaType: AVMediaType, detail: String) {
-        let isAudio = mediaType == .audio
+    private static func activateAsRegularApp() {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         app.activate(ignoringOtherApps: true)
+    }
 
+    static func presentPermissionDeniedAlert(mediaType: AVMediaType, detail: String) {
+        activateAsRegularApp()
+
+        let paneName = mediaType == .audio ? "Microphone" : "Camera"
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = isAudio ? "Microphone Access Denied" : "Camera Access Denied"
-        let paneName = isAudio ? "Microphone" : "Camera"
+        alert.messageText = "\(paneName) Access Denied"
         alert.informativeText = """
         \(detail)
 
@@ -115,9 +111,7 @@ enum LivePermissions {
     }
 
     static func presentErrorAlert(title: String, detail: String) {
-        let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
-        app.activate(ignoringOtherApps: true)
+        activateAsRegularApp()
 
         let alert = NSAlert()
         alert.alertStyle = .critical

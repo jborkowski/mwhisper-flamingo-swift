@@ -34,6 +34,23 @@ public struct LiveSessionConfig: Sendable {
         self.modelsDir = modelsDir
         self.includePreviewImage = includePreviewImage
     }
+
+    fileprivate func replacing(
+        weightsURL: URL? = nil,
+        language: String? = nil,
+        mode: DecodeMode? = nil,
+        modelsDir: URL?? = nil
+    ) -> LiveSessionConfig {
+        LiveSessionConfig(
+            weightsURL: weightsURL ?? self.weightsURL,
+            language: language ?? self.language,
+            mode: mode ?? self.mode,
+            cameraQuery: cameraQuery,
+            d435PipePath: d435PipePath,
+            modelsDir: modelsDir ?? self.modelsDir,
+            includePreviewImage: includePreviewImage
+        )
+    }
 }
 
 /// Coordinates live camera/mic capture with a persistently loaded `MWhisperFlamingoEngine`,
@@ -50,19 +67,8 @@ public final class LiveSessionController {
     private var persistentD435Source: LiveD435Capture?
     public var cameraCapture: LiveCameraCapture? { videoSource as? LiveCameraCapture }
 
-    public var selectedCameraID: String? {
-        stateLock.lock()
-        let id = videoSource?.selectedCameraID
-        stateLock.unlock()
-        return id
-    }
-
-    public var selectedCameraName: String? {
-        stateLock.lock()
-        let name = videoSource?.selectedCameraName
-        stateLock.unlock()
-        return name
-    }
+    public var selectedCameraID: String? { locked { videoSource?.selectedCameraID } }
+    public var selectedCameraName: String? { locked { videoSource?.selectedCameraName } }
 
     private let stateLock = NSLock()
     private let decodeQueue = DispatchQueue(label: "mwhisper.live.decode", qos: .userInitiated)
@@ -80,51 +86,39 @@ public final class LiveSessionController {
     public var onUtteranceResult: ((_ result: DecodeResult, _ audioRmsDb: Float) -> Void)?
     public var onStatusMessage: ((String) -> Void)?
 
-    public var state: LiveSessionState {
-        stateLock.lock()
-        let current = _state
-        stateLock.unlock()
-        return current
-    }
+    public var state: LiveSessionState { locked { _state } }
 
     public init(engine: MWhisperFlamingoEngine, config: LiveSessionConfig) throws {
         self.engine = engine
         self.config = config
         self.audioCapture = LiveAudioCapture()
         if config.mode == .avsr || config.includePreviewImage {
+            let makeCamera = {
+                try LiveCameraCapture(
+                    cameraQuery: config.cameraQuery,
+                    includePreviewImage: config.includePreviewImage
+                )
+            }
             if let pipePath = config.d435PipePath?.trimmingCharacters(in: .whitespacesAndNewlines), !pipePath.isEmpty {
                 let d435 = try LiveD435Capture(fifoPath: pipePath, includePreviewImage: config.includePreviewImage)
                 self.persistentD435Source = d435
                 self.videoSource = d435
             } else {
-                let trimmedQuery = config.cameraQuery?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let loweredQuery = trimmedQuery?.lowercased() ?? ""
-                let wantsD435 = loweredQuery.contains("d435") || loweredQuery.contains("realsense")
-                let tryD435 = (trimmedQuery == nil || trimmedQuery!.isEmpty) || wantsD435
-
-                if tryD435 {
+                let query = config.cameraQuery?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                let wantsD435 = query.contains("d435") || query.contains("realsense")
+                if query.isEmpty || wantsD435 {
                     do {
                         self.videoSource = try LiveD435Capture(includePreviewImage: config.includePreviewImage)
                     } catch {
-                        if wantsD435 {
-                            throw error
-                        }
+                        if wantsD435 { throw error }
                         fputs("D435i unavailable (\(error)); falling back to system camera.\n", stderr)
                         fflush(stderr)
-                        self.videoSource = try LiveCameraCapture(
-                            cameraQuery: config.cameraQuery,
-                            includePreviewImage: config.includePreviewImage
-                        )
+                        self.videoSource = try makeCamera()
                     }
                 } else {
-                    self.videoSource = try LiveCameraCapture(
-                        cameraQuery: config.cameraQuery,
-                        includePreviewImage: config.includePreviewImage
-                    )
+                    self.videoSource = try makeCamera()
                 }
             }
-        } else {
-            self.videoSource = nil
         }
 
         self.audioCapture.onLevel = { [weak self] level in
@@ -133,9 +127,7 @@ public final class LiveSessionController {
         self.audioCapture.onAudioStats = { [weak self] level, rmsDb in
             self?.onAudioStats?(level, rmsDb)
         }
-        self.videoSource?.onFrame = { [weak self] frame in
-            self?.onVideoFrame?(frame)
-        }
+        self.videoSource?.onFrame = forwardFrame
     }
 
     public func startCapture() throws {
@@ -150,10 +142,7 @@ public final class LiveSessionController {
 
     public func stopCapture() {
         stopStreamingTimer()
-        stateLock.lock()
-        let current = videoSource
-        let parked = persistentD435Source
-        stateLock.unlock()
+        let (current, parked) = locked { (videoSource, persistentD435Source) }
         current?.stop()
         if let parked, parked !== current {
             parked.stop()
@@ -162,10 +151,7 @@ public final class LiveSessionController {
     }
 
     public func listVideoDevices() -> [VideoInputDevice] {
-        stateLock.lock()
-        let parkedD435 = persistentD435Source
-        let currentSource = videoSource
-        stateLock.unlock()
+        let (parkedD435, currentSource) = locked { (persistentD435Source, videoSource) }
 
         var devices: [VideoInputDevice] = []
         if parkedD435?.isStreamAlive == true
@@ -194,12 +180,7 @@ public final class LiveSessionController {
         stateLock.lock()
         guard _state == .idle else {
             stateLock.unlock()
-            let err = NSError(
-                domain: "MWhisperFlamingo.Live",
-                code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Stop recording before switching cameras."]
-            )
-            completion(.failure(err))
+            completion(.failure(Self.liveError(code: 2, "Stop recording before switching cameras.")))
             return
         }
         if videoSource?.selectedCameraID == device.id {
@@ -230,46 +211,34 @@ public final class LiveSessionController {
                 switch device.kind {
                 case .d435i:
                     if let d435 = parkedD435, d435.isStreamAlive {
-                        d435.onFrame = { [weak self] frame in
-                            self?.onVideoFrame?(frame)
-                        }
+                        d435.onFrame = self.forwardFrame
                         d435.setPaused(false)
                         newSource = d435
                     } else {
                         let d435 = try LiveD435Capture(includePreviewImage: includePreview)
-                        d435.onFrame = { [weak self] frame in
-                            self?.onVideoFrame?(frame)
-                        }
+                        d435.onFrame = self.forwardFrame
                         try d435.start()
                         newSource = d435
                     }
                 case .avCamera(let uniqueID):
                     let cam = try LiveCameraCapture(cameraQuery: uniqueID, includePreviewImage: includePreview)
-                    cam.onFrame = { [weak self] frame in
-                        self?.onVideoFrame?(frame)
-                    }
+                    cam.onFrame = self.forwardFrame
                     try cam.start()
                     newSource = cam
                 }
-                self.stateLock.lock()
-                self.videoSource = newSource
-                self.stateLock.unlock()
+                self.locked { self.videoSource = newSource }
                 self.setState(.idle)
                 completion(.success(newSource.selectedCameraName))
             } catch {
                 if let prev = previousSource {
-                    prev.onFrame = { [weak self] frame in
-                        self?.onVideoFrame?(frame)
-                    }
+                    prev.onFrame = self.forwardFrame
                     if let parkedD435, prev === parkedD435, parkedD435.isStreamAlive {
                         parkedD435.setPaused(false)
                     } else {
                         try? prev.start()
                     }
                 }
-                self.stateLock.lock()
-                self.videoSource = previousSource
-                self.stateLock.unlock()
+                self.locked { self.videoSource = previousSource }
                 self.setState(.idle)
                 completion(.failure(error))
             }
@@ -279,48 +248,15 @@ public final class LiveSessionController {
     public func setLanguage(_ language: String) {
         let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return }
-        stateLock.lock()
-        let c = config
-        config = LiveSessionConfig(
-            weightsURL: c.weightsURL,
-            language: trimmed,
-            mode: c.mode,
-            cameraQuery: c.cameraQuery,
-            d435PipePath: c.d435PipePath,
-            modelsDir: c.modelsDir,
-            includePreviewImage: c.includePreviewImage
-        )
-        stateLock.unlock()
+        locked { config = config.replacing(language: trimmed) }
     }
 
     public func setMode(_ mode: DecodeMode) {
-        stateLock.lock()
-        let c = config
-        config = LiveSessionConfig(
-            weightsURL: c.weightsURL,
-            language: c.language,
-            mode: mode,
-            cameraQuery: c.cameraQuery,
-            d435PipePath: c.d435PipePath,
-            modelsDir: c.modelsDir,
-            includePreviewImage: c.includePreviewImage
-        )
-        stateLock.unlock()
+        locked { config = config.replacing(mode: mode) }
     }
 
     public func setModelsDir(_ dir: URL?) {
-        stateLock.lock()
-        let c = config
-        config = LiveSessionConfig(
-            weightsURL: c.weightsURL,
-            language: c.language,
-            mode: c.mode,
-            cameraQuery: c.cameraQuery,
-            d435PipePath: c.d435PipePath,
-            modelsDir: dir?.standardizedFileURL,
-            includePreviewImage: c.includePreviewImage
-        )
-        stateLock.unlock()
+        locked { config = config.replacing(modelsDir: .some(dir?.standardizedFileURL)) }
     }
 
     public func switchModel(
@@ -330,12 +266,7 @@ public final class LiveSessionController {
         stateLock.lock()
         guard _state == .idle else {
             stateLock.unlock()
-            let err = NSError(
-                domain: "MWhisperFlamingo.Live",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Stop recording before switching models."]
-            )
-            completion(.failure(err))
+            completion(.failure(Self.liveError(code: 1, "Stop recording before switching models.")))
             return
         }
         let label = weightsURL.deletingPathExtension().lastPathComponent
@@ -350,19 +281,10 @@ public final class LiveSessionController {
                 let t0 = CFAbsoluteTimeGetCurrent()
                 let newEngine = try MWhisperFlamingoEngine(weightsURL: weightsURL)
                 let loadSec = CFAbsoluteTimeGetCurrent() - t0
-                self.stateLock.lock()
-                self.engine = newEngine
-                let c = self.config
-                self.config = LiveSessionConfig(
-                    weightsURL: weightsURL,
-                    language: c.language,
-                    mode: c.mode,
-                    cameraQuery: c.cameraQuery,
-                    d435PipePath: c.d435PipePath,
-                    modelsDir: c.modelsDir,
-                    includePreviewImage: c.includePreviewImage
-                )
-                self.stateLock.unlock()
+                self.locked {
+                    self.engine = newEngine
+                    self.config = self.config.replacing(weightsURL: weightsURL)
+                }
                 MLX.Memory.clearCache()
                 self.setState(.idle)
                 completion(.success((newEngine, loadSec)))
@@ -377,8 +299,7 @@ public final class LiveSessionController {
     @discardableResult
     public func toggleRecording() -> Bool {
         stateLock.lock()
-        let current = _state
-        switch current {
+        switch _state {
         case .idle:
             let started = Date()
             _state = .recording(startedAt: started)
@@ -421,10 +342,8 @@ public final class LiveSessionController {
             decodeQueue.async { [weak self] in
                 guard let self else { return }
                 do {
-                    let result = try activeEngine.decode(
-                        audioSamples16k: audioSamples,
-                        normalizedVideoFrames88x88: mode == .avsr ? videoFrames : nil,
-                        options: DecodeOptions(language: language, mode: mode)
+                    let result = try Self.decode(
+                        activeEngine, audio: audioSamples, video: videoFrames, language: language, mode: mode
                     )
                     self.setState(.idle)
                     self.onUtteranceResult?(result, rmsDb)
@@ -459,10 +378,17 @@ public final class LiveSessionController {
     }
 
     private func stopStreamingTimer() {
-        stateLock.lock()
-        cancelStreamingTimerLocked()
-        recordingGeneration += 1
-        stateLock.unlock()
+        locked {
+            cancelStreamingTimerLocked()
+            recordingGeneration += 1
+        }
+    }
+
+    private func isRecording(generation: Int) -> Bool {
+        locked {
+            if case .recording = _state { return recordingGeneration == generation }
+            return false
+        }
     }
 
     private func attemptStreamingDecode(generation: Int) {
@@ -487,32 +413,27 @@ public final class LiveSessionController {
 
         decodeQueue.async { [weak self] in
             guard let self else { return }
-            defer {
-                self.stateLock.lock()
-                self.partialInFlight = false
-                self.stateLock.unlock()
-            }
-            do {
-                let result = try activeEngine.decode(
-                    audioSamples16k: audioSnapshot,
-                    normalizedVideoFrames88x88: mode == .avsr ? videoSnapshot : nil,
-                    options: DecodeOptions(language: language, mode: mode)
-                )
-                self.stateLock.lock()
-                let stillActive: Bool
-                if case .recording = self._state, self.recordingGeneration == generation {
-                    stillActive = true
-                } else {
-                    stillActive = false
-                }
-                self.stateLock.unlock()
-                if stillActive {
-                    self.onPartialResult?(result)
-                }
-            } catch {
-                // Keep recording; final decode will report any fatal error.
-            }
+            defer { self.locked { self.partialInFlight = false } }
+            // A failed partial is dropped; the final decode reports any fatal error.
+            guard let result = try? Self.decode(
+                activeEngine, audio: audioSnapshot, video: videoSnapshot, language: language, mode: mode
+            ), self.isRecording(generation: generation) else { return }
+            self.onPartialResult?(result)
         }
+    }
+
+    private static func decode(
+        _ engine: MWhisperFlamingoEngine,
+        audio: [Float],
+        video: [[Float]],
+        language: String,
+        mode: DecodeMode
+    ) throws -> DecodeResult {
+        try engine.decode(
+            audioSamples16k: audio,
+            normalizedVideoFrames88x88: mode == .avsr ? video : nil,
+            options: DecodeOptions(language: language, mode: mode)
+        )
     }
 
     private static func measureAudioLevels(_ samples: [Float]) -> (peak: Float, rmsDb: Float) {
@@ -520,20 +441,34 @@ public final class LiveSessionController {
         var peak: Float = 0
         var sumSq = 0.0
         for s in samples {
-            let a = abs(s)
-            if a > peak { peak = a }
-            let d = Double(s)
-            sumSq += d * d
+            peak = max(peak, abs(s))
+            sumSq += Double(s) * Double(s)
         }
         let rms = Float((sumSq / Double(samples.count)).squareRoot())
         let rmsDb: Float = rms > 1e-6 ? 20.0 * log10f(rms) : -96.0
         return (peak, rmsDb)
     }
 
-    private func setState(_ newState: LiveSessionState) {
+    private static func liveError(code: Int, _ message: String) -> NSError {
+        NSError(
+            domain: "MWhisperFlamingo.Live",
+            code: code,
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
+    }
+
+    private var forwardFrame: (LiveVideoFrame) -> Void {
+        { [weak self] frame in self?.onVideoFrame?(frame) }
+    }
+
+    private func locked<T>(_ body: () -> T) -> T {
         stateLock.lock()
-        _state = newState
-        stateLock.unlock()
+        defer { stateLock.unlock() }
+        return body()
+    }
+
+    private func setState(_ newState: LiveSessionState) {
+        locked { _state = newState }
         onStateChange?(newState)
     }
 }

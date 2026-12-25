@@ -52,14 +52,10 @@ public enum WeightLoader {
         var shapes: [String: [Int]] = [:]
         for (key, value) in root {
             if key == "__metadata__" {
-                if let metaDict = value as? [String: Any] {
-                    for (mk, mv) in metaDict {
-                        metadata[mk] = String(describing: mv)
-                    }
+                for (mk, mv) in value as? [String: Any] ?? [:] {
+                    metadata[mk] = String(describing: mv)
                 }
-                continue
-            }
-            if let entry = value as? [String: Any], let shape = entry["shape"] as? [Int] {
+            } else if let entry = value as? [String: Any], let shape = entry["shape"] as? [Int] {
                 shapes[key] = shape
             }
         }
@@ -76,11 +72,10 @@ public enum WeightLoader {
         if let config {
             resolvedConfig = config
         } else {
-            let header: (shapes: [String: [Int]], metadata: [String: String]) = (try? readSafetensorsHeader(url: weightsURL)) ?? ([:], [:])
-            let shapes = rawLoaded.mapValues { $0.shape }
+            let metadata = (try? readSafetensorsHeader(url: weightsURL))?.metadata ?? [:]
             resolvedConfig = try WhisperFlamingoConfig.infer(
-                fromTensorShapes: shapes,
-                metadata: header.metadata,
+                fromTensorShapes: rawLoaded.mapValues { $0.shape },
+                metadata: metadata,
                 isPyTorchLayout: false
             )
         }
@@ -111,7 +106,6 @@ public enum WeightLoader {
         }
 
         var normalized: [String: MLXArray] = [:]
-        normalized.reserveCapacity(rawLoaded.count)
         var dtypeCounts: [String: Int] = [:]
         var totalParams = 0
 
@@ -131,39 +125,28 @@ public enum WeightLoader {
             }
             normalized[key] = array
             totalParams += array.size
-            let dt = String(describing: array.dtype)
-            dtypeCounts[dt, default: 0] += 1
+            dtypeCounts[String(describing: array.dtype), default: 0] += 1
         }
 
         // Rebuild ModuleParameters mirroring the model's exact dictionary vs array structure
         // so numeric-keyed modules (ff.0, mlp.0, frontend3D.0, downsample.0, pos_conv.0) match cleanly.
         func rebuildItem(template: NestedItem<String, MLXArray>, prefix: String) -> NestedItem<String, MLXArray> {
+            func path(_ name: String) -> String { prefix.isEmpty ? name : "\(prefix).\(name)" }
             switch template {
             case .value:
                 return .value(normalized[prefix]!)
             case .array(let items):
-                return .array(items.enumerated().map { idx, child in
-                    let path = prefix.isEmpty ? "\(idx)" : "\(prefix).\(idx)"
-                    return rebuildItem(template: child, prefix: path)
-                })
+                return .array(items.enumerated().map { rebuildItem(template: $1, prefix: path("\($0)")) })
             case .dictionary(let dict):
-                var out: [String: NestedItem<String, MLXArray>] = [:]
-                out.reserveCapacity(dict.count)
-                for (k, child) in dict {
-                    let path = prefix.isEmpty ? k : "\(prefix).\(k)"
-                    out[k] = rebuildItem(template: child, prefix: path)
-                }
-                return .dictionary(out)
+                return .dictionary(Dictionary(uniqueKeysWithValues: dict.map { ($0, rebuildItem(template: $1, prefix: path($0))) }))
             case .none:
                 return .none
             }
         }
 
-        let rootParams = model.parameters()
-        var structuredDict: [String: NestedItem<String, MLXArray>] = [:]
-        for (k, item) in rootParams {
-            structuredDict[k] = rebuildItem(template: item, prefix: k)
-        }
+        let structuredDict = Dictionary(uniqueKeysWithValues: model.parameters().map {
+            ($0.key, rebuildItem(template: $0.value, prefix: $0.key))
+        })
         try model.update(parameters: ModuleParameters(values: structuredDict), verify: [.noUnusedKeys, .allModelKeysSet, .shapeMismatch])
         eval(model)
 

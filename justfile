@@ -1,3 +1,5 @@
+set dotenv-load := true
+
 # Build Release binary, stage bundles/frameworks, and package signed MWhisperLive.app
 build:
     #!/usr/bin/env bash
@@ -13,23 +15,22 @@ build:
     products=".build/xcode/Build/Products/Release"
     out="build/Release"
     app="$out/MWhisperLive.app"
+    bundles=(mlx-swift_Cmlx.bundle mwhisper-flamingo-swift_MWhisperFlamingo.bundle)
     mkdir -p "$out/Frameworks"
-    rm -rf "$out/mwhisper" "$out/mlx-swift_Cmlx.bundle" "$out/mwhisper-flamingo-swift_MWhisperFlamingo.bundle"
-    rm -rf "$out/Frameworks"/*
+    rm -rf "$out/mwhisper" "$out/Frameworks"/* "$app"
+    for b in "${bundles[@]}"; do rm -rf "$out/$b"; done
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
     cp "$products/mwhisper" "$out/mwhisper"
     install_name_tool -add_rpath "@executable_path/Frameworks" "$out/mwhisper"
     codesign --force --sign - "$out/mwhisper"
-    cp -R "$products/mlx-swift_Cmlx.bundle" "$out/mlx-swift_Cmlx.bundle"
-    cp -R "$products/mwhisper-flamingo-swift_MWhisperFlamingo.bundle" "$out/mwhisper-flamingo-swift_MWhisperFlamingo.bundle"
-
-    rm -rf "$app"
-    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
     cp "$products/mwhisper" "$app/Contents/MacOS/mwhisper"
     install_name_tool -add_rpath "@executable_path/../Frameworks" "$app/Contents/MacOS/mwhisper"
-    cp -R "$products/mlx-swift_Cmlx.bundle" "$app/Contents/Resources/mlx-swift_Cmlx.bundle"
-    cp -R "$products/mwhisper-flamingo-swift_MWhisperFlamingo.bundle" "$app/Contents/Resources/mwhisper-flamingo-swift_MWhisperFlamingo.bundle"
+    for b in "${bundles[@]}"; do
+      cp -R "$products/$b" "$out/$b"
+      cp -R "$products/$b" "$app/Contents/Resources/$b"
+    done
 
-    # Stage all SwiftPM binary xcframework slices (MediaPipeTasks*, LibUSB, librealsense2, opencv2, OpenCVImgProc).
+    # Stage the dynamic SwiftPM binary xcframework slices the binary links (MediaPipeTasks*).
     stage_frameworks() {
       local dst="$1"
       local fw_name
@@ -38,8 +39,11 @@ build:
         for fw in "$fw_dir"/*.framework; do
           [[ -d "$fw" ]] || continue
           fw_name="$(basename "$fw")"
+          otool -L "$products/mwhisper" | grep -q "@rpath/$fw_name/" || continue
           rm -rf "$dst/$fw_name"
           cp -R "$fw" "$dst/$fw_name"
+          chmod -R u+w "$dst/$fw_name"
+          codesign --force --sign - "$dst/$fw_name"
         done
       done
       chmod -R u+w "$dst"
@@ -48,27 +52,15 @@ build:
     stage_frameworks "$app/Contents/Frameworks"
 
     mkdir -p models
-    expand_tilde() {
-      local p="$1"
-      if [[ "$p" == "~" ]]; then
-        printf '%s\n' "$HOME"
-      elif [[ "$p" == "~/"* ]]; then
-        printf '%s\n' "$HOME/${p#~/}"
-      else
-        printf '%s\n' "$p"
-      fi
-    }
-    face_task=""
+    expand_tilde() { if [[ "$1" == "~" ]]; then printf '%s\n' "$HOME"; else printf '%s\n' "${1/#\~\//$HOME/}"; fi; }
+    candidates=("models/face_landmarker.task" "$HOME/mwhisper-models/face_landmarker.task")
     if [[ -n "${MWHISPER_MODELS_DIR:-}" ]]; then
-      env_dir="$(expand_tilde "${MWHISPER_MODELS_DIR%%:*}")"
-      [[ -f "$env_dir/face_landmarker.task" ]] && face_task="$env_dir/face_landmarker.task"
+      candidates=("$(expand_tilde "${MWHISPER_MODELS_DIR%%:*}")/face_landmarker.task" "${candidates[@]}")
     fi
-    if [[ -z "$face_task" && -f "models/face_landmarker.task" ]]; then
-      face_task="models/face_landmarker.task"
-    fi
-    if [[ -z "$face_task" && -f "$HOME/mwhisper-models/face_landmarker.task" ]]; then
-      face_task="$HOME/mwhisper-models/face_landmarker.task"
-    fi
+    face_task=""
+    for c in "${candidates[@]}"; do
+      if [[ -f "$c" ]]; then face_task="$c"; break; fi
+    done
     if [[ -z "$face_task" ]]; then
       tmp_task="$(mktemp models/face_landmarker.task.tmp.XXXXXX)"
       if curl -fsSL "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" -o "$tmp_task"; then
@@ -79,7 +71,7 @@ build:
         echo "Warning: could not download models/face_landmarker.task" >&2
       fi
     fi
-    if [[ -n "$face_task" && -f "$face_task" ]]; then
+    if [[ -n "$face_task" ]]; then
       cp "$face_task" "$app/Contents/Resources/face_landmarker.task"
     fi
 
@@ -113,7 +105,7 @@ build:
     </dict>
     </plist>
     PLIST
-    codesign --force --deep --sign - --identifier com.mwhisper.live "$app"
+    codesign --force --sign - --identifier com.mwhisper.live "$app"
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
 
 # Convert PyTorch checkpoint to FP16 safetensors
@@ -127,16 +119,7 @@ download model="list" dir="" *args:
     if [[ ! -x ./build/Release/mwhisper ]]; then
       just build
     fi
-    expand_tilde() {
-      local p="$1"
-      if [[ "$p" == "~" ]]; then
-        printf '%s\n' "$HOME"
-      elif [[ "$p" == "~/"* ]]; then
-        printf '%s\n' "$HOME/${p#~/}"
-      else
-        printf '%s\n' "$p"
-      fi
-    }
+    expand_tilde() { if [[ "$1" == "~" ]]; then printf '%s\n' "$HOME"; else printf '%s\n' "${1/#\~\//$HOME/}"; fi; }
     dir_args=()
     if [[ -n "{{dir}}" ]]; then
       dir_args=(--dir "$(expand_tilde "{{dir}}")")
@@ -153,18 +136,8 @@ convert-all dir="":
     if [[ ! -x ./build/Release/mwhisper ]]; then
       just build
     fi
-    expand_tilde() {
-      local p="$1"
-      if [[ "$p" == "~" ]]; then
-        printf '%s\n' "$HOME"
-      elif [[ "$p" == "~/"* ]]; then
-        printf '%s\n' "$HOME/${p#~/}"
-      else
-        printf '%s\n' "$p"
-      fi
-    }
+    expand_tilde() { if [[ "$1" == "~" ]]; then printf '%s\n' "$HOME"; else printf '%s\n' "${1/#\~\//$HOME/}"; fi; }
     shopt -s nullglob
-    target_dir=""
     if [[ -n "{{dir}}" ]]; then
       target_dir="$(expand_tilde "{{dir}}")"
     elif [[ -n "${MWHISPER_MODELS_DIR:-}" ]]; then
@@ -214,27 +187,17 @@ convert-all dir="":
 run audio="models/demo/muavic_en_aoGJP02CtPA_00002.wav" video="models/demo/muavic_en_aoGJP02CtPA_00002.mp4" lang="en" weights="models/mwhisper-flamingo-small-fp16.safetensors":
     #!/usr/bin/env bash
     set -euo pipefail
-    expand_tilde() {
-      local p="$1"
-      if [[ "$p" == "~" ]]; then
-        printf '%s\n' "$HOME"
-      elif [[ "$p" == "~/"* ]]; then
-        printf '%s\n' "$HOME/${p#~/}"
-      else
-        printf '%s\n' "$p"
-      fi
-    }
+    expand_tilde() { if [[ "$1" == "~" ]]; then printf '%s\n' "$HOME"; else printf '%s\n' "${1/#\~\//$HOME/}"; fi; }
     w="$(expand_tilde "{{weights}}")"
-    if [[ "$w" == "models/mwhisper-flamingo-small-fp16.safetensors" && ! -f "$w" ]]; then
+    default_name="mwhisper-flamingo-small-fp16.safetensors"
+    if [[ "$w" == "models/$default_name" && ! -f "$w" ]]; then
+      dirs=("$HOME/mwhisper-models")
       if [[ -n "${MWHISPER_MODELS_DIR:-}" ]]; then
-        env_dir="$(expand_tilde "${MWHISPER_MODELS_DIR%%:*}")"
-        if [[ -f "$env_dir/mwhisper-flamingo-small-fp16.safetensors" ]]; then
-          w="$env_dir/mwhisper-flamingo-small-fp16.safetensors"
-        fi
+        dirs=("$(expand_tilde "${MWHISPER_MODELS_DIR%%:*}")" "${dirs[@]}")
       fi
-      if [[ ! -f "$w" && -f "$HOME/mwhisper-models/mwhisper-flamingo-small-fp16.safetensors" ]]; then
-        w="$HOME/mwhisper-models/mwhisper-flamingo-small-fp16.safetensors"
-      fi
+      for d in "${dirs[@]}"; do
+        if [[ -f "$d/$default_name" ]]; then w="$d/$default_name"; break; fi
+      done
     fi
     ./build/Release/mwhisper decode --weights "$w" --audio "{{audio}}" --video "{{video}}" --lang "{{lang}}" --mode avsr
 
@@ -252,9 +215,7 @@ register:
     trap 'rm -f "$tmp_out" "$tmp_err"' EXIT
     open -n -W --stdout "$tmp_out" --stderr "$tmp_err" "$app" --args permissions --open-settings
     cat "$tmp_out"
-    if [[ -s "$tmp_err" ]]; then
-      cat "$tmp_err" >&2
-    fi
+    cat "$tmp_err" >&2
 
 # Open System Settings > Privacy & Security > Camera
 open-settings:
@@ -268,14 +229,12 @@ live lang="en" mode="avsr" weights="" *args:
       echo "Run 'just live' without sudo — macOS blocks Microphone access for root. 'just live' elevates only the D435i USB capture helper." >&2
       exit 1
     fi
-    expand_tilde() {
-      local p="$1"
-      if [[ "$p" == "~" ]]; then
-        printf '%s\n' "$HOME"
-      elif [[ "$p" == "~/"* ]]; then
-        printf '%s\n' "$HOME/${p#~/}"
-      else
-        printf '%s\n' "$p"
+    expand_tilde() { if [[ "$1" == "~" ]]; then printf '%s\n' "$HOME"; else printf '%s\n' "${1/#\~\//$HOME/}"; fi; }
+    has_realsense() { ioreg -p IOUSB -l -w 0 2>/dev/null | grep -qi "RealSense"; }
+    authenticate_sudo_for_realsense() {
+      if ! sudo -n true 2>/dev/null && [[ -t 0 ]]; then
+        echo "Intel RealSense D435i detected — authenticating sudo for USB capture helper (MWhisper Live runs as $(whoami))..."
+        sudo -v || true
       fi
     }
     extra=({{args}})
@@ -326,13 +285,8 @@ live lang="en" mode="avsr" weights="" *args:
     fi
 
     if [[ "$headless" -eq 1 ]]; then
-      if [[ "{{mode}}" == "avsr" && "$skip_d435" -eq 0 ]]; then
-        if ioreg -p IOUSB -l -w 0 2>/dev/null | grep -qi "RealSense"; then
-          if ! sudo -n true 2>/dev/null && [[ -t 0 ]]; then
-            echo "Intel RealSense D435i detected — authenticating sudo for USB capture helper (MWhisper Live runs as $(whoami))..."
-            sudo -v || true
-          fi
-        fi
+      if [[ "{{mode}}" == "avsr" && "$skip_d435" -eq 0 ]] && has_realsense; then
+        authenticate_sudo_for_realsense
       fi
       exec ./build/Release/mwhisper live "${model_args[@]+"${model_args[@]}"}" --lang "{{lang}}" --mode "{{mode}}" "${extra[@]+"${extra[@]}"}"
     fi
@@ -357,37 +311,28 @@ live lang="en" mode="avsr" weights="" *args:
     trap cleanup EXIT INT TERM
 
     d435_args=()
-    if [[ "$skip_d435" -eq 0 ]]; then
-      if ioreg -p IOUSB -l -w 0 2>/dev/null | grep -qi "RealSense"; then
-        if ! sudo -n true 2>/dev/null && [[ -t 0 ]]; then
-          echo "Intel RealSense D435i detected — authenticating sudo for USB capture helper (MWhisper Live runs as $(whoami))..."
-          sudo -v || true
-        fi
-        if sudo -n true 2>/dev/null; then
-          fifo="$tmp_dir/d435.fifo"
-          ready="$tmp_dir/d435.ready"
-          d435_err="$tmp_dir/d435.err"
-          mkfifo "$fifo"
-          sudo -n "$app/Contents/MacOS/mwhisper" d435-stream --preview --out "$fifo" --ready "$ready" </dev/null 2>"$d435_err" &
-          d435_pid=$!
-          for _ in $(seq 1 150); do
-            if [[ -f "$ready" ]]; then
-              break
-            fi
-            if ! kill -0 "$d435_pid" 2>/dev/null; then
-              break
-            fi
-            sleep 0.1
-          done
-          if [[ -f "$ready" ]]; then
-            d435_args=(--d435-pipe "$fifo")
-          else
-            echo "D435i helper failed to start: $(tr '\n' ' ' < "$d435_err" 2>/dev/null); falling back to system camera." >&2
-            d435_pid=""
-          fi
+    if [[ "$skip_d435" -eq 0 ]] && has_realsense; then
+      authenticate_sudo_for_realsense
+      if sudo -n true 2>/dev/null; then
+        fifo="$tmp_dir/d435.fifo"
+        ready="$tmp_dir/d435.ready"
+        d435_err="$tmp_dir/d435.err"
+        mkfifo "$fifo"
+        sudo -n "$app/Contents/MacOS/mwhisper" d435-stream --preview --out "$fifo" --ready "$ready" </dev/null 2>"$d435_err" &
+        d435_pid=$!
+        for _ in $(seq 1 150); do
+          [[ -f "$ready" ]] && break
+          kill -0 "$d435_pid" 2>/dev/null || break
+          sleep 0.1
+        done
+        if [[ -f "$ready" ]]; then
+          d435_args=(--d435-pipe "$fifo")
         else
-          echo "D435i USB capture needs sudo credentials — falling back to system camera." >&2
+          echo "D435i helper failed to start: $(tr '\n' ' ' < "$d435_err" 2>/dev/null); falling back to system camera." >&2
+          d435_pid=""
         fi
+      else
+        echo "D435i USB capture needs sudo credentials — falling back to system camera." >&2
       fi
     fi
 

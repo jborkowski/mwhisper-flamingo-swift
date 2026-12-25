@@ -140,22 +140,8 @@ final class ConverterTests: XCTestCase {
             (.largeV2, "large-v2"),
             (
                 WhisperFlamingoConfig(
-                    nMels: 80,
-                    nAudioCtx: 1500,
-                    nAudioState: 768,
-                    nAudioHead: 12,
-                    nAudioLayer: 12,
-                    nVocab: 51865,
-                    nTextCtx: 448,
-                    nTextState: 768,
-                    nTextHead: 12,
-                    nTextLayer: 12,
-                    nVideoState: 768,
-                    nVideoHead: 12,
-                    nVideoLayer: 12,
-                    videoFeatureDim: 768,
-                    videoLayerNormDim: 768,
-                    layerNormFirst: false
+                    nVideoState: 768, nVideoHead: 12, nVideoLayer: 12,
+                    videoLayerNormDim: 768, layerNormFirst: false
                 ),
                 "video-only-base-postln"
             ),

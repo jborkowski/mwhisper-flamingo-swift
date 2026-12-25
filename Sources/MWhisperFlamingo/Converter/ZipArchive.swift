@@ -43,20 +43,11 @@ public final class ZipArchive {
             throw ZipError.invalidArchive("File smaller than EOCD record")
         }
 
-        // Locate End of Central Directory (0x06054b50) searching backwards up to 65557 bytes.
-        let maxSearch = min(fileSize, 65_557)
-        let searchStart = Int(fileSize - maxSearch)
-        var eocdOffset: Int?
-        var i = Int(fileSize) - 22
-        while i >= searchStart {
-            if Self.readUInt32LE(mapped, offset: i) == 0x06054b50 {
-                let commentLen = Int(Self.readUInt16LE(mapped, offset: i + 20))
-                if i + 22 + commentLen == Int(fileSize) {
-                    eocdOffset = i
-                    break
-                }
-            }
-            i -= 1
+        // End of Central Directory (0x06054b50) lies within the last 65557 bytes.
+        let searchStart = Int(fileSize - min(fileSize, 65_557))
+        let eocdOffset = stride(from: Int(fileSize) - 22, through: searchStart, by: -1).first { i in
+            Self.readUInt32LE(mapped, offset: i) == 0x06054b50
+                && i + 22 + Int(Self.readUInt16LE(mapped, offset: i + 20)) == Int(fileSize)
         }
         guard let eocd = eocdOffset else {
             throw ZipError.invalidArchive("EOCD signature not found")
@@ -66,10 +57,8 @@ public final class ZipArchive {
         var cdSize = UInt64(Self.readUInt32LE(mapped, offset: eocd + 12))
         var cdOffset = UInt64(Self.readUInt32LE(mapped, offset: eocd + 16))
 
-        // Check for ZIP64 EOCD Locator immediately before EOCD.
         if eocd >= 20 && Self.readUInt32LE(mapped, offset: eocd - 20) == 0x07064b50 {
-            let zip64EocdOffset = Self.readUInt64LE(mapped, offset: eocd - 12)
-            let z = Int(zip64EocdOffset)
+            let z = Int(Self.readUInt64LE(mapped, offset: eocd - 12))
             guard z >= 0 && z + 56 <= mapped.count else {
                 throw ZipError.invalidArchive("ZIP64 EOCD offset out of bounds")
             }
@@ -117,31 +106,28 @@ public final class ZipArchive {
             let nameSlice = mapped[(mapped.startIndex + nameStart)..<(mapped.startIndex + nameEnd)]
             let name = String(decoding: nameSlice, as: UTF8.self)
 
-            // Parse ZIP64 extended information extra field (header ID 0x0001).
+            // ZIP64 extended information extra field (header ID 0x0001).
             if compSize == 0xFFFFFFFF || uncompSize == 0xFFFFFFFF || localOffset == 0xFFFFFFFF {
                 var ex = nameEnd
                 while ex + 4 <= extraEnd {
                     let fieldId = Self.readUInt16LE(mapped, offset: ex)
                     let fieldSize = Int(Self.readUInt16LE(mapped, offset: ex + 2))
                     let fieldDataStart = ex + 4
-                    guard fieldDataStart + fieldSize <= extraEnd else { break }
+                    let fieldEnd = fieldDataStart + fieldSize
+                    guard fieldEnd <= extraEnd else { break }
                     if fieldId == 0x0001 {
                         var p = fieldDataStart
-                        if uncompSize == 0xFFFFFFFF && p + 8 <= fieldDataStart + fieldSize {
-                            uncompSize = Self.readUInt64LE(mapped, offset: p)
+                        func resolve(_ value: inout UInt64) {
+                            guard value == 0xFFFFFFFF && p + 8 <= fieldEnd else { return }
+                            value = Self.readUInt64LE(mapped, offset: p)
                             p += 8
                         }
-                        if compSize == 0xFFFFFFFF && p + 8 <= fieldDataStart + fieldSize {
-                            compSize = Self.readUInt64LE(mapped, offset: p)
-                            p += 8
-                        }
-                        if localOffset == 0xFFFFFFFF && p + 8 <= fieldDataStart + fieldSize {
-                            localOffset = Self.readUInt64LE(mapped, offset: p)
-                            p += 8
-                        }
+                        resolve(&uncompSize)
+                        resolve(&compSize)
+                        resolve(&localOffset)
                         break
                     }
-                    ex = fieldDataStart + fieldSize
+                    ex = fieldEnd
                 }
             }
 
@@ -164,16 +150,7 @@ public final class ZipArchive {
     /// Returns a zero-copy byte range inside `self.data` for STORE entries, or nil if compressed.
     public func storedByteRange(for entry: ZipEntry) throws -> Range<Int>? {
         guard entry.compressionMethod == 0 else { return nil }
-        let lfh = Int(entry.localHeaderOffset)
-        guard lfh + 30 <= data.count else {
-            throw ZipError.invalidArchive("Local header out of bounds for \(entry.name)")
-        }
-        guard Self.readUInt32LE(data, offset: lfh) == 0x04034b50 else {
-            throw ZipError.invalidArchive("Invalid local header signature for \(entry.name)")
-        }
-        let nameLen = Int(Self.readUInt16LE(data, offset: lfh + 26))
-        let extraLen = Int(Self.readUInt16LE(data, offset: lfh + 28))
-        let payloadStart = lfh + 30 + nameLen + extraLen
+        let payloadStart = try payloadOffset(for: entry)
         let payloadEnd = payloadStart + Int(entry.uncompressedSize)
         guard payloadEnd <= data.count else {
             throw ZipError.invalidArchive("Payload exceeds file bounds for \(entry.name)")
@@ -181,35 +158,7 @@ public final class ZipArchive {
         return (baseOffset + payloadStart)..<(baseOffset + payloadEnd)
     }
 
-    /// Accesses the uncompressed payload of an entry without copying when stored uncompressed.
-    public func withEntryBytes<R>(named name: String, _ body: (UnsafeRawBufferPointer) throws -> R) throws -> R {
-        guard let entry = entries[name] else {
-            throw ZipError.entryNotFound(name)
-        }
-        return try withEntryBytes(entry, body)
-    }
-
-    public func withEntryBytes<R>(_ entry: ZipEntry, _ body: (UnsafeRawBufferPointer) throws -> R) throws -> R {
-        if let range = try storedByteRange(for: entry) {
-            return try data.withUnsafeBytes { raw in
-                let offsetStart = range.lowerBound - baseOffset
-                let length = range.count
-                let slice = UnsafeRawBufferPointer(start: raw.baseAddress!.advanced(by: offsetStart), count: length)
-                return try body(slice)
-            }
-        }
-        let decompressed = try readData(entry)
-        return try decompressed.withUnsafeBytes(body)
-    }
-
-    public func readData(named name: String) throws -> Data {
-        guard let entry = entries[name] else {
-            throw ZipError.entryNotFound(name)
-        }
-        return try readData(entry)
-    }
-
-    public func readData(_ entry: ZipEntry) throws -> Data {
+    private func payloadOffset(for entry: ZipEntry) throws -> Int {
         let lfh = Int(entry.localHeaderOffset)
         guard lfh + 30 <= data.count else {
             throw ZipError.invalidArchive("Local header out of bounds for \(entry.name)")
@@ -219,7 +168,35 @@ public final class ZipArchive {
         }
         let nameLen = Int(Self.readUInt16LE(data, offset: lfh + 26))
         let extraLen = Int(Self.readUInt16LE(data, offset: lfh + 28))
-        let payloadStart = lfh + 30 + nameLen + extraLen
+        return lfh + 30 + nameLen + extraLen
+    }
+
+    /// Accesses the uncompressed payload of an entry without copying when stored uncompressed.
+    public func withEntryBytes<R>(named name: String, _ body: (UnsafeRawBufferPointer) throws -> R) throws -> R {
+        try withEntryBytes(try entry(named: name), body)
+    }
+
+    public func withEntryBytes<R>(_ entry: ZipEntry, _ body: (UnsafeRawBufferPointer) throws -> R) throws -> R {
+        if let range = try storedByteRange(for: entry) {
+            return try data.withUnsafeBytes { raw in
+                try body(UnsafeRawBufferPointer(rebasing: raw[(range.lowerBound - baseOffset)..<(range.upperBound - baseOffset)]))
+            }
+        }
+        let decompressed = try readData(entry)
+        return try decompressed.withUnsafeBytes(body)
+    }
+
+    public func readData(named name: String) throws -> Data {
+        try readData(try entry(named: name))
+    }
+
+    private func entry(named name: String) throws -> ZipEntry {
+        guard let entry = entries[name] else { throw ZipError.entryNotFound(name) }
+        return entry
+    }
+
+    public func readData(_ entry: ZipEntry) throws -> Data {
+        let payloadStart = try payloadOffset(for: entry)
         let compEnd = payloadStart + Int(entry.compressedSize)
         guard compEnd <= data.count else {
             throw ZipError.invalidArchive("Compressed payload out of bounds for \(entry.name)")
@@ -231,14 +208,13 @@ public final class ZipArchive {
         case 8:
             let uncompCount = Int(entry.uncompressedSize)
             if uncompCount == 0 { return Data() }
+            let compressedCount = Int(entry.compressedSize)
             var output = Data(count: uncompCount)
             let decodedCount = output.withUnsafeMutableBytes { dstBuf -> Int in
                 data.withUnsafeBytes { srcBuf -> Int in
-                    let srcPtr = srcBuf.baseAddress!.advanced(by: payloadStart).assumingMemoryBound(to: UInt8.self)
-                    let dstPtr = dstBuf.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                    return compression_decode_buffer(
-                        dstPtr, uncompCount,
-                        srcPtr, Int(entry.compressedSize),
+                    compression_decode_buffer(
+                        dstBuf.baseAddress!.assumingMemoryBound(to: UInt8.self), uncompCount,
+                        srcBuf.baseAddress!.advanced(by: payloadStart).assumingMemoryBound(to: UInt8.self), compressedCount,
                         nil,
                         COMPRESSION_ZLIB
                     )
@@ -254,7 +230,7 @@ public final class ZipArchive {
     }
 
     @inline(__always)
-    private static func readUInt16LE(_ data: Data, offset: Int) -> UInt16 {
+    static func readUInt16LE(_ data: Data, offset: Int) -> UInt16 {
         data.withUnsafeBytes { raw in
             let p = raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
             return UInt16(p[0]) | (UInt16(p[1]) << 8)
@@ -262,7 +238,7 @@ public final class ZipArchive {
     }
 
     @inline(__always)
-    private static func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
+    static func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
         data.withUnsafeBytes { raw in
             let p = raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
             return UInt32(p[0])

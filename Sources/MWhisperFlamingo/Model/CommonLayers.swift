@@ -38,13 +38,9 @@ final class EvalBatchNorm: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let xf = x.asType(.float32)
-        let mean = runningMean.asType(.float32)
-        let variance = runningVar.asType(.float32)
-        let w = weight.asType(.float32)
-        let b = bias.asType(.float32)
-        let normalized = (xf - mean) * rsqrt(variance + eps)
-        return (normalized * w + b).asType(x.dtype)
+        let normalized = (x.asType(.float32) - runningMean.asType(.float32))
+            * rsqrt(runningVar.asType(.float32) + eps)
+        return (normalized * weight.asType(.float32) + bias.asType(.float32)).asType(x.dtype)
     }
 }
 
@@ -133,11 +129,7 @@ final class WhisperMultiHeadAttention: Module {
     ) -> MLXArray {
         let kv: KVCacheEntry
         if let xa {
-            if let cached = kvCache {
-                kv = cached
-            } else {
-                kv = KVCacheEntry(keys: key(xa), values: value(xa))
-            }
+            kv = kvCache ?? KVCacheEntry(keys: key(xa), values: value(xa))
         } else if let cached = kvCache {
             kv = KVCacheEntry(
                 keys: concatenated([cached.keys, key(x)], axis: 1),
@@ -147,8 +139,7 @@ final class WhisperMultiHeadAttention: Module {
             kv = KVCacheEntry(keys: key(x), values: value(x))
         }
         kvCache = kv
-        let q = query(x)
-        return out(scaledDotProductAttention(query: q, key: kv.keys, value: kv.values, nHead: nHead, mask: mask))
+        return out(scaledDotProductAttention(query: query(x), key: kv.keys, value: kv.values, nHead: nHead, mask: mask))
     }
 }
 

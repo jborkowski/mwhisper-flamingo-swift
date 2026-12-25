@@ -133,12 +133,7 @@ public struct SafetensorsConverter {
         guard let pklEntry = archive.orderedEntries.first(where: { $0.name.hasSuffix("/data.pkl") || $0.name == "data.pkl" }) else {
             throw ConverterError.missingPickle
         }
-        let dataPrefix: String
-        if let slashRange = pklEntry.name.range(of: "data.pkl") {
-            dataPrefix = String(pklEntry.name[..<slashRange.lowerBound])
-        } else {
-            dataPrefix = ""
-        }
+        let dataPrefix = String(pklEntry.name.dropLast("data.pkl".count))
 
         print("Parsing \(pklEntry.name) (\(pklEntry.uncompressedSize) bytes)...")
         let pklData = try archive.readData(pklEntry)
@@ -159,16 +154,8 @@ public struct SafetensorsConverter {
             }
         }
 
-        let stateDict: PickleDict
-        if let sd = rootDict["state_dict"]?.dictValue {
-            stateDict = sd
-        } else if let sd = rootDict["model"]?.dictValue {
-            stateDict = sd
-        } else {
-            stateDict = rootDict
-        }
+        let stateDict = rootDict["state_dict"]?.dictValue ?? rootDict["model"]?.dictValue ?? rootDict
 
-        // Collect all raw tensor refs with optional `model.` prefix stripped.
         var rawTensors: [String: (sourceName: String, ref: TorchTensorRef)] = [:]
         var skippedKeys: [String] = []
 
@@ -178,16 +165,10 @@ public struct SafetensorsConverter {
                 skippedKeys.append("\(sourceName) (non-tensor)")
                 continue
             }
-            let key: String
-            if options.stripModelPrefix && sourceName.hasPrefix("model.") {
-                key = String(sourceName.dropFirst(6))
-            } else {
-                key = sourceName
-            }
+            let key = options.stripModelPrefix && sourceName.hasPrefix("model.") ? String(sourceName.dropFirst(6)) : sourceName
             rawTensors[key] = (sourceName, ref)
         }
 
-        // Infer architecture config directly from raw PyTorch tensor shapes + checkpoint metadata.
         let rawShapes = rawTensors.mapValues { $0.ref.shape }
         let inferredConfig = try WhisperFlamingoConfig.infer(
             fromTensorShapes: rawShapes,
@@ -199,139 +180,94 @@ public struct SafetensorsConverter {
             metadataSummary[k] = v
         }
 
-        // Identify weight_norm pairs (legacy weight_g/weight_v and parametrized original0/original1).
-        var handledKeys = Set<String>()
         var records: [SafetensorsWriter.TensorRecord] = []
         var manifestEntries: [ManifestTensorEntry] = []
         var totalParams = 0
 
-        let sortedKeys = rawTensors.keys.sorted()
+        func read(_ name: String, _ ref: TorchTensorRef) throws -> [Float] {
+            try WeightTransforms.readAsFloat32(name: name, ref: ref, archive: archive, dataPrefix: dataPrefix)
+        }
 
-        for key in sortedKeys {
-            if handledKeys.contains(key) { continue }
+        func emit(
+            name: String, sourceName: String, source: TorchTensorRef,
+            values: [Float], shape: [Int], dtype: TorchDType, transform: String
+        ) {
+            records.append(.init(
+                name: name, dtype: dtype.rawValue, shape: shape,
+                data: WeightTransforms.float32ToRawBytes(values, dtype: dtype)
+            ))
+            manifestEntries.append(.init(
+                name: name,
+                sourceName: sourceName,
+                sourceShape: source.shape,
+                exportedShape: shape,
+                sourceDType: source.storage.dtype.rawValue,
+                exportedDType: dtype.rawValue,
+                transform: transform
+            ))
+            totalParams += values.count
+        }
+
+        for key in rawTensors.keys.sorted() {
             let (sourceName, ref) = rawTensors[key]!
 
-            // Skip unused pretraining, audio-extractor, and BatchNorm batch counter keys.
             if Self.shouldSkipKey(key) {
                 skippedKeys.append(key)
-                handledKeys.insert(key)
                 continue
             }
 
-            // Fold legacy weight_norm: <prefix>.weight_g + <prefix>.weight_v -> <prefix>.weight
-            if key.hasSuffix(".weight_g") {
-                let prefix = String(key.dropLast(".weight_g".count))
-                let vKey = "\(prefix).weight_v"
-                if let (_, vRef) = rawTensors[vKey] {
-                    let gData = try WeightTransforms.readAsFloat32(name: sourceName, ref: ref, archive: archive, dataPrefix: dataPrefix)
-                    let vData = try WeightTransforms.readAsFloat32(name: vKey, ref: vRef, archive: archive, dataPrefix: dataPrefix)
-                    let folded = try WeightTransforms.foldWeightNormDim2(
-                        name: prefix,
-                        weightG: gData,
-                        shapeG: ref.shape,
-                        weightV: vData,
-                        shapeV: vRef.shape
-                    )
-                    let (transposed, outShape) = WeightTransforms.transposeConv1d(folded, shape: vRef.shape)
-                    let outDType: TorchDType = options.fp16 ? .f16 : .f32
-                    let outKey = "\(prefix).weight"
-                    let outBytes = WeightTransforms.float32ToRawBytes(transposed, dtype: outDType)
-
-                    records.append(.init(name: outKey, dtype: outDType.rawValue, shape: outShape, data: outBytes))
-                    manifestEntries.append(.init(
-                        name: outKey,
-                        sourceName: "\(sourceName) + \(vKey)",
-                        sourceShape: vRef.shape,
-                        exportedShape: outShape,
-                        sourceDType: vRef.storage.dtype.rawValue,
-                        exportedDType: outDType.rawValue,
-                        transform: "weight_norm_dim2_fold+conv1d_transpose"
-                    ))
-                    totalParams += transposed.count
-                    handledKeys.insert(key)
-                    handledKeys.insert(vKey)
-                    continue
-                }
-            }
-
-            // Fold parametrized weight_norm: <prefix>.parametrizations.weight.original0/1 -> <prefix>.weight
-            if key.hasSuffix(".parametrizations.weight.original0") {
-                let prefix = String(key.dropLast(".parametrizations.weight.original0".count))
-                let vKey = "\(prefix).parametrizations.weight.original1"
-                if let (_, vRef) = rawTensors[vKey] {
-                    let gData = try WeightTransforms.readAsFloat32(name: sourceName, ref: ref, archive: archive, dataPrefix: dataPrefix)
-                    let vData = try WeightTransforms.readAsFloat32(name: vKey, ref: vRef, archive: archive, dataPrefix: dataPrefix)
-                    let folded = try WeightTransforms.foldWeightNormDim2(
-                        name: prefix,
-                        weightG: gData,
-                        shapeG: ref.shape,
-                        weightV: vData,
-                        shapeV: vRef.shape
-                    )
-                    let (transposed, outShape) = WeightTransforms.transposeConv1d(folded, shape: vRef.shape)
-                    let outDType: TorchDType = options.fp16 ? .f16 : .f32
-                    let outKey = "\(prefix).weight"
-                    let outBytes = WeightTransforms.float32ToRawBytes(transposed, dtype: outDType)
-
-                    records.append(.init(name: outKey, dtype: outDType.rawValue, shape: outShape, data: outBytes))
-                    manifestEntries.append(.init(
-                        name: outKey,
-                        sourceName: "\(sourceName) + \(vKey)",
-                        sourceShape: vRef.shape,
-                        exportedShape: outShape,
-                        sourceDType: vRef.storage.dtype.rawValue,
-                        exportedDType: outDType.rawValue,
-                        transform: "weight_norm_dim2_fold+conv1d_transpose"
-                    ))
-                    totalParams += transposed.count
-                    handledKeys.insert(key)
-                    handledKeys.insert(vKey)
-                    continue
-                }
-            }
-
-            if key.hasSuffix(".weight_v") || key.hasSuffix(".parametrizations.weight.original1") {
+            let foldPair = Self.weightNormSuffixes.lazy.compactMap { suffix -> (prefix: String, vKey: String)? in
+                guard key.hasSuffix(suffix.g) else { return nil }
+                let prefix = String(key.dropLast(suffix.g.count))
+                return (prefix, prefix + suffix.v)
+            }.first
+            if let (prefix, vKey) = foldPair, let (_, vRef) = rawTensors[vKey] {
+                let folded = try WeightTransforms.foldWeightNormDim2(
+                    name: prefix,
+                    weightG: try read(sourceName, ref),
+                    shapeG: ref.shape,
+                    weightV: try read(vKey, vRef),
+                    shapeV: vRef.shape
+                )
+                let (transposed, outShape) = WeightTransforms.transposeConv1d(folded, shape: vRef.shape)
+                emit(
+                    name: "\(prefix).weight", sourceName: "\(sourceName) + \(vKey)", source: vRef,
+                    values: transposed, shape: outShape, dtype: options.fp16 ? .f16 : .f32,
+                    transform: "weight_norm_dim2_fold+conv1d_transpose"
+                )
                 continue
             }
 
-            let values = try WeightTransforms.readAsFloat32(name: sourceName, ref: ref, archive: archive, dataPrefix: dataPrefix)
-            var outValues = values
-            var outShape = ref.shape
+            if Self.weightNormSuffixes.contains(where: { key.hasSuffix($0.v) }) {
+                continue
+            }
+
+            var values = try read(sourceName, ref)
+            var shape = ref.shape
             var transform = "identity"
 
             if key.hasSuffix(".weight") {
                 switch ref.shape.count {
                 case 5:
-                    (outValues, outShape) = WeightTransforms.transposeConv3d(values, shape: ref.shape)
+                    (values, shape) = WeightTransforms.transposeConv3d(values, shape: ref.shape)
                     transform = "conv3d_transpose"
                 case 4:
-                    (outValues, outShape) = WeightTransforms.transposeConv2d(values, shape: ref.shape)
+                    (values, shape) = WeightTransforms.transposeConv2d(values, shape: ref.shape)
                     transform = "conv2d_transpose"
                 case 3:
-                    (outValues, outShape) = WeightTransforms.transposeConv1d(values, shape: ref.shape)
+                    (values, shape) = WeightTransforms.transposeConv1d(values, shape: ref.shape)
                     transform = "conv1d_transpose"
                 default:
                     break
                 }
             }
 
-            // Keep BatchNorm params/buffers and scalar gates in F32 for numerical stability.
-            let keepF32 = Self.shouldKeepFloat32(key)
-            let outDType: TorchDType = (options.fp16 && !keepF32) ? .f16 : .f32
-            let outBytes = WeightTransforms.float32ToRawBytes(outValues, dtype: outDType)
-
-            records.append(.init(name: key, dtype: outDType.rawValue, shape: outShape, data: outBytes))
-            manifestEntries.append(.init(
-                name: key,
-                sourceName: sourceName,
-                sourceShape: ref.shape,
-                exportedShape: outShape,
-                sourceDType: ref.storage.dtype.rawValue,
-                exportedDType: outDType.rawValue,
+            emit(
+                name: key, sourceName: sourceName, source: ref,
+                values: values, shape: shape,
+                dtype: options.fp16 && !Self.shouldKeepFloat32(key) ? .f16 : .f32,
                 transform: transform
-            ))
-            totalParams += outValues.count
-            handledKeys.insert(key)
+            )
         }
 
         var headerMeta: [String: String] = [
@@ -367,20 +303,24 @@ public struct SafetensorsConverter {
         return manifest
     }
 
+    /// Legacy `weight_g`/`weight_v` and parametrized `original0`/`original1` weight_norm pairs.
+    private static let weightNormSuffixes = [
+        (g: ".weight_g", v: ".weight_v"),
+        (g: ".parametrizations.weight.original0", v: ".parametrizations.weight.original1"),
+    ]
+
     public static func shouldSkipKey(_ key: String) -> Bool {
-        if key.hasSuffix(".num_batches_tracked") { return true }
-        if key.hasPrefix("encoder.video_model.feature_extractor_audio.") { return true }
-        if key.hasPrefix("encoder.video_model.final_proj.") { return true }
-        if key == "encoder.video_model.label_embs_concat" { return true }
-        if key == "encoder.video_model.mask_emb" { return true }
-        return false
+        key.hasSuffix(".num_batches_tracked")
+            || key.hasPrefix("encoder.video_model.feature_extractor_audio.")
+            || key.hasPrefix("encoder.video_model.final_proj.")
+            || key == "encoder.video_model.label_embs_concat"
+            || key == "encoder.video_model.mask_emb"
     }
 
     public static func shouldKeepFloat32(_ key: String) -> Bool {
-        if key.hasSuffix(".running_mean") || key.hasSuffix(".running_var") { return true }
-        if key.contains(".frontend3D.1.") { return true }
-        if key.contains(".bn1.") || key.contains(".bn2.") || key.contains(".downsample.1.") { return true }
-        if key.hasSuffix(".attn_gate") || key.hasSuffix(".ff_gate") || key == "encoder.video_projection_scalar" { return true }
-        return false
+        key.hasSuffix(".running_mean") || key.hasSuffix(".running_var")
+            || key.contains(".frontend3D.1.")
+            || key.contains(".bn1.") || key.contains(".bn2.") || key.contains(".downsample.1.")
+            || key.hasSuffix(".attn_gate") || key.hasSuffix(".ff_gate") || key == "encoder.video_projection_scalar"
     }
 }
