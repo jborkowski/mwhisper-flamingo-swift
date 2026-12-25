@@ -15,10 +15,10 @@ build:
     products=".build/xcode/Build/Products/Release"
     out="build/Release"
     app="$out/MWhisperLive.app"
-    bundles=(mlx-swift_Cmlx.bundle mwhisper-flamingo-swift_MWhisperFlamingo.bundle)
+    shopt -s nullglob
+    bundles=("$products"/*.bundle)
     mkdir -p "$out/Frameworks"
-    rm -rf "$out/mwhisper" "$out/Frameworks"/* "$app"
-    for b in "${bundles[@]}"; do rm -rf "$out/$b"; done
+    rm -rf "$out/mwhisper" "$out/Frameworks"/* "$out"/*.bundle "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
     cp "$products/mwhisper" "$out/mwhisper"
     install_name_tool -add_rpath "@executable_path/Frameworks" "$out/mwhisper"
@@ -26,8 +26,9 @@ build:
     cp "$products/mwhisper" "$app/Contents/MacOS/mwhisper"
     install_name_tool -add_rpath "@executable_path/../Frameworks" "$app/Contents/MacOS/mwhisper"
     for b in "${bundles[@]}"; do
-      cp -R "$products/$b" "$out/$b"
-      cp -R "$products/$b" "$app/Contents/Resources/$b"
+      b_name="$(basename "$b")"
+      cp -R "$b" "$out/$b_name"
+      cp -R "$b" "$app/Contents/Resources/$b_name"
     done
 
     # Stage the dynamic SwiftPM binary xcframework slices the binary links (MediaPipeTasks*).

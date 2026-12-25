@@ -15,7 +15,7 @@ let package = Package(
         .executable(
             name: "mwhisper",
             targets: ["mwhisper"]
-        ),
+        )
     ],
     dependencies: [
         .package(
@@ -26,6 +26,10 @@ let package = Package(
             url: "https://github.com/jborkowski/d435-avsr-spike.git",
             branch: "main"
         ),
+        .package(
+            url: "https://github.com/huggingface/swift-transformers.git",
+            from: "1.4.0"
+        )
     ],
     targets: [
         .target(
@@ -35,7 +39,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("IOSurface"),
                 .linkedFramework("CoreFoundation"),
-                .linkedLibrary("c++"),
+                .linkedLibrary("c++")
             ]
         ),
         .target(
@@ -45,9 +49,11 @@ let package = Package(
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "AvsrMouthPipeline", package: "d435-avsr-spike"),
+                .product(name: "Hub", package: "swift-transformers"),
+                .product(name: "Tokenizers", package: "swift-transformers")
             ],
             resources: [
-                .copy("Resources/multilingual.tiktoken"),
+                .copy("Resources/whisper"),
                 .copy("Resources/usr2-units.txt"),
                 .copy("Resources/usr2-LICENSE.txt")
             ],
@@ -59,7 +65,7 @@ let package = Package(
             name: "mwhisper",
             dependencies: [
                 "MWhisperFlamingo",
-                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLX", package: "mlx-swift")
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5)
@@ -72,12 +78,12 @@ let package = Package(
                 "CD435SignalBus",
                 .product(name: "AvsrMouthPipeline", package: "d435-avsr-spike"),
                 .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift")
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]
-        ),
+        )
     ],
     cxxLanguageStandard: .cxx20
 )

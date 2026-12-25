@@ -181,7 +181,7 @@ final class LivePipelineTests: XCTestCase {
     func testAudioResampler48kStereoAnd44k1MonoTo16kMono() throws {
         let configs: [(sampleRate: Double, channels: AVAudioChannelCount, label: String)] = [
             (48_000, 2, "48kHz stereo"),
-            (44_100, 1, "44.1kHz mono"),
+            (44_100, 1, "44.1kHz mono")
         ]
 
         for cfg in configs {
@@ -344,7 +344,8 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertEqual(d435_spsc_available(ring), 0)
 
         // Transfer unlinked SHM FD over a scoped AF_UNIX socket via SCM_RIGHTS.
-        let sockDir = URL(fileURLWithPath: "/tmp/mw435.test.\(UUID().uuidString.prefix(8))")
+        let sockDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mw435.\(UUID().uuidString.prefix(8))")
         try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: sockDir) }
         let sockPath = sockDir.appendingPathComponent("c.sock").path
@@ -399,6 +400,49 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertTrue(ok)
     }
 
+    private func makeVisionProcessor(detector: FaceLandmarkDetecting) -> D435VisionGraphProcessor {
+        var config = AvsrPipelineConfig()
+        config.targetOutputFps = 25.0
+        config.poseGatePolicy = .annotateOnly
+        return D435VisionGraphProcessor(config: config, detector: detector)
+    }
+
+    private static func processFrame(
+        _ processor: D435VisionGraphProcessor, rgb: [UInt8], z16: [UInt16], intrinsics: CameraIntrinsics,
+        timeMs: UInt64 = 0, baseNs: UInt64 = 1_000_000_000, mounts: UInt32 = D435MountURI.defaultAVSRMask
+    ) throws -> D435VisionGraphOutput? {
+        try processor.process(
+            rgb: rgb, width: intrinsics.width, height: intrinsics.height, rgbStride: intrinsics.width * 3,
+            z16: z16, z16StrideBytes: intrinsics.width * 2, depthScale: 0.001,
+            intrinsics: intrinsics, hostUptimeNs: baseNs + timeMs * 1_000_000,
+            colorTimestampMs: Double(timeMs), depthTimestampMs: Double(timeMs),
+            colorDomain: .hardwareClock, depthDomain: .hardwareClock,
+            emitterEnabled: true, activeMountMask: mounts
+        )
+    }
+
+    private func checkHDFrameOnWorker(
+        _ processor: D435VisionGraphProcessor, gray: UInt8, timeMs: UInt64, baseNs: UInt64
+    ) {
+        let intrinsics = CameraIntrinsics(fx: 900, fy: 900, ppx: 640, ppy: 360, width: 1280, height: 720)
+        let pixels = intrinsics.width * intrinsics.height
+        let rgb = [UInt8](repeating: gray, count: pixels * 3)
+        let z16 = [UInt16](repeating: 450, count: pixels)
+        let done = expectation(description: "Process 1280×720 RGB-D frame")
+        // A synchronous dispatch could run on the caller's larger stack and hide a worker stack overflow.
+        DispatchQueue(label: "mwhisper.test.gcd.512k").async {
+            do {
+                _ = try Self.processFrame(
+                    processor, rgb: rgb, z16: z16, intrinsics: intrinsics, timeMs: timeMs, baseNs: baseNs
+                )
+            } catch {
+                XCTFail("HD frame processing failed with \(error)")
+            }
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 30)
+    }
+
     func testD435VisionGraphNodes1To4SyntheticRgbdAndLazyMounts() throws {
         final class FakeDetector: FaceLandmarkDetecting {
             var nextLandmarks: [LandmarkPoint] = []
@@ -443,40 +487,12 @@ final class LivePipelineTests: XCTestCase {
 
         let detector = FakeDetector()
         detector.nextLandmarks = landmarks
-        var config = AvsrPipelineConfig()
-        config.targetOutputFps = 25.0
-        config.poseGatePolicy = .annotateOnly
-        let processor = D435VisionGraphProcessor(config: config, detector: detector)
+        let processor = makeVisionProcessor(detector: detector)
         let intr = CameraIntrinsics(fx: 320, fy: 320, ppx: 160, ppy: 120, width: w, height: h)
 
-        // Lazy mount pause: mask == 0 emits nil.
-        let pausedOut = try rgb.withUnsafeBufferPointer { rBuf in
-            try z16.withUnsafeBufferPointer { zBuf in
-                try processor.process(
-                    rgb: rBuf.baseAddress!, width: w, height: h, rgbStride: w * 3,
-                    z16: zBuf.baseAddress, z16StrideBytes: w * 2, depthScale: 0.001,
-                    intrinsics: intr, hostUptimeNs: 1_000_000_000,
-                    colorTimestampMs: 0, depthTimestampMs: 0,
-                    colorDomain: .hardwareClock, depthDomain: .hardwareClock,
-                    emitterEnabled: true, activeMountMask: 0
-                )
-            }
-        }
-        XCTAssertNil(pausedOut)
+        XCTAssertNil(try Self.processFrame(processor, rgb: rgb, z16: z16, intrinsics: intr, mounts: 0))
 
-        // Active frame produces landmarks_3d, face_pose_3d, lip_mask, and mouth_roi_88.
-        let out1 = try XCTUnwrap(try rgb.withUnsafeBufferPointer { rBuf in
-            try z16.withUnsafeBufferPointer { zBuf in
-                try processor.process(
-                    rgb: rBuf.baseAddress!, width: w, height: h, rgbStride: w * 3,
-                    z16: zBuf.baseAddress, z16StrideBytes: w * 2, depthScale: 0.001,
-                    intrinsics: intr, hostUptimeNs: 1_000_000_000,
-                    colorTimestampMs: 0, depthTimestampMs: 0,
-                    colorDomain: .hardwareClock, depthDomain: .hardwareClock,
-                    emitterEnabled: true, activeMountMask: D435MountURI.defaultAVSRMask
-                )
-            }
-        })
+        let out1 = try XCTUnwrap(Self.processFrame(processor, rgb: rgb, z16: z16, intrinsics: intr))
         XCTAssertTrue(out1.hasRoi)
         XCTAssertTrue(out1.hasEmittedMouthRoi88)
         XCTAssertNotNil(out1.emittedTensor88x88)
@@ -489,50 +505,12 @@ final class LivePipelineTests: XCTestCase {
 
         // Brief tracking loss holds previous 3D quad instead of dropping to blank neutral gray.
         detector.nextLandmarks = []
-        let heldOut = try XCTUnwrap(try rgb.withUnsafeBufferPointer { rBuf in
-            try z16.withUnsafeBufferPointer { zBuf in
-                try processor.process(
-                    rgb: rBuf.baseAddress!, width: w, height: h, rgbStride: w * 3,
-                    z16: zBuf.baseAddress, z16StrideBytes: w * 2, depthScale: 0.001,
-                    intrinsics: intr, hostUptimeNs: 1_050_000_000,
-                    colorTimestampMs: 50, depthTimestampMs: 50,
-                    colorDomain: .hardwareClock, depthDomain: .hardwareClock,
-                    emitterEnabled: true, activeMountMask: D435MountURI.defaultAVSRMask
-                )
-            }
-        })
+        let heldOut = try XCTUnwrap(Self.processFrame(processor, rgb: rgb, z16: z16, intrinsics: intr, timeMs: 50))
         XCTAssertTrue(heldOut.hasRoi)
         XCTAssertTrue(heldOut.heldFromPreviousQuad)
         XCTAssertTrue(heldOut.hasEmittedMouthRoi88)
 
-        // Regression check: full 1280x720 RGB-D frame on a 544 KB GCD worker queue must not stack-overflow.
-        let hdW = 1280, hdH = 720
-        let hdRgb = [UInt8](repeating: 120, count: hdW * hdH * 3)
-        let hdZ16 = [UInt16](repeating: 450, count: hdW * hdH)
-        let hdIntr = CameraIntrinsics(fx: 900, fy: 900, ppx: 640, ppy: 360, width: hdW, height: hdH)
-        let sem = DispatchSemaphore(value: 0)
-        var hdError: Error?
-        DispatchQueue(label: "mwhisper.test.gcd.512k").async {
-            do {
-                _ = try hdRgb.withUnsafeBufferPointer { rBuf in
-                    try hdZ16.withUnsafeBufferPointer { zBuf in
-                        try processor.process(
-                            rgb: rBuf.baseAddress!, width: hdW, height: hdH, rgbStride: hdW * 3,
-                            z16: zBuf.baseAddress, z16StrideBytes: hdW * 2, depthScale: 0.001,
-                            intrinsics: hdIntr, hostUptimeNs: 1_100_000_000,
-                            colorTimestampMs: 100, depthTimestampMs: 100,
-                            colorDomain: .hardwareClock, depthDomain: .hardwareClock,
-                            emitterEnabled: true, activeMountMask: D435MountURI.defaultAVSRMask
-                        )
-                    }
-                }
-            } catch {
-                hdError = error
-            }
-            sem.signal()
-        }
-        sem.wait()
-        XCTAssertNil(hdError)
+        checkHDFrameOnWorker(processor, gray: 120, timeMs: 100, baseNs: 1_000_000_000)
     }
 
     func testNeuralEngineBlendshapesKeepMediaPipeOrder() throws {
@@ -558,39 +536,8 @@ final class LivePipelineTests: XCTestCase {
         let detector = try AcceleratedFaceLandmarkDetector(modelPath: modelURL.path)
         XCTAssertEqual(detector.activeDelegate, .npu)
 
-        var config = AvsrPipelineConfig()
-        config.targetOutputFps = 25.0
-        config.poseGatePolicy = .annotateOnly
-        let processor = D435VisionGraphProcessor(config: config, detector: detector)
-
-        let w = 1280, h = 720
-        let rgb = [UInt8](repeating: 110, count: w * h * 3)
-        let z16 = [UInt16](repeating: 450, count: w * h)
-        let intr = CameraIntrinsics(fx: 900, fy: 900, ppx: 640, ppy: 360, width: w, height: h)
-
-        let sem = DispatchSemaphore(value: 0)
-        var runError: Error?
-        DispatchQueue(label: "mwhisper.test.ane.512k").async {
-            do {
-                _ = try rgb.withUnsafeBufferPointer { rBuf in
-                    try z16.withUnsafeBufferPointer { zBuf in
-                        try processor.process(
-                            rgb: rBuf.baseAddress!, width: w, height: h, rgbStride: w * 3,
-                            z16: zBuf.baseAddress, z16StrideBytes: w * 2, depthScale: 0.001,
-                            intrinsics: intr, hostUptimeNs: 2_000_000_000,
-                            colorTimestampMs: 0, depthTimestampMs: 0,
-                            colorDomain: .hardwareClock, depthDomain: .hardwareClock,
-                            emitterEnabled: true, activeMountMask: D435MountURI.defaultAVSRMask
-                        )
-                    }
-                }
-            } catch {
-                runError = error
-            }
-            sem.signal()
-        }
-        sem.wait()
-        XCTAssertNil(runError)
+        let processor = makeVisionProcessor(detector: detector)
+        checkHDFrameOnWorker(processor, gray: 110, timeMs: 0, baseNs: 2_000_000_000)
         let timings = try XCTUnwrap(processor.trackerTimings)
         XCTAssertGreaterThan(try XCTUnwrap(timings.takeMeanMilliseconds()), 0)
         XCTAssertNil(timings.takeMeanMilliseconds())
@@ -755,7 +702,7 @@ final class LivePipelineTests: XCTestCase {
                 c2Metrics: WERCalculator.compute(reference: "one two three four", hypothesis: "one two three x"),
                 c3Metrics: WERCalculator.compute(reference: "one two three four", hypothesis: "one two x x"),
                 logitMaxAbsDiffVsZeroVideo: 0.6, c2CompressionRatio: 1.1, c2NoSpeechProb: 0.02, avSync: sync
-            ),
+            )
         ]
 
         let report = WERBenchmarkRunner.summarize(clips: clips, beamSize: 5)
@@ -953,6 +900,22 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: partURL.path))
     }
 
+    func testANEAudioEncoderCanRetryAfterFailure() {
+        let encoder = ANEAudioEncoder(bucketSizes: [1]) { _, mel, _, _, _, _ in
+            guard mel[0] != 0 else { throw CancellationError() }
+            return ([Float(mel[0])], 1)
+        }
+        XCTAssertThrowsError(try encoder.encode(mel: MLXArray.zeros([1, 1, 1]), nAudioCtx: 1))
+
+        let retried = expectation(description: "Audio encoder released its lock")
+        DispatchQueue.global().async {
+            let result = try? encoder.encode(mel: MLXArray.ones([1, 1, 1]), nAudioCtx: 1)
+            XCTAssertEqual(result?.asArray(Float.self), [1])
+            retried.fulfill()
+        }
+        wait(for: [retried], timeout: 5)
+    }
+
     func testANEResEncoderAndMaskedAudioEncoderParityAndLive25FpsCache() throws {
         guard #available(macOS 27, *) else {
             throw XCTSkip("CoreAI ANE encoders require macOS 27+")
@@ -962,22 +925,6 @@ final class LivePipelineTests: XCTestCase {
         let tempDir = fm.temporaryDirectory.appendingPathComponent("mwhisper-ane-test-\(UUID().uuidString)")
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
-
-        func writeSafetensors(
-            model: Module,
-            metadata: [String: String],
-            to url: URL,
-            mutate: ((String, MLXArray) -> MLXArray)? = nil
-        ) throws {
-            var records: [SafetensorsWriter.TensorRecord] = []
-            for (key, arr) in model.parameters().flattened() {
-                let finalArr = mutate?(key, arr) ?? arr
-                let f32 = finalArr.asType(.float32).asArray(Float.self)
-                let data = f32.withUnsafeBufferPointer { Data(buffer: $0) }
-                records.append(.init(name: key, dtype: "F32", shape: finalArr.shape, data: data))
-            }
-            try SafetensorsWriter.write(tensors: records, metadata: metadata, to: url)
-        }
 
         func metrics(_ a: [Float], _ b: [Float]) -> (cosine: Double, maxAbsDiff: Float) {
             precondition(a.count == b.count && !a.isEmpty)
@@ -1000,66 +947,52 @@ final class LivePipelineTests: XCTestCase {
             return lo + (hi - lo) * u
         }
 
+        func fixtureRange(for key: String, shape: [Int]) -> ClosedRange<Float> {
+            if key.hasSuffix(".running_var") { return 0.6...1.4 }
+            if key.hasSuffix(".running_mean") { return -0.15...0.15 }
+            if key.hasSuffix(".weight") {
+                if key.contains(".bn") || key.hasSuffix("frontend3D.1.weight") || key.hasSuffix("downsample.1.weight") {
+                    return 0.8...1.2
+                }
+                if key.contains("relu") || key.hasSuffix("frontend3D.2.weight") { return 0.05...0.35 }
+                if shape.count >= 4 {
+                    // Fan-in scaling keeps the convolution outputs in range for FP16.
+                    let fanIn = shape.dropFirst().reduce(1, *)
+                    let scale = (3 / Float(fanIn)).squareRoot()
+                    return -scale...scale
+                }
+            }
+            return key.hasSuffix(".bias") || key.contains("weight") ? -0.08...0.08 : -0.05...0.05
+        }
+
+        func writeFixture(_ model: Module, prefix: String = "", metadata: [String: String], to url: URL) throws {
+            var records: [SafetensorsWriter.TensorRecord] = []
+            let parameters = model.parameters().flattened().sorted { $0.0 < $1.0 }
+            for (key, tensor) in parameters where key.hasPrefix(prefix) {
+                let range = fixtureRange(for: key, shape: tensor.shape)
+                let values = (0..<tensor.size).map { _ in nextUniform(range.lowerBound, range.upperBound) }
+                let data = values.withUnsafeBufferPointer { Data(buffer: $0) }
+                records.append(.init(name: key, dtype: "F32", shape: tensor.shape, data: data))
+            }
+            try SafetensorsWriter.write(tensors: records, metadata: metadata, to: url)
+        }
+
         let tinyConfig = WhisperFlamingoConfig(
             nMels: 80, nAudioCtx: 32, nAudioState: 64, nAudioHead: 4, nAudioLayer: 2,
             nVocab: 51865, nTextCtx: 32, nTextState: 64, nTextHead: 4, nTextLayer: 1,
             nVideoState: 64, nVideoHead: 4, nVideoLayer: 2
         )
-        let flamingoModel = MWhisperFlamingoModel(config: tinyConfig)
         let flamingoURL = tempDir.appendingPathComponent("tiny_flamingo.safetensors")
-        try writeSafetensors(model: flamingoModel, metadata: tinyConfig.metadataDictionary(), to: flamingoURL) { key, arr in
-            let count = arr.size
-            var vals = [Float](repeating: 0, count: count)
-            if key.contains("running_var") {
-                for i in 0..<count { vals[i] = nextUniform(0.6, 1.4) }
-            } else if key.contains("running_mean") {
-                for i in 0..<count { vals[i] = nextUniform(-0.15, 0.15) }
-            } else if key.contains(".bn") && key.hasSuffix(".weight") {
-                for i in 0..<count { vals[i] = nextUniform(0.8, 1.2) }
-            } else if key.contains(".1.weight") && (key.contains("frontend3D") || key.contains("downsample")) {
-                for i in 0..<count { vals[i] = nextUniform(0.8, 1.2) }
-            } else if key.contains("relu") && key.hasSuffix(".weight") || key.hasSuffix("frontend3D.2.weight") {
-                for i in 0..<count { vals[i] = nextUniform(0.05, 0.35) }
-            } else if key.hasSuffix("conv1.bias") || key.hasSuffix("conv2.bias") || key.hasSuffix(".bias") {
-                for i in 0..<count { vals[i] = nextUniform(-0.08, 0.08) }
-            } else if key.hasSuffix("positional_embedding") {
-                for i in 0..<count { vals[i] = nextUniform(-0.05, 0.05) }
-            } else if key.contains("weight") && arr.shape.count >= 4 {
-                // Variance-preserving fan-in scaling keeps FP16 activations in a realistic trained range.
-                let fanIn = arr.shape.dropFirst().reduce(1, *)
-                let scale = (3.0 / Float(max(fanIn, 1))).squareRoot()
-                for i in 0..<count { vals[i] = nextUniform(-scale, scale) }
-            } else {
-                let scale: Float = key.contains("weight") ? 0.08 : 0.05
-                for i in 0..<count { vals[i] = nextUniform(-scale, scale) }
-            }
-            return MLXArray(vals, arr.shape)
-        }
+        try writeFixture(
+            MWhisperFlamingoModel(config: tinyConfig), metadata: tinyConfig.metadataDictionary(), to: flamingoURL
+        )
 
-        // Export a USR2-style Swish ResEncoder checkpoint to verify swish=True ANE parity as well.
-        let usr2Model = USR2Model(.basePlus)
+        let usr2Prefix = "encoder.frontend_v."
         let usr2URL = tempDir.appendingPathComponent("tiny_usr2.safetensors")
-        var usr2Records: [SafetensorsWriter.TensorRecord] = []
-        for (key, arr) in usr2Model.parameters().flattened() where key.hasPrefix("encoder.frontend_v.") {
-            let count = arr.size
-            var vals = [Float](repeating: 0, count: count)
-            if key.contains("running_var") {
-                for i in 0..<count { vals[i] = nextUniform(0.6, 1.4) }
-            } else if key.contains("running_mean") {
-                for i in 0..<count { vals[i] = nextUniform(-0.15, 0.15) }
-            } else if (key.contains(".bn") || key.contains("frontend3D.1") || key.contains("downsample.1")) && key.hasSuffix(".weight") {
-                for i in 0..<count { vals[i] = nextUniform(0.8, 1.2) }
-            } else if key.contains("weight") && arr.shape.count >= 4 {
-                let fanIn = arr.shape.dropFirst().reduce(1, *)
-                let scale = (3.0 / Float(max(fanIn, 1))).squareRoot()
-                for i in 0..<count { vals[i] = nextUniform(-scale, scale) }
-            } else {
-                for i in 0..<count { vals[i] = nextUniform(-0.08, 0.08) }
-            }
-            let data = vals.withUnsafeBufferPointer { Data(buffer: $0) }
-            usr2Records.append(.init(name: key, dtype: "F32", shape: arr.shape, data: data))
-        }
-        try SafetensorsWriter.write(tensors: usr2Records, metadata: ["architecture": USR2Variant.basePlus.rawValue], to: usr2URL)
+        try writeFixture(
+            USR2Model(.basePlus), prefix: usr2Prefix,
+            metadata: ["architecture": USR2Variant.basePlus.rawValue], to: usr2URL
+        )
 
         let scriptPath = Self.repoRoot.appendingPathComponent("scripts/compile_ane.py").path
         func runCompile(_ args: [String]) throws {
@@ -1103,24 +1036,11 @@ final class LivePipelineTests: XCTestCase {
         // 2. USR2 Swish ResEncoder ANE vs MLX parity.
         let usr2Arrays = try MLX.loadArrays(url: usr2URL)
         let mlxUsr2Res = ResEncoder(swish: true)
-        var stripped: [String: MLXArray] = [:]
-        for (k, v) in usr2Arrays {
-            stripped[String(k.dropFirst("encoder.frontend_v.".count))] = v
-        }
-        // Apply stripped weights cleanly via Safetensors round-trip.
-        let usr2Flat = Dictionary(uniqueKeysWithValues: mlxUsr2Res.parameters().flattened())
-        func rebuild(_ item: NestedItem<String, MLXArray>, prefix: String) -> NestedItem<String, MLXArray> {
-            func p(_ n: String) -> String { prefix.isEmpty ? n : "\(prefix).\(n)" }
-            switch item {
-            case .value: return .value(stripped[prefix]!)
-            case .array(let items): return .array(items.enumerated().map { rebuild($1, prefix: p("\($0)")) })
-            case .dictionary(let dict): return .dictionary(Dictionary(uniqueKeysWithValues: dict.map { ($0, rebuild($1, prefix: p($0))) }))
-            case .none: return .none
-            }
-        }
-        let usr2Dict = Dictionary(uniqueKeysWithValues: mlxUsr2Res.parameters().map { ($0.key, rebuild($0.value, prefix: $0.key)) })
-        try mlxUsr2Res.update(parameters: ModuleParameters(values: usr2Dict), verify: [.noUnusedKeys, .allModelKeysSet, .shapeMismatch])
-        XCTAssertEqual(usr2Flat.count, stripped.count)
+        let stripped = Dictionary(uniqueKeysWithValues: usr2Arrays.map { key, value in
+            (String(key.dropFirst(usr2Prefix.count)), value)
+        })
+        let report = try WeightLoader.applyWeights(stripped, into: mlxUsr2Res, from: usr2URL)
+        XCTAssertEqual(report.tensorCount, usr2Arrays.count)
         let mlxSwishOut = mlxUsr2Res(videoTensor)
         eval(mlxSwishOut)
         let aneSwish = try ANEResEncoder(aimodelURL: tempDir.appendingPathComponent("tiny_usr2-resencoder.aimodel"))

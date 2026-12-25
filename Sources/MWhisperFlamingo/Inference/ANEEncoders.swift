@@ -209,7 +209,7 @@ enum ANECompilerBridge {
             "/opt/homebrew/bin/uv",
             "/usr/local/bin/uv",
             (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin/uv"),
-            (NSHomeDirectory() as NSString).appendingPathComponent(".cargo/bin/uv"),
+            (NSHomeDirectory() as NSString).appendingPathComponent(".cargo/bin/uv")
         ]
         if let hit = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
             return URL(fileURLWithPath: hit)
@@ -247,8 +247,7 @@ private func waitForCoreAI<T>(_ body: @escaping () async throws -> T) throws -> 
     let done = DispatchSemaphore(value: 0)
     var outcome: Result<T, Error>!
     Task.detached {
-        do { outcome = .success(try await body()) }
-        catch { outcome = .failure(error) }
+        do { outcome = .success(try await body()) } catch { outcome = .failure(error) }
         done.signal()
     }
     done.wait()
@@ -324,9 +323,7 @@ public final class ANEResEncoder: @unchecked Sendable {
     }
 
     public func encodeWindow(_ stacked5x88x88: [Float16]) throws -> [Float] {
-        lock.lock()
-        defer { lock.unlock() }
-        return try runner(stacked5x88x88)
+        try lock.withLock { try runner(stacked5x88x88) }
     }
 
     static func packFiveFrames(_ frames: [[Float]], into dst: inout [Float16]) {
@@ -407,9 +404,19 @@ public final class ANEResEncoder: @unchecked Sendable {
 
 /// Masked static-bucket Whisper `AudioEncoder` executed on Apple Neural Engine (`CoreAI`).
 public final class ANEAudioEncoder: @unchecked Sendable {
+    typealias Runner = (
+        _ bucket: Int, _ mel: [Float16], _ melMask: [Float16], _ attnMask: [Float16],
+        _ nMels: Int, _ validTokens: Int
+    ) throws -> (values: [Float], width: Int)
+
     public let bucketSizes: [Int]
     private let lock = NSLock()
-    private let runner: (_ bucket: Int, _ mel: [Float16], _ melMask: [Float16], _ attnMask: [Float16], _ nMels: Int, _ validTokens: Int) throws -> (values: [Float], width: Int)
+    private let runner: Runner
+
+    init(bucketSizes: [Int], runner: @escaping Runner) {
+        self.bucketSizes = bucketSizes
+        self.runner = runner
+    }
 
     public static func loadOrCompile(for weightsURL: URL) -> ANEAudioEncoder? {
         guard let url = ANECompilerBridge.ensureCompiled(
@@ -421,7 +428,7 @@ public final class ANEAudioEncoder: @unchecked Sendable {
         return try? ANEAudioEncoder(aimodelURL: url)
     }
 
-    public init(aimodelURL: URL) throws {
+    public convenience init(aimodelURL: URL) throws {
         #if canImport(CoreAI)
         guard #available(macOS 27, *) else {
             throw NSError(
@@ -450,9 +457,8 @@ public final class ANEAudioEncoder: @unchecked Sendable {
                 userInfo: [NSLocalizedDescriptionKey: "No bucket_* signatures in \(aimodelURL.lastPathComponent)"]
             )
         }
-        self.bucketSizes = loaded.map(\.0)
         let fnByBucket = Dictionary(uniqueKeysWithValues: loaded)
-        self.runner = { bucket, mel, melMask, attnMask, nMels, validTokens in
+        self.init(bucketSizes: loaded.map(\.0)) { bucket, mel, melMask, attnMask, nMels, validTokens in
             guard let fn = fnByBucket[bucket] else {
                 throw NSError(
                     domain: "MWhisperFlamingo.ANE",
@@ -467,7 +473,7 @@ public final class ANEAudioEncoder: @unchecked Sendable {
                 var outputs = try await fn.run(inputs: [
                     "mel": melArr,
                     "mel_mask": mmArr,
-                    "attn_mask": amArr,
+                    "attn_mask": amArr
                 ])
                 guard let nd = outputs.remove("xa")?.ndArray, nd.shape.count == 3 else {
                     throw NSError(
@@ -525,9 +531,9 @@ public final class ANEAudioEncoder: @unchecked Sendable {
         var attnMask = [Float16](repeating: -10000, count: bucket)
         for t in 0..<validTokens { attnMask[t] = 0 }
 
-        lock.lock()
-        let result = try runner(bucket, melBuf, melMask, attnMask, nMels, validTokens)
-        lock.unlock()
+        let result = try lock.withLock {
+            try runner(bucket, melBuf, melMask, attnMask, nMels, validTokens)
+        }
         return MLXArray(result.values, [1, validTokens, result.width])
     }
 }

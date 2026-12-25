@@ -59,9 +59,18 @@ size_t round_up_page(size_t bytes) {
     return ((bytes + page - 1) / page) * page;
 }
 
-struct PodAndSizePayload {
-    D435FormatPod pod;
-    uint64_t mapped_bytes;
+struct PodMessage {
+    struct {
+        D435FormatPod pod;
+        uint64_t mapped_bytes;
+    } payload{};
+    iovec iov{};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+
+    msghdr header() & {
+        iov = {&payload, sizeof(payload)};
+        return {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
+    }
 };
 
 }  // namespace
@@ -298,23 +307,8 @@ int d435_unix_connect(const char* path) {
 
 int d435_send_fd_with_pod(int sock_fd, int fd_to_send, const D435FormatPod* pod, uint64_t mapped_bytes) {
     if (sock_fd < 0 || fd_to_send < 0 || !pod) return -1;
-    PodAndSizePayload payload{};
-    payload.pod = *pod;
-    payload.mapped_bytes = mapped_bytes;
-
-    struct iovec iov{};
-    iov.iov_base = &payload;
-    iov.iov_len = sizeof(payload);
-
-    alignas(struct cmsghdr) char cmsg_buf[CMSG_SPACE(sizeof(int))];
-    std::memset(cmsg_buf, 0, sizeof(cmsg_buf));
-
-    struct msghdr msg{};
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf;
-    msg.msg_controllen = sizeof(cmsg_buf);
-
+    PodMessage message{.payload = {*pod, mapped_bytes}};
+    auto msg = message.header();
     struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
     cmsg->cmsg_level = SOL_SOCKET;
     cmsg->cmsg_type = SCM_RIGHTS;
@@ -323,7 +317,7 @@ int d435_send_fd_with_pod(int sock_fd, int fd_to_send, const D435FormatPod* pod,
 
     while (true) {
         const ssize_t n = sendmsg(sock_fd, &msg, 0);
-        if (n == static_cast<ssize_t>(sizeof(payload))) return 0;
+        if (n == static_cast<ssize_t>(sizeof(message.payload))) return 0;
         if (n < 0 && errno == EINTR) continue;
         return -1;
     }
@@ -334,27 +328,15 @@ int d435_recv_fd_with_pod(int sock_fd, int* out_fd, D435FormatPod* out_pod, uint
     *out_fd = -1;
     *out_mapped_bytes = 0;
 
-    PodAndSizePayload payload{};
-    struct iovec iov{};
-    iov.iov_base = &payload;
-    iov.iov_len = sizeof(payload);
-
-    alignas(struct cmsghdr) char cmsg_buf[CMSG_SPACE(sizeof(int))];
-    std::memset(cmsg_buf, 0, sizeof(cmsg_buf));
-
-    struct msghdr msg{};
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf;
-    msg.msg_controllen = sizeof(cmsg_buf);
-
+    PodMessage message;
+    auto msg = message.header();
     ssize_t n = -1;
     while (true) {
         n = recvmsg(sock_fd, &msg, 0);
         if (n < 0 && errno == EINTR) continue;
         break;
     }
-    if (n != static_cast<ssize_t>(sizeof(payload))) return -1;
+    if (n != static_cast<ssize_t>(sizeof(message.payload))) return -1;
 
     struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
     if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
@@ -364,14 +346,14 @@ int d435_recv_fd_with_pod(int sock_fd, int* out_fd, D435FormatPod* out_pod, uint
 
     int received_fd = -1;
     std::memcpy(&received_fd, CMSG_DATA(cmsg), sizeof(int));
-    if (received_fd < 0 || payload.pod.magic != D435_POD_MAGIC) {
+    if (received_fd < 0 || message.payload.pod.magic != D435_POD_MAGIC) {
         if (received_fd >= 0) close(received_fd);
         return -1;
     }
 
     *out_fd = received_fd;
-    *out_pod = payload.pod;
-    *out_mapped_bytes = payload.mapped_bytes;
+    *out_pod = message.payload.pod;
+    *out_mapped_bytes = message.payload.mapped_bytes;
     return 0;
 }
 

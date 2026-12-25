@@ -52,11 +52,42 @@ final class TokenizerTests: XCTestCase {
         }
     }
 
+    func testWhitespaceAndUnicodeEncodingWithoutSpecialTokens() throws {
+        let tokenizer = try Self.tokenizer.get()
+        XCTAssertEqual(tokenizer.encode(""), [])
+        XCTAssertEqual(tokenizer.encode(" "), [220])
+        XCTAssertEqual(tokenizer.encode(" a  b\n\n"), [257, 220, 272, 198, 198])
+        XCTAssertEqual(tokenizer.encode("こんにちは 世界"), [38088, 220, 24486])
+        XCTAssertEqual(tokenizer.encode("🎤 a\u{301}"), [28864, 97, 257, 32797])
+        let literal = "<|en|> <|0.00|> <|endoftext|>"
+        XCTAssertEqual(tokenizer.decode(tokenizer.encode(literal)), literal)
+    }
+
     func testDecodeDropsSpecialTokensAndReassemblesUTF8() throws {
         let tokenizer = try Self.tokenizer.get()
         let tokens = [50258, 50269, 50359, 50363, 50364, 28864, 51864, 97, 50257]
         XCTAssertEqual(tokenizer.decode(tokens), "🎤")
         XCTAssertEqual(tokenizer.decode([28864]), "\u{FFFD}")
+    }
+
+    func testCustomRanksAreIndependentOfTheBundledVocabulary() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        var lines = (0..<50256).map { rank in
+            let pair = rank - 256
+            let bytes = rank < 256 ? [UInt8(rank)] : [UInt8(pair / 256), UInt8(pair % 256)]
+            return "\(Data(bytes).base64EncodedString()) \(rank)"
+        }
+        lines.append("= 50256")
+        try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+
+        let custom = try WhisperTokenizer(tiktokenURL: url)
+        XCTAssertEqual(custom.encode(" "), [32])
+        XCTAssertEqual(custom.encode("abc"), [256 + 97 * 256 + 98, 99])
+        XCTAssertEqual(custom.decode(custom.encode("🎤 abc")), "🎤 abc")
+        XCTAssertEqual(try Self.tokenizer.get().encode(" "), [220])
+        try "QQ== 0\nQQ== 1".write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try WhisperTokenizer(tiktokenURL: url))
     }
 
     func testEqualRankMergesStartOnTheLeft() throws {
