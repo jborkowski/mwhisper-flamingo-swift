@@ -159,26 +159,38 @@ public struct SafetensorsConverter {
         var rawTensors: [String: (sourceName: String, ref: TorchTensorRef)] = [:]
         var skippedKeys: [String] = []
 
+        let isUSR = stateDict["_orig_mod.model.backbone.encoder.linear_v.weight"] != nil
         for (rawKey, val) in stateDict.entries {
             guard let sourceName = rawKey.stringValue else { continue }
             guard case .tensor(let ref) = val else {
                 skippedKeys.append("\(sourceName) (non-tensor)")
                 continue
             }
-            let key = Self.normalizeCheckpointKey(sourceName, stripModelPrefix: options.stripModelPrefix)
+            let key: String
+            if isUSR {
+                guard let visualKey = USR2Model.visualKey(sourceName) else {
+                    skippedKeys.append(sourceName)
+                    continue
+                }
+                key = visualKey
+            } else {
+                key = Self.normalizeCheckpointKey(sourceName, stripModelPrefix: options.stripModelPrefix)
+            }
             rawTensors[key] = (sourceName, ref)
         }
 
         let rawShapes = rawTensors.mapValues { $0.ref.shape }
-        let inferredConfig = try WhisperFlamingoConfig.infer(
-            fromTensorShapes: rawShapes,
-            metadata: metadataSummary,
-            isPyTorchLayout: true
-        )
-        print("Detected architecture: \(inferredConfig.summary)")
-        for (k, v) in inferredConfig.metadataDictionary() {
-            metadataSummary[k] = v
+        let architecture: [String: String]
+        if isUSR {
+            architecture = ["architecture": try USR2Variant.infer(from: rawShapes).rawValue]
+        } else {
+            let config = try WhisperFlamingoConfig.infer(
+                fromTensorShapes: rawShapes, metadata: metadataSummary, isPyTorchLayout: true
+            )
+            print("Detected architecture: \(config.summary)")
+            architecture = config.metadataDictionary()
         }
+        metadataSummary.merge(architecture) { _, value in value }
 
         var records: [SafetensorsWriter.TensorRecord] = []
         var manifestEntries: [ManifestTensorEntry] = []
@@ -275,7 +287,7 @@ public struct SafetensorsConverter {
             "dtype": options.fp16 ? "float16" : "float32",
             "source": options.inputURL.lastPathComponent,
         ]
-        for (k, v) in inferredConfig.metadataDictionary() {
+        for (k, v) in architecture {
             headerMeta[k] = v
         }
         try SafetensorsWriter.write(tensors: records, metadata: headerMeta, to: options.outputURL)

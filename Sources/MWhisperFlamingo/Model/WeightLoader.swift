@@ -96,9 +96,9 @@ public enum WeightLoader {
         return try applyWeights(rawLoaded, into: model, from: weightsURL)
     }
 
-    private static func applyWeights(
+    static func applyWeights(
         _ rawLoaded: [String: MLXArray],
-        into model: MWhisperFlamingoModel,
+        into model: Module,
         from weightsURL: URL
     ) throws -> WeightLoadReport {
         let expectedFlat = Dictionary(uniqueKeysWithValues: model.parameters().flattened())

@@ -6,6 +6,7 @@ import Darwin
 import Foundation
 import IOSurface
 import MLX
+import MLXNN
 import XCTest
 @testable import MWhisperFlamingo
 
@@ -590,6 +591,9 @@ final class LivePipelineTests: XCTestCase {
         }
         sem.wait()
         XCTAssertNil(runError)
+        let timings = try XCTUnwrap(processor.trackerTimings)
+        XCTAssertGreaterThan(try XCTUnwrap(timings.takeMeanMilliseconds()), 0)
+        XCTAssertNil(timings.takeMeanMilliseconds())
     }
 
     func testAudioResamplerFlushAndConditionerClickSuppressionAndWhisperRegime() throws {
@@ -685,6 +689,11 @@ final class LivePipelineTests: XCTestCase {
         let audio = [Float](repeating: 0.01, count: 40_000)
         let longVideo = [[Float]](repeating: [Float](repeating: 0.1, count: VideoPreprocessor.cropPixels), count: 70)
 
+        XCTAssertThrowsError(try engine.decode(
+            audioSamples16k: [], normalizedVideoFrames88x88: longVideo,
+            options: DecodeOptions(mode: .vsr)
+        )) { XCTAssertTrue($0 is RecognitionError) }
+
         let greedy = try engine.decode(
             audioSamples16k: audio,
             normalizedVideoFrames88x88: longVideo,
@@ -720,9 +729,6 @@ final class LivePipelineTests: XCTestCase {
     }
 
     func testWERBenchmarkFourConditionDisambiguationAndReadinessGates() {
-        // Refutation C invariant: Whisper-Flamingo exposes strictly [.asr, .avsr] (no .vsr mode).
-        XCTAssertEqual(DecodeMode.allCases, [.asr, .avsr])
-
         let m = WERCalculator.compute(reference: "Hello, world! This is a test.", hypothesis: "hello world is a best")
         XCTAssertEqual(m.referenceWords, 6)
         XCTAssertEqual(m.deletions, 1)
@@ -776,7 +782,11 @@ final class LivePipelineTests: XCTestCase {
         // explicitDir takes priority and deduplicates against weightsURL parent directory.
         let modelA = dirA.appendingPathComponent("alpha.safetensors")
         let modelB = dirB.appendingPathComponent("beta.safetensors")
-        try Data().write(to: modelA)
+        try SafetensorsWriter.write(tensors: [], to: modelA)
+        let usr = dirA.appendingPathComponent("aaa.safetensors")
+        try SafetensorsWriter.write(tensors: [], metadata: ["architecture": USR2Variant.basePlus.rawValue], to: usr)
+        XCTAssertEqual(try USR2Engine.variant(at: usr), .basePlus)
+        XCTAssertNil(try USR2Engine.variant(at: modelA))
         try Data().write(to: modelB)
 
         let dirs = ModelPaths.searchDirectories(explicitDir: dirA, weightsURL: modelA)
@@ -787,6 +797,7 @@ final class LivePipelineTests: XCTestCase {
         let fallback = ModelPaths.resolveDefaultWeightsURL(explicitDir: dirA)
         if !fm.fileExists(atPath: dirA.appendingPathComponent(ModelPaths.defaultWeightsFilename).path) {
             XCTAssertTrue(fm.fileExists(atPath: fallback.path))
+            XCTAssertNotEqual(fallback, usr)
         }
 
         // Prefers mwhisper-flamingo-small-fp16.safetensors when present in explicitDir.
@@ -799,6 +810,102 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertTrue(discovered.contains(modelB.standardizedFileURL))
         XCTAssertTrue(discovered.contains(smallInA.standardizedFileURL))
         XCTAssertEqual(Set(discovered.map(\.path)).count, discovered.count)
+    }
+
+    func testUSR2RecognizesVideoWithoutAudio() throws {
+        let models = Self.repoRoot.appendingPathComponent("models")
+        let weights = models.appendingPathComponent(USR2Variant.basePlus.filename)
+        let video = models.appendingPathComponent("demo/muavic_en_aoGJP02CtPA_00002.mp4")
+        guard [weights, video].allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+            throw XCTSkip("Base+ or the MuAViC test clip is unavailable")
+        }
+        let engine = try USR2Engine(weightsURL: weights)
+        let result = try engine.decode(videoURL: video)
+        XCTAssertEqual(engine.variant, .basePlus)
+        XCTAssertEqual(result.effectiveMode, .vsr)
+        XCTAssertEqual(result.audioFrames, 0)
+        XCTAssertEqual(result.videoFrames, 141)
+        XCTAssertEqual(result.durationSec, 5.64, accuracy: 0.001)
+        XCTAssertTrue(result.text.hasPrefix("IF ANY CHILD IS FOUND"))
+    }
+
+    func testUSR2UsesCameraClockAndEnglishVocabulary() throws {
+        XCTAssertEqual(LiveSessionController.videoFrameCount(from: 200, to: 1_000_000_200), 25)
+        XCTAssertEqual(LiveSessionController.videoFrameCount(from: 200, to: 120), 0)
+        XCTAssertEqual(try USR2Vocabulary().text([1044, 298, 934, 1032, 1048, 934]), "YOU ARE THE WORLD")
+        XCTAssertEqual(ModelCatalog.entry(named: "usr2")?.safetensorsFilename, USR2Variant.basePlus.filename)
+    }
+
+    func testLiveResourcesMeasurePerCoreCPUAndResetTrackerSamples() throws {
+        XCTAssertEqual(LiveResources.cpuPercent(elapsed: 100, busy: 175), 175)
+        XCTAssertNil(LiveResources.cpuPercent(elapsed: 0, busy: 0))
+        let timings = TrackerTimings()
+        timings.record(3_000_000)
+        timings.record(6_000_000)
+        XCTAssertEqual(timings.takeMeanMilliseconds(), 4.5)
+        XCTAssertNil(timings.takeMeanMilliseconds())
+        let resources = LiveResources()
+        XCTAssertGreaterThan(try XCTUnwrap(resources.footprint), 0)
+        if let percent = resources.gpuPercent { XCTAssertTrue((0...100).contains(percent)) }
+        let summary = resources.summary(since: nil, trackerMs: nil)
+        XCTAssertTrue(summary.contains("Mac GPU"))
+        XCTAssertTrue(summary.contains("ANE tracker —"))
+    }
+
+    func testModeSelectionPrefersBasePlusAndRemembersHuge() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let base = directory.appendingPathComponent(USR2Variant.basePlus.filename)
+        let huge = directory.appendingPathComponent("renamed.safetensors")
+        let flamingo = directory.appendingPathComponent("small.safetensors")
+        for (url, variant) in [(base, USR2Variant.basePlus), (huge, .huge)] {
+            try SafetensorsWriter.write(tensors: [], metadata: ["architecture": variant.rawValue], to: url)
+        }
+        try SafetensorsWriter.write(tensors: [], to: flamingo)
+        let models = [huge, flamingo, base]
+        XCTAssertEqual(ModelPaths.preferredWeights(for: .vsr, in: models), base)
+        XCTAssertEqual(ModelPaths.preferredWeights(for: .vsr, in: models, previous: huge), huge)
+        XCTAssertEqual(ModelPaths.preferredWeights(for: .asr, in: models, previous: base), flamingo)
+        XCTAssertEqual(ModelPaths.preferredWeights(for: .avsr, in: models), flamingo)
+        XCTAssertNil(ModelPaths.preferredWeights(for: .vsr, in: [flamingo]))
+        XCTAssertNil(ModelPaths.preferredWeights(for: .avsr, in: [huge, base]))
+    }
+
+    func testUSR2RejectsFrozenVideo() {
+        let frozen = MLXArray([Float(0), 1, 0, 1]).reshaped(1, 2, 1, 2, 1)
+        let changing = MLXArray([Float(0), 1, 1, 0]).reshaped(1, 2, 1, 2, 1)
+        XCTAssertFalse(USR2Engine.hasChangingFrames(frozen))
+        XCTAssertTrue(USR2Engine.hasChangingFrames(changing))
+    }
+
+    func testUSR2InfersVariantFromWeights() throws {
+        for size in USR2Variant.allCases {
+            let inferred = try USR2Variant.infer(from: [
+                "encoder.linear_v.weight": [size.width, 512],
+                "encoder.encoders.0.self_attn.pos_bias_u": [size.heads, size.width / size.heads],
+                "decoder.out_layer_v.weight": [1049, size.width]
+            ])
+            XCTAssertEqual(inferred, size)
+        }
+        XCTAssertThrowsError(try USR2Variant.infer(from: ["encoder.linear_v.weight": [768, 512]]))
+        XCTAssertEqual(ModelCatalog.entry(named: "usr2-huge")?.safetensorsFilename, USR2Variant.huge.filename)
+    }
+
+    func testUSR2RelativePositionShift() {
+        let input = MLXArray((0..<15).map { Float($0) }).reshaped(1, 1, 3, 5)
+        let output = RelativeAttention.shift(input)
+        XCTAssertEqual(output.shape, [1, 1, 3, 3])
+        XCTAssertEqual(output.asArray(Float.self), [2, 3, 4, 6, 7, 8, 10, 11, 12])
+    }
+
+    func testUSR2SelectsOnlyTheVisualStudent() {
+        let prefix = "_orig_mod.model.backbone."
+        XCTAssertEqual(USR2Model.visualKey(prefix + "decoder.decoders.0.src_attn.linear_k.bias"),
+                       "decoder.decoders.0.src_attn.key.bias")
+        XCTAssertEqual(USR2Model.visualKey(prefix + "encoder.linear_v.weight"), "encoder.linear_v.weight")
+        XCTAssertNil(USR2Model.visualKey(prefix + "encoder.linear_av.weight"))
+        XCTAssertNil(USR2Model.visualKey(prefix + "encoder.frontend_a.trunk.conv1.weight"))
+        XCTAssertNil(USR2Model.visualKey("_orig_mod.model.target_backbone.encoder.linear_v.weight"))
     }
 
     func testModelCatalogAndDownloaderOfflineBehavior() throws {
@@ -844,5 +951,232 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertEqual(promotedURL.standardizedFileURL, tempDir.appendingPathComponent("synthetic.task").standardizedFileURL)
         XCTAssertEqual(try Data(contentsOf: promotedURL), payload)
         XCTAssertFalse(fm.fileExists(atPath: partURL.path))
+    }
+
+    func testANEResEncoderAndMaskedAudioEncoderParityAndLive25FpsCache() throws {
+        guard #available(macOS 27, *) else {
+            throw XCTSkip("CoreAI ANE encoders require macOS 27+")
+        }
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("mwhisper-ane-test-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        func writeSafetensors(
+            model: Module,
+            metadata: [String: String],
+            to url: URL,
+            mutate: ((String, MLXArray) -> MLXArray)? = nil
+        ) throws {
+            var records: [SafetensorsWriter.TensorRecord] = []
+            for (key, arr) in model.parameters().flattened() {
+                let finalArr = mutate?(key, arr) ?? arr
+                let f32 = finalArr.asType(.float32).asArray(Float.self)
+                let data = f32.withUnsafeBufferPointer { Data(buffer: $0) }
+                records.append(.init(name: key, dtype: "F32", shape: finalArr.shape, data: data))
+            }
+            try SafetensorsWriter.write(tensors: records, metadata: metadata, to: url)
+        }
+
+        func metrics(_ a: [Float], _ b: [Float]) -> (cosine: Double, maxAbsDiff: Float) {
+            precondition(a.count == b.count && !a.isEmpty)
+            var dot = 0.0, na = 0.0, nb = 0.0
+            var maxDiff: Float = 0
+            for i in 0..<a.count {
+                let da = Double(a[i]), db = Double(b[i])
+                dot += da * db; na += da * da; nb += db * db
+                let diff = abs(a[i] - b[i])
+                if diff > maxDiff { maxDiff = diff }
+            }
+            return (dot / max(na.squareRoot() * nb.squareRoot(), 1e-12), maxDiff)
+        }
+
+        // Deterministic PRNG for non-trivial biases, BatchNorm statistics, and PReLU alphas.
+        var seed: UInt64 = 0x1234_5678_9ABC_DEF0
+        func nextUniform(_ lo: Float, _ hi: Float) -> Float {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            let u = Float(seed >> 40) / Float(1 << 24)
+            return lo + (hi - lo) * u
+        }
+
+        let tinyConfig = WhisperFlamingoConfig(
+            nMels: 80, nAudioCtx: 32, nAudioState: 64, nAudioHead: 4, nAudioLayer: 2,
+            nVocab: 51865, nTextCtx: 32, nTextState: 64, nTextHead: 4, nTextLayer: 1,
+            nVideoState: 64, nVideoHead: 4, nVideoLayer: 2
+        )
+        let flamingoModel = MWhisperFlamingoModel(config: tinyConfig)
+        let flamingoURL = tempDir.appendingPathComponent("tiny_flamingo.safetensors")
+        try writeSafetensors(model: flamingoModel, metadata: tinyConfig.metadataDictionary(), to: flamingoURL) { key, arr in
+            let count = arr.size
+            var vals = [Float](repeating: 0, count: count)
+            if key.contains("running_var") {
+                for i in 0..<count { vals[i] = nextUniform(0.6, 1.4) }
+            } else if key.contains("running_mean") {
+                for i in 0..<count { vals[i] = nextUniform(-0.15, 0.15) }
+            } else if key.contains(".bn") && key.hasSuffix(".weight") {
+                for i in 0..<count { vals[i] = nextUniform(0.8, 1.2) }
+            } else if key.contains(".1.weight") && (key.contains("frontend3D") || key.contains("downsample")) {
+                for i in 0..<count { vals[i] = nextUniform(0.8, 1.2) }
+            } else if key.contains("relu") && key.hasSuffix(".weight") || key.hasSuffix("frontend3D.2.weight") {
+                for i in 0..<count { vals[i] = nextUniform(0.05, 0.35) }
+            } else if key.hasSuffix("conv1.bias") || key.hasSuffix("conv2.bias") || key.hasSuffix(".bias") {
+                for i in 0..<count { vals[i] = nextUniform(-0.08, 0.08) }
+            } else if key.hasSuffix("positional_embedding") {
+                for i in 0..<count { vals[i] = nextUniform(-0.05, 0.05) }
+            } else if key.contains("weight") && arr.shape.count >= 4 {
+                // Variance-preserving fan-in scaling keeps FP16 activations in a realistic trained range.
+                let fanIn = arr.shape.dropFirst().reduce(1, *)
+                let scale = 1.0 / Float(max(fanIn, 1)).squareRoot()
+                for i in 0..<count { vals[i] = nextUniform(-scale, scale) }
+            } else {
+                let scale: Float = key.contains("weight") ? 0.08 : 0.05
+                for i in 0..<count { vals[i] = nextUniform(-scale, scale) }
+            }
+            return MLXArray(vals, arr.shape)
+        }
+
+        // Export a USR2-style Swish ResEncoder checkpoint to verify swish=True ANE parity as well.
+        let usr2Model = USR2Model(.basePlus)
+        let usr2URL = tempDir.appendingPathComponent("tiny_usr2.safetensors")
+        var usr2Records: [SafetensorsWriter.TensorRecord] = []
+        for (key, arr) in usr2Model.parameters().flattened() where key.hasPrefix("encoder.frontend_v.") {
+            let count = arr.size
+            var vals = [Float](repeating: 0, count: count)
+            if key.contains("running_var") {
+                for i in 0..<count { vals[i] = nextUniform(0.6, 1.4) }
+            } else if key.contains("running_mean") {
+                for i in 0..<count { vals[i] = nextUniform(-0.15, 0.15) }
+            } else if (key.contains(".bn") || key.contains("frontend3D.1") || key.contains("downsample.1")) && key.hasSuffix(".weight") {
+                for i in 0..<count { vals[i] = nextUniform(0.8, 1.2) }
+            } else if key.contains("weight") && arr.shape.count >= 4 {
+                let fanIn = arr.shape.dropFirst().reduce(1, *)
+                let scale = 1.0 / Float(max(fanIn, 1)).squareRoot()
+                for i in 0..<count { vals[i] = nextUniform(-scale, scale) }
+            } else {
+                for i in 0..<count { vals[i] = nextUniform(-0.08, 0.08) }
+            }
+            let data = vals.withUnsafeBufferPointer { Data(buffer: $0) }
+            usr2Records.append(.init(name: key, dtype: "F32", shape: arr.shape, data: data))
+        }
+        try SafetensorsWriter.write(tensors: usr2Records, metadata: ["architecture": USR2Variant.basePlus.rawValue], to: usr2URL)
+
+        let scriptPath = Self.repoRoot.appendingPathComponent("scripts/compile_ane.py").path
+        func runCompile(_ args: [String]) throws {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/uv")
+            proc.arguments = ["run", "--offline", "--script", scriptPath] + args
+            let errPipe = Pipe()
+            proc.standardError = errPipe
+            proc.standardOutput = FileHandle.nullDevice
+            try proc.run()
+            proc.waitUntilExit()
+            if proc.terminationStatus != 0 {
+                let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                XCTFail("compile_ane.py failed (\(proc.terminationStatus)): \(msg)")
+            }
+        }
+        try runCompile([flamingoURL.path, tempDir.path, "--buckets", "16,32"])
+        try runCompile([usr2URL.path, tempDir.path])
+
+        let flamingoLoaded = try WeightLoader.loadModel(from: flamingoURL, config: tinyConfig)
+        let aneRes = try ANEResEncoder(aimodelURL: tempDir.appendingPathComponent("tiny_flamingo-resencoder.aimodel"))
+        let aneAudio = try ANEAudioEncoder(aimodelURL: tempDir.appendingPathComponent("tiny_flamingo-audioencoder.aimodel"))
+        XCTAssertEqual(aneAudio.bucketSizes, [16, 32])
+
+        // 1. Flamingo PReLU ResEncoder ANE vs MLX parity (9 frames with temporal zero-padding + interior).
+        let frames9: [[Float]] = (0..<9).map { t in
+            (0..<VideoPreprocessor.cropPixels).map { i in
+                nextUniform(-0.5, 0.5) + 0.05 * Float(t) + 0.00001 * Float(i)
+            }
+        }
+        let videoTensor = try XCTUnwrap(VideoPreprocessor.makeVideoTensor(fromNormalizedFrames88x88: frames9))
+        let mlxRes = flamingoLoaded.model.encoder.videoModel.featureExtractorVideo.resnet(videoTensor)
+        eval(mlxRes)
+        let aneResOut = try aneRes.encodeSequence(frames88x88: frames9)
+        eval(aneResOut)
+        XCTAssertEqual(aneResOut.shape, [1, 9, 512])
+        let resParity = metrics(aneResOut.asArray(Float.self), mlxRes.asArray(Float.self))
+        XCTAssertGreaterThan(resParity.cosine, 0.9995, "Flamingo ANE ResEncoder cosine=\(resParity.cosine)")
+        XCTAssertLessThan(resParity.maxAbsDiff, 0.025, "Flamingo ANE ResEncoder maxAbsDiff=\(resParity.maxAbsDiff)")
+
+        // 2. USR2 Swish ResEncoder ANE vs MLX parity.
+        let usr2Arrays = try MLX.loadArrays(url: usr2URL)
+        let mlxUsr2Res = ResEncoder(swish: true)
+        var stripped: [String: MLXArray] = [:]
+        for (k, v) in usr2Arrays {
+            stripped[String(k.dropFirst("encoder.frontend_v.".count))] = v
+        }
+        // Apply stripped weights cleanly via Safetensors round-trip.
+        let usr2Flat = Dictionary(uniqueKeysWithValues: mlxUsr2Res.parameters().flattened())
+        func rebuild(_ item: NestedItem<String, MLXArray>, prefix: String) -> NestedItem<String, MLXArray> {
+            func p(_ n: String) -> String { prefix.isEmpty ? n : "\(prefix).\(n)" }
+            switch item {
+            case .value: return .value(stripped[prefix]!)
+            case .array(let items): return .array(items.enumerated().map { rebuild($1, prefix: p("\($0)")) })
+            case .dictionary(let dict): return .dictionary(Dictionary(uniqueKeysWithValues: dict.map { ($0, rebuild($1, prefix: p($0))) }))
+            case .none: return .none
+            }
+        }
+        let usr2Dict = Dictionary(uniqueKeysWithValues: mlxUsr2Res.parameters().map { ($0.key, rebuild($0.value, prefix: $0.key)) })
+        try mlxUsr2Res.update(parameters: ModuleParameters(values: usr2Dict), verify: [.noUnusedKeys, .allModelKeysSet, .shapeMismatch])
+        XCTAssertEqual(usr2Flat.count, stripped.count)
+        let mlxSwishOut = mlxUsr2Res(videoTensor)
+        eval(mlxSwishOut)
+        let aneSwish = try ANEResEncoder(aimodelURL: tempDir.appendingPathComponent("tiny_usr2-resencoder.aimodel"))
+        let aneSwishOut = try aneSwish.encodeSequence(frames88x88: frames9)
+        eval(aneSwishOut)
+        let swishParity = metrics(aneSwishOut.asArray(Float.self), mlxSwishOut.asArray(Float.self))
+        XCTAssertGreaterThan(swishParity.cosine, 0.9995, "USR2 Swish ANE ResEncoder cosine=\(swishParity.cosine)")
+        XCTAssertLessThan(swishParity.maxAbsDiff, 0.025, "USR2 Swish ANE ResEncoder maxAbsDiff=\(swishParity.maxAbsDiff)")
+
+        // 3. Live 25 fps UtteranceFrameRecorder -> LiveANEResEncoderCache pre-encoding & 100% interior cache hits.
+        let cache = LiveANEResEncoderCache()
+        let recorder = UtteranceFrameRecorder()
+        recorder.onFiveFrameWindow = { five in
+            cache.enqueueLiveWindow(five, encoder: aneRes)
+        }
+        let baseNs: UInt64 = 5_000_000_000
+        recorder.begin(atNs: baseNs)
+        for (idx, frame) in frames9.enumerated() {
+            recorder.append(frame, timestampNs: baseNs + UInt64(idx) * 40_000_000)
+        }
+        cache.waitForPending()
+        XCTAssertEqual(cache.precomputedCount, 5)
+        let cachedResOut = try aneRes.encodeSequence(frames88x88: frames9, cache: cache)
+        eval(cachedResOut)
+        XCTAssertEqual(cache.hitCount, 5)
+        let cacheParity = metrics(cachedResOut.asArray(Float.self), aneResOut.asArray(Float.self))
+        XCTAssertEqual(cacheParity.maxAbsDiff, 0, accuracy: 1e-7)
+
+        // 4. Masked-bucket ANEAudioEncoder vs unpadded MLX AudioEncoder across odd & multi-bucket lengths.
+        for (melLen, expectedTokens) in [(19, 10), (45, 23)] {
+            let melVals = (0..<(80 * melLen)).map { _ in nextUniform(-1.0, 1.0) }
+            let mel = MLXArray(melVals, [1, 80, melLen])
+            let mlxXa = flamingoLoaded.model.encodeAudio(mel)
+            eval(mlxXa)
+            let aneXa = try XCTUnwrap(try aneAudio.encode(mel: mel, nAudioCtx: tinyConfig.nAudioCtx))
+            eval(aneXa)
+            XCTAssertEqual(aneXa.shape, [1, expectedTokens, tinyConfig.nAudioState])
+            let audioParity = metrics(aneXa.asArray(Float.self), mlxXa.asArray(Float.self))
+            XCTAssertGreaterThan(audioParity.cosine, 0.999, "ANEAudioEncoder L=\(melLen) cosine=\(audioParity.cosine)")
+            XCTAssertLessThan(audioParity.maxAbsDiff, 0.03, "ANEAudioEncoder L=\(melLen) maxAbsDiff=\(audioParity.maxAbsDiff)")
+        }
+
+        // 5. End-to-end MWhisperFlamingoEngine loads both ANE sidecars and matches MLX-only greedy tokens.
+        let tokenizer = try WhisperTokenizer()
+        let aneEngine = try MWhisperFlamingoEngine(weightsURL: flamingoURL, config: tinyConfig, tokenizer: tokenizer)
+        XCTAssertNotNil(aneEngine.aneResEncoder)
+        XCTAssertNotNil(aneEngine.aneAudioEncoder)
+        let mlxEngine = MWhisperFlamingoEngine(model: flamingoLoaded.model, tokenizer: tokenizer)
+
+        let audio = (0..<5_760).map { i in 0.1 * sinf(Float(i) * 0.05) } // 0.36 s -> 9 video frames
+        for mode in [DecodeMode.asr, DecodeMode.avsr] {
+            let opts = DecodeOptions(language: "en", mode: mode, maxNewTokens: 4)
+            let rAne = try aneEngine.decode(audioSamples16k: audio, normalizedVideoFrames88x88: frames9, options: opts)
+            let rMlx = try mlxEngine.decode(audioSamples16k: audio, normalizedVideoFrames88x88: frames9, options: opts)
+            XCTAssertEqual(rAne.generatedTokens, rMlx.generatedTokens, "Token mismatch in \(mode.rawValue)")
+            XCTAssertEqual(rAne.videoFrames, mode == .avsr ? 9 : 0)
+        }
     }
 }

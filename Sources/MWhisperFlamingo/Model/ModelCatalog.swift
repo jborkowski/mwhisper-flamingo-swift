@@ -68,6 +68,22 @@ public enum ModelCatalog {
             expectedBytes: 9_998_540_847
         ),
         ModelCatalogEntry(
+            id: "usr2",
+            title: "USR 2.0 Base+ (English VSR)",
+            url: URL(string: "https://drive.usercontent.google.com/download?id=18vmJjdem5XPOA8bmizybIW5sLJuHMdRR&export=download&confirm=t")!,
+            sourceFilename: "baseplus_high_resource_lrs3vox2.pth",
+            safetensorsFilename: USR2Variant.basePlus.filename,
+            expectedBytes: 1_389_096_590
+        ),
+        ModelCatalogEntry(
+            id: "usr2-huge",
+            title: "USR 2.0 Huge (English VSR)",
+            url: URL(string: "https://drive.usercontent.google.com/download?id=1LzFOTYu45zCLOHGVLQt7pMGjw6jmmo9Y&export=download&confirm=t")!,
+            sourceFilename: "huge_high_resource_lrs2lrs3vox2avsp.pth",
+            safetensorsFilename: USR2Variant.huge.filename,
+            expectedBytes: 7_597_175_714
+        ),
+        ModelCatalogEntry(
             id: "face-landmarker",
             title: "MediaPipe Face Landmarker (D435i)",
             url: URL(string: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task")!,
@@ -362,6 +378,12 @@ private final class ResumableDownloadDelegate: NSObject, URLSessionDataDelegate,
 
         guard status == 200 || status == 206 else {
             failure = ModelDownloaderError.httpError(statusCode: status, url: entry.url)
+            completionHandler(.cancel)
+            return
+        }
+
+        guard http.mimeType != "text/html" else {
+            failure = ModelDownloaderError.networkError("Download unavailable for \(entry.title). Check the host quota or place \(entry.sourceFilename) in the model folder.")
             completionHandler(.cancel)
             return
         }

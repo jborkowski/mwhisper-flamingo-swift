@@ -7,10 +7,11 @@ private func usage() -> Never {
         Usage:
           mwhisper convert --input <ckpt.pt> --output <model.safetensors> [--fp16] [--manifest <path.json>]
           mwhisper decode --weights <model.safetensors> --audio <clip_16k.wav> [--video <mouth_96x96.mp4>] --lang <en|pl|...> --mode <avsr|asr> [--beam <n>] [--zero-video] [--visual-gate-scale <f>] [--verify-visual]
+          mwhisper decode --mode vsr --video <mouth_96x96.mp4> [--weights <usr2.safetensors>]
           mwhisper eval --manifest <manifest.json> [--weights <model.safetensors>] [--lang <en|pl|...>] [--beam <n>] [--output <report.json>]
-          mwhisper live [--weights <model.safetensors>] [--models-dir <dir>] [--lang <en|pl|...>] [--mode <avsr|asr>] [--beam <n>] [--camera <substring>] [--d435-sock <path>] [--headless]
+          mwhisper live [--weights <model.safetensors>] [--models-dir <dir>] [--lang <en|pl|...>] [--mode <avsr|asr|vsr>] [--beam <n>] [--camera <substring>] [--d435-sock <path>] [--headless]
           mwhisper d435-stream --ctrl-sock <path> [--ready <path>]
-          mwhisper download <small|medium|large-v2|large-v2-clean|en-x-large|face-landmarker|all|--list> [--dir <dir>] [--no-convert] [--remove-pt]
+          mwhisper download <usr2|usr2-huge|small|medium|large-v2|large-v2-clean|en-x-large|face-landmarker|all|--list> [--dir <dir>] [--no-convert] [--remove-pt]
           mwhisper permissions [--open-settings] [--always-open-settings]
         \n
         """,
@@ -87,6 +88,21 @@ do {
         }
 
     case "decode":
+        if options["mode"] == "vsr" {
+            guard let path = options["video"] else { usage() }
+            guard (options["lang"] ?? "en") == "en" else { throw RecognitionError.englishOnly }
+            let weights = options["weights"].map(fileURL)
+                ?? ModelPaths.resolveDefaultWeightsURL(explicitDir: directoryURL(options["models-dir"]), mode: .vsr)
+            guard FileManager.default.fileExists(atPath: weights.path) else { throw RecognitionError.requiresUSR }
+            let engine = try USR2Engine(weightsURL: weights)
+            let result = try engine.decode(videoURL: fileURL(path))
+            print("\(engine.variant.name) | English VSR | \(result.videoFrames) frames | greedy")
+            print("Generated tokens: \(result.generatedTokens)")
+            print("Transcript: \(result.text)")
+            print(String(format: "Total: %.3fs | RTF: %.3f | MLX peak: %.0f MiB",
+                         result.totalTimeSec, result.rtf, Double(result.peakMemoryBytes) / 1_048_576))
+            break
+        }
         guard let weightsPath = options["weights"], let audioPath = options["audio"] else {
             usage()
         }
@@ -276,6 +292,7 @@ do {
         usage()
     }
 } catch {
-    fputs("Error: \(error)\n", stderr)
+    let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+    fputs("Error: \(message)\n", stderr)
     exit(1)
 }

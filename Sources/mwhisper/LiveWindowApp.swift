@@ -303,10 +303,14 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     private var previewView: CameraPreviewView!
     private var videoMetricsLabel: NSTextField!
     private var audioDecodeMetricsLabel: NSTextField!
+    private var resourcesLabel: NSTextField!
+    private var previousResources: LiveResources?
+    private let resourceTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
     private var liveCaptionLabel: NSTextField!
     private var statusLabel: NSTextField!
     private var modelPopup: NSPopUpButton!
     private var modelURLs: [URL] = []
+    private var previousModelURL: URL?
     private var isDownloadingModel = false
     private var langPopup: NSPopUpButton!
     private var langOptions: [String] = []
@@ -337,7 +341,12 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         videoMetricsLabel = makeMetricsLabel("Video: waiting for frames…")
         audioDecodeMetricsLabel = makeMetricsLabel("Mic: —  |  Last: —")
 
-        let metricsStack = makeStack([videoMetricsLabel, audioDecodeMetricsLabel], .vertical, alignment: .leading, spacing: 2)
+        resourcesLabel = makeMetricsLabel("Sampling resources…")
+        resourcesLabel.toolTip = "CPU 100% = one core. RAM includes shared MLX allocations. GPU covers the whole Mac. "
+            + "ANE tracker shows mean elapsed time per D435i detection, including expression scores."
+        let metricsStack = makeStack(
+            [videoMetricsLabel, audioDecodeMetricsLabel, resourcesLabel], .vertical, alignment: .leading, spacing: 2
+        )
 
         let metricsBox = NSView()
         metricsBox.wantsLayer = true
@@ -359,14 +368,12 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         langPopup.selectItem(withTitle: initialLang)
 
         modePopup = makePopup(#selector(handleModeChanged))
-        modePopup.addItems(withTitles: ["avsr", "asr"])
-        modePopup.selectItem(at: controller.config.mode == .avsr ? 0 : 1)
+        modePopup.addItems(withTitles: [DecodeMode.avsr, .asr, .vsr].map(\.rawValue))
 
         cameraPopup = makePopup(#selector(handleCameraChanged))
         reloadCameraMenu()
 
         micPopup = makePopup(#selector(handleMicChanged))
-        reloadMicMenu()
 
         let modelRow = makeStack([makeSelectorLabel("Model:"), modelPopup, langPopup, modePopup], .horizontal, alignment: .centerY, spacing: 8)
         let devicesRow = makeStack([makeSelectorLabel("Cam:"), cameraPopup, makeSelectorLabel("Mic:"), micPopup], .horizontal, alignment: .centerY, spacing: 8)
@@ -466,14 +473,15 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             backing: .buffered,
             defer: false
         )
-        window.title = "mwhisper live · \(controller.engine.model.config.presetName)"
-        window.minSize = NSSize(width: 680, height: 660)
+        window.title = "mwhisper live · \(controller.engine.name)"
+        window.minSize = NSSize(width: 680, height: 680)
         window.contentView = contentView
         window.delegate = self
         window.center()
 
         bindCallbacks()
-        updateAudioDecodeMetricsLabel()
+        startResourceMonitor()
+        refreshRecognizerControls()
         installKeyboardMonitor()
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
@@ -532,7 +540,9 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             let title = (stemCounts[stem] ?? 0) > 1
                 ? "\(stem) (\(url.deletingLastPathComponent().lastPathComponent))"
                 : stem
-            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let variant = USR2Variant.allCases.first { $0.filename == url.lastPathComponent }
+            let label = stemCounts[stem] == 1 ? variant.map { "\($0.name) · VSR" } ?? title : title
+            let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
             item.tag = idx
             modelPopup.menu?.addItem(item)
             if url.standardizedFileURL == currentURL {
@@ -669,22 +679,31 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             reloadModelMenu()
             return
         }
-        let targetURL = modelURLs[idx]
-        guard targetURL.standardizedFileURL != controller.config.weightsURL.standardizedFileURL else { return }
-        controller.switchModel(weightsURL: targetURL) { [weak self] result in
+        switchModel(to: modelURLs[idx])
+    }
+
+    private func switchModel(to targetURL: URL, mode: DecodeMode? = nil) {
+        let current = controller.config
+        guard targetURL.standardizedFileURL != current.weightsURL.standardizedFileURL else { return }
+        controller.switchModel(weightsURL: targetURL, mode: mode) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
                 switch result {
                 case .success(let payload):
                     let r = payload.engine.loadReport
-                    let cfg = payload.engine.model.config
+                    let name = payload.engine.name
+                    if payload.engine.visualOnly != (current.mode == .vsr) {
+                        self.previousModelURL = current.weightsURL.standardizedFileURL
+                    }
+                    self.refreshRecognizerControls()
                     logLine(String(
-                        format: "Loaded %d tensors (%d params) in %.2fs | Config: %@",
-                        r.tensorCount, r.totalParams, payload.loadSec, cfg.summary
+                        format: "Loaded %d tensors (%d params) in %.2fs | Config: %@ | Compute: %@",
+                        r.tensorCount, r.totalParams, payload.loadSec, payload.engine.summary, payload.engine.acceleratorSummary
                     ))
-                    self.window.title = "mwhisper live · \(cfg.presetName)"
-                    self.statusLabel.stringValue = String(format: "Loaded %@ in %.2fs", cfg.presetName, payload.loadSec)
+                    self.window.title = "mwhisper live · \(name)"
+                    self.statusLabel.stringValue = String(format: "Loaded %@ in %.2fs", name, payload.loadSec)
                 case .failure(let error):
+                    self.modePopup.selectItem(withTitle: current.mode.rawValue)
                     let msg = "Model switch failed: \(error.localizedDescription)"
                     self.statusLabel.stringValue = msg
                     logLine(msg, error: true)
@@ -692,6 +711,23 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                 self.reloadModelMenu()
             }
         }
+    }
+
+    private func refreshRecognizerControls() {
+        let config = controller.config
+        let visualOnly = controller.engine.visualOnly
+        modePopup.selectItem(withTitle: config.mode.rawValue)
+        langPopup.selectItem(withTitle: config.language)
+        previewView.updateModeLabel("\(config.mode.rawValue) · \(config.language)")
+        levelBar.isHidden = visualOnly
+        if visualOnly {
+            micPopup.removeAllItems()
+            micPopup.addItem(withTitle: "Off")
+        } else {
+            reloadMicMenu()
+        }
+        applyState(controller.state)
+        updateAudioDecodeMetricsLabel()
     }
 
     @objc private func handleLangChanged() {
@@ -705,7 +741,18 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     }
 
     @objc private func handleModeChanged() {
-        let mode: DecodeMode = (modePopup.indexOfSelectedItem == 0) ? .avsr : .asr
+        guard let title = modePopup.titleOfSelectedItem, let mode = DecodeMode(rawValue: title) else { return }
+        if (mode == .vsr) != controller.engine.visualOnly {
+            reloadModelMenu()
+            guard let url = ModelPaths.preferredWeights(for: mode, in: modelURLs, previous: previousModelURL) else {
+                modePopup.selectItem(withTitle: controller.config.mode.rawValue)
+                let model = mode == .vsr ? "USR 2.0" : "Flamingo"
+                statusLabel.stringValue = "Install \(model) from Model → Download Model."
+                return
+            }
+            switchModel(to: url, mode: mode)
+            return
+        }
         controller.setMode(mode)
         previewView.updateModeLabel("\(mode.rawValue) · \(controller.config.language)")
         statusLabel.stringValue = "Mode: \(mode.rawValue)"
@@ -768,6 +815,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     }
 
     @objc private func handleMicChanged() {
+        guard !controller.engine.visualOnly else { return }
         let idx = micPopup.indexOfSelectedItem
         if idx >= micDevices.count {
             reloadMicMenu()
@@ -805,9 +853,28 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     }
 
     private func updateAudioDecodeMetricsLabel() {
+        if controller.engine.visualOnly {
+            audioDecodeMetricsLabel.stringValue = "Mic off · VSR  |  Last: \(lastDecodeSummary)"
+            return
+        }
         let micName = controller.audioCapture.selectedDeviceName
         let dbStr = lastMicDb <= -90 ? "silent" : String(format: "%.0f dB", lastMicDb)
         audioDecodeMetricsLabel.stringValue = "Mic: \(micName) (\(dbStr))  |  Last: \(lastDecodeSummary)"
+    }
+
+    private func startResourceMonitor() {
+        resourceTimer.schedule(deadline: .now(), repeating: .seconds(1), leeway: .milliseconds(100))
+        resourceTimer.setEventHandler { [weak self] in
+            let sample = LiveResources()
+            DispatchQueue.main.async {
+                guard let self, !self.shuttingDown else { return }
+                self.resourcesLabel.stringValue = sample.summary(
+                    since: self.previousResources, trackerMs: self.controller.takeTrackerMeanMilliseconds()
+                )
+                self.previousResources = sample
+            }
+        }
+        resourceTimer.resume()
     }
 
     private func bindCallbacks() {
@@ -844,7 +911,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                 self.liveCaptionLabel.isHidden = false
                 self.liveCaptionLabel.stringValue = String(
                     format: "LIVE (%.1fs, %df, %.2fs): %@",
-                    result.audioDurationSec, result.videoFrames, result.totalTimeSec, result.text
+                    result.durationSec, result.videoFrames, result.totalTimeSec, result.text
                 )
             }
         }
@@ -853,23 +920,15 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             self.utteranceIndex += 1
             let idx = self.utteranceIndex
             let peakMB = Double(result.peakMemoryBytes) / (1024.0 * 1024.0)
-            let dbStr = audio.rmsDb <= -90 ? "silent" : String(format: "%.0f dB", audio.rmsDb)
-            let summary = String(
-                format: "[#%d] (%@/%@, %.2fs audio [%@, %@, HNR %.1fdB], %df vid [held %df, skew %+.0fms], enc %.2fs + dec %.2fs = %.2fs, RTF %.2f, %.0f MB Metal)\n%@\n",
-                idx, result.effectiveMode.rawValue, result.language,
-                result.audioDurationSec, dbStr, audio.regime.rawValue, audio.hnrDb,
-                result.videoFrames, sync.heldFrameCount, sync.startSkewMs,
-                result.encodeTimeSec, result.decodeTimeSec, result.totalTimeSec,
-                result.rtf, peakMB, result.text
-            )
-            print(summary, terminator: "")
+            let summary = result.summary(index: idx, audio: audio, sync: sync)
+            print(summary)
             fflush(stdout)
             DispatchQueue.main.async {
                 self.liveCaptionLabel.isHidden = true
                 self.liveCaptionLabel.stringValue = ""
                 self.lastDecodeSummary = String(
-                    format: "%.2fs [%@ %@] · %df (held %d) · enc %.2fs · dec %.2fs · RTF %.2f · %.0f MB",
-                    result.audioDurationSec, dbStr, audio.regime.rawValue, result.videoFrames, sync.heldFrameCount,
+                    format: "%.2fs [%@] · %df (held %d) · enc %.2fs · dec %.2fs · RTF %.2f · %.0f MB",
+                    result.durationSec, result.effectiveMode.rawValue, result.videoFrames, sync.heldFrameCount,
                     result.encodeTimeSec, result.decodeTimeSec, result.rtf, peakMB
                 )
                 self.updateAudioDecodeMetricsLabel()
@@ -884,6 +943,9 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         if case .idle = state { isIdle = true }
         modelPopup.isEnabled = isIdle
         cameraPopup.isEnabled = isIdle
+        micPopup.isEnabled = isIdle && !controller.engine.visualOnly
+        modePopup.isEnabled = isIdle
+        langPopup.isEnabled = micPopup.isEnabled
         switch state {
         case .idle:
             statusLabel.stringValue = "Ready — press Space or Enter to record"
@@ -895,7 +957,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             recordButton.title = "Stop & Decode"
             recordButton.isEnabled = true
             liveCaptionLabel.isHidden = false
-            liveCaptionLabel.stringValue = "LIVE: listening…"
+            liveCaptionLabel.stringValue = controller.engine.visualOnly ? "LIVE: reading lips…" : "LIVE: listening…"
         case .decoding:
             statusLabel.stringValue = "Decoding…"
             recordButton.title = "Decoding…"
@@ -938,6 +1000,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     private func shutdownCapture() {
         guard !shuttingDown else { return }
         shuttingDown = true
+        resourceTimer.cancel()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil

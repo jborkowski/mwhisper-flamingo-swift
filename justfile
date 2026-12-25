@@ -109,9 +109,10 @@ build:
     codesign --force --sign - --identifier com.mwhisper.live "$app"
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
 
-# Convert PyTorch checkpoint to FP16 safetensors
+# Convert PyTorch checkpoint to FP16 safetensors and compile CoreAI ANE encoder sidecars
 convert input="models/whisper-flamingo_multi-all_small.pt" output="models/mwhisper-flamingo-small-fp16.safetensors":
     ./build/Release/mwhisper convert --input "{{input}}" --output "{{output}}" --fp16
+    @if command -v uv >/dev/null 2>&1 && [[ -f scripts/compile_ane.py ]]; then uv run --script scripts/compile_ane.py "{{output}}"; fi
 
 # List or download and convert mWhisper-Flamingo models (e.g. just download small [~/mwhisper-models])
 download model="list" dir="" *args:
@@ -179,6 +180,9 @@ convert-all dir="":
         exit 1
       fi
       rm -f "$err_log"
+      if command -v uv >/dev/null 2>&1 && [[ -f scripts/compile_ane.py ]]; then
+        uv run --script scripts/compile_ane.py "$out" || echo "Warning: ANE compilation skipped for $out" >&2
+      fi
     done
     if [[ "$found" -eq 0 ]]; then
       echo "No top-level *.pt files found in $target_dir."
@@ -297,7 +301,7 @@ live lang="en" mode="avsr" weights="" *args:
     fi
 
     if [[ "$headless" -eq 1 ]]; then
-      if [[ "{{mode}}" == "avsr" && "$skip_d435" -eq 0 ]] && has_realsense; then
+      if [[ "{{mode}}" != "asr" && "$skip_d435" -eq 0 ]] && has_realsense; then
         authenticate_sudo_for_realsense
       fi
       exec ./build/Release/mwhisper live "${model_args[@]+"${model_args[@]}"}" --lang "{{lang}}" --mode "{{mode}}" "${extra[@]+"${extra[@]}"}"

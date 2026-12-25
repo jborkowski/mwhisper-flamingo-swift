@@ -66,4 +66,10 @@ final class AudioEncoder: Module {
         let projected = videoProjection(videoModel(video.asType(computeDType)))
         return projected * videoProjectionScalar.asType(projected.dtype)
     }
+
+    /// Expects precomputed ResEncoder features `[B, T_v, 512]`, returns `xv` shaped `[B, T_v, nAudioState]`.
+    func forwardVideoFromResNet(_ resnetFeatures: MLXArray) -> MLXArray {
+        let projected = videoProjection(videoModel.forwardFromResNet(resnetFeatures.asType(computeDType)))
+        return projected * videoProjectionScalar.asType(projected.dtype)
+    }
 }

@@ -5,6 +5,7 @@ import MLX
 public enum DecodeMode: String, Sendable, CaseIterable {
     case asr
     case avsr
+    case vsr
 }
 
 public struct DecodeOptions: Sendable {
@@ -91,6 +92,9 @@ public struct DecodeResult: Sendable {
     public let language: String
     public let requestedMode: DecodeMode
     public let effectiveMode: DecodeMode
+    public var durationSec: Double {
+        effectiveMode == .vsr ? Double(videoFrames) / VideoPreprocessor.defaultVideoFPS : audioDurationSec
+    }
     public let audioDurationSec: Double
     public let audioFrames: Int
     public let videoFrames: Int
@@ -111,6 +115,8 @@ public final class MWhisperFlamingoEngine {
     public let model: MWhisperFlamingoModel
     public let tokenizer: WhisperTokenizer
     public let loadReport: WeightLoadReport
+    public let aneResEncoder: ANEResEncoder?
+    public let aneAudioEncoder: ANEAudioEncoder?
 
     public init(
         weightsURL: URL,
@@ -121,28 +127,44 @@ public final class MWhisperFlamingoEngine {
         self.model = loaded.model
         self.tokenizer = try tokenizer ?? WhisperTokenizer()
         self.loadReport = loaded.report
+        self.aneResEncoder = ANEResEncoder.loadOrCompile(for: weightsURL)
+        self.aneAudioEncoder = ANEAudioEncoder.loadOrCompile(for: weightsURL)
     }
 
     public init(
         model: MWhisperFlamingoModel,
         tokenizer: WhisperTokenizer,
-        loadReport: WeightLoadReport = WeightLoadReport(tensorCount: 0, totalParams: 0, dtypeCounts: [:], skippedKeys: [])
+        loadReport: WeightLoadReport = WeightLoadReport(tensorCount: 0, totalParams: 0, dtypeCounts: [:], skippedKeys: []),
+        aneResEncoder: ANEResEncoder? = nil,
+        aneAudioEncoder: ANEAudioEncoder? = nil
     ) {
         self.model = model
         self.tokenizer = tokenizer
         self.loadReport = loadReport
+        self.aneResEncoder = aneResEncoder
+        self.aneAudioEncoder = aneAudioEncoder
     }
 
     public func decode(
         audioSamples16k: [Float],
         normalizedVideoFrames88x88: [[Float]]?,
-        options: DecodeOptions = DecodeOptions()
+        options: DecodeOptions = DecodeOptions(),
+        aneResCache: LiveANEResEncoderCache? = nil
     ) throws -> DecodeResult {
-        try runDecode(audioSamples16k: audioSamples16k, options: options) { targetFrames in
-            normalizedVideoFrames88x88.flatMap {
-                VideoPreprocessor.makeVideoTensor(fromNormalizedFrames88x88: $0, targetFrameCount: targetFrames)
+        try runDecode(
+            audioSamples16k: audioSamples16k,
+            options: options,
+            rawFramesProvider: { targetFrames in
+                guard let frames = normalizedVideoFrames88x88, !frames.isEmpty else { return nil }
+                return Array(frames.prefix(targetFrames))
+            },
+            aneResCache: aneResCache,
+            makeVideoTensor: { targetFrames in
+                normalizedVideoFrames88x88.flatMap {
+                    VideoPreprocessor.makeVideoTensor(fromNormalizedFrames88x88: $0, targetFrameCount: targetFrames)
+                }
             }
-        }
+        )
     }
 
     public func decode(
@@ -191,32 +213,65 @@ public final class MWhisperFlamingoEngine {
     private func runDecode(
         audioSamples16k: [Float],
         options: DecodeOptions,
+        rawFramesProvider: ((_ targetFrames: Int) -> [[Float]]?)? = nil,
+        aneResCache: LiveANEResEncoderCache? = nil,
         makeVideoTensor: (_ targetFrames: Int) throws -> MLXArray?
     ) throws -> DecodeResult {
+        guard options.mode != .vsr else { throw RecognitionError.requiresUSR }
         // Match AudioEncoder's 30 s nAudioCtx cap so >30 s offline clips never send excess video frames.
         let maxAudioSamples = model.config.nAudioCtx * 2 * AudioPreprocessor.hopLength
         let cappedAudioSamples = min(audioSamples16k.count, maxAudioSamples)
         let targetVideoFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: cappedAudioSamples)
 
-        let videoTensor: MLXArray?
+        var rawFrames: [[Float]]?
+        var videoTensor: MLXArray?
         if options.mode == .avsr {
             if options.zeroVideo {
-                videoTensor = MLXArray.zeros([
-                    1, max(1, targetVideoFrames), VideoPreprocessor.cropSize, VideoPreprocessor.cropSize, 1,
-                ])
+                let nFrames = max(1, targetVideoFrames)
+                if aneResEncoder != nil {
+                    rawFrames = Array(repeating: [Float](repeating: 0, count: VideoPreprocessor.cropPixels), count: nFrames)
+                }
+                if aneResEncoder == nil || options.verifyVisualPath {
+                    videoTensor = MLXArray.zeros([1, nFrames, VideoPreprocessor.cropSize, VideoPreprocessor.cropSize, 1])
+                }
             } else {
-                videoTensor = try makeVideoTensor(targetVideoFrames)
+                if aneResEncoder != nil {
+                    rawFrames = rawFramesProvider?(targetVideoFrames)
+                }
+                if rawFrames == nil || options.verifyVisualPath {
+                    videoTensor = try makeVideoTensor(targetVideoFrames)
+                }
             }
-        } else {
-            videoTensor = nil
         }
 
         let tStart = CFAbsoluteTimeGetCurrent()
         let mel = AudioPreprocessor.shared.logMelSpectrogram(audio: audioSamples16k)
         let audioDuration = Double(audioSamples16k.count) / Double(AudioPreprocessor.sampleRate)
 
-        let xa = model.encodeAudio(mel)
-        var xv = videoTensor.map { model.encodeVideo($0) }
+        let xa: MLXArray
+        if let aneAudio = aneAudioEncoder,
+           let aneXa = try? aneAudio.encode(mel: mel, nAudioCtx: model.config.nAudioCtx) {
+            xa = aneXa.asType(model.encoder.computeDType)
+        } else {
+            xa = model.encodeAudio(mel)
+        }
+
+        var xv: MLXArray?
+        let usedVideoFrames: Int
+        if let aneRes = aneResEncoder, let frames = rawFrames ?? videoTensor.map(ANEResEncoder.extractFrames(from:)), !frames.isEmpty {
+            let resnetFeatures = try aneRes.encodeSequence(
+                frames88x88: frames,
+                cache: aneResCache,
+                shouldCancel: options.shouldCancel
+            )
+            xv = model.encodeVideoFromResNet(resnetFeatures)
+            usedVideoFrames = frames.count
+        } else if let videoTensor {
+            xv = model.encodeVideo(videoTensor)
+            usedVideoFrames = videoTensor.dim(1)
+        } else {
+            usedVideoFrames = 0
+        }
         if options.visualGateScale != 1.0, let currentXv = xv {
             xv = currentXv * options.visualGateScale
         }
@@ -277,10 +332,10 @@ public final class MWhisperFlamingoEngine {
             generatedTokens: decoded.tokens,
             language: options.language,
             requestedMode: options.mode,
-            effectiveMode: videoTensor == nil ? .asr : .avsr,
+            effectiveMode: usedVideoFrames == 0 ? .asr : .avsr,
             audioDurationSec: audioDuration,
             audioFrames: mel.dim(2),
-            videoFrames: videoTensor?.dim(1) ?? 0,
+            videoFrames: usedVideoFrames,
             encodeTimeSec: tEncode - tStart,
             decodeTimeSec: tDecode - tEncode,
             totalTimeSec: totalTime,

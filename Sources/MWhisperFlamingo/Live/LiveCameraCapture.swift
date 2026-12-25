@@ -239,6 +239,8 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
     private var preRoll: [TimedMouthFrame] = []
     private var frames: [TimedMouthFrame] = []
     private var isRecording = false
+    /// Invoked outside the lock whenever 5 consecutive live frames are available during recording.
+    public var onFiveFrameWindow: (([[Float]]) -> Void)?
 
     public func begin(atNs fenceNs: UInt64 = MonotonicClock.nowNs()) {
         lock.lock()
@@ -321,8 +323,9 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
         blurOk: Bool = true,
         lipApertureM: Float = 0
     ) -> Int {
+        var windowToEmit: [[Float]]?
+        var callback: (([[Float]]) -> Void)?
         lock.lock()
-        defer { lock.unlock() }
         if let frame, !frame.isEmpty {
             let entry = TimedMouthFrame(
                 timestampNs: timestampNs,
@@ -338,9 +341,18 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
             }
             if isRecording && frames.count < LiveCameraCapture.maxFrames {
                 frames.append(entry)
+                if frames.count >= 5, let cb = onFiveFrameWindow {
+                    windowToEmit = frames.suffix(5).map(\.normalized88x88)
+                    callback = cb
+                }
             }
         }
-        return frames.count
+        let count = frames.count
+        lock.unlock()
+        if let windowToEmit, let callback {
+            callback(windowToEmit)
+        }
+        return count
     }
 
     private static func alignToGrid(

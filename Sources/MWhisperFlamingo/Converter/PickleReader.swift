@@ -329,10 +329,12 @@ public struct PickleReader {
                 stack.append(.list(PickleList(try popMark(opPos))))
 
             case 0x61: // APPEND (a)
-                try appendToList([try pop("APPEND", opPos)], "APPEND", opPos)
+                let item = try pop("APPEND", opPos)
+                try appendToList([item], "APPEND", opPos)
 
             case 0x65: // APPENDS (e)
-                try appendToList(try popMark(opPos), "APPENDS", opPos)
+                let items = try popMark(opPos)
+                try appendToList(items, "APPENDS", opPos)
 
             case 0x7D: // EMPTY_DICT (})
                 stack.append(.dict(PickleDict()))
@@ -349,7 +351,8 @@ public struct PickleReader {
                 try setItems([key, val], "SETITEM", opPos)
 
             case 0x75: // SETITEMS (u)
-                try setItems(try popMark(opPos), "SETITEMS", opPos)
+                let items = try popMark(opPos)
+                try setItems(items, "SETITEMS", opPos)
 
             case 0x8F: // EMPTY_SET
                 stack.append(.set([]))

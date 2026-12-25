@@ -25,13 +25,13 @@ final class ResNetDownsample: Module, UnaryLayer {
 final class ResNetBasicBlock: Module, UnaryLayer {
     let conv1: Conv2d
     let bn1: EvalBatchNorm
-    let relu1: PReLULayer
+    let relu1: VisualActivation
     let conv2: Conv2d
     let bn2: EvalBatchNorm
-    let relu2: PReLULayer
+    let relu2: VisualActivation
     let downsample: ResNetDownsample?
 
-    init(inChannels: Int, outChannels: Int, stride: Int = 1, downsample: ResNetDownsample? = nil) {
+    init(inChannels: Int, outChannels: Int, stride: Int = 1, downsample: ResNetDownsample? = nil, swish: Bool) {
         self.conv1 = Conv2d(
             inputChannels: inChannels,
             outputChannels: outChannels,
@@ -41,7 +41,7 @@ final class ResNetBasicBlock: Module, UnaryLayer {
             bias: false
         )
         self.bn1 = EvalBatchNorm(outChannels)
-        self.relu1 = PReLULayer(outChannels)
+        self.relu1 = VisualActivation(outChannels, swish: swish)
         self.conv2 = Conv2d(
             inputChannels: outChannels,
             outputChannels: outChannels,
@@ -51,7 +51,7 @@ final class ResNetBasicBlock: Module, UnaryLayer {
             bias: false
         )
         self.bn2 = EvalBatchNorm(outChannels)
-        self.relu2 = PReLULayer(outChannels)
+        self.relu2 = VisualActivation(outChannels, swish: swish)
         self.downsample = downsample
     }
 
@@ -67,20 +67,20 @@ final class ResNetTrunk: Module, UnaryLayer {
     let layer3: [ResNetBasicBlock]
     let layer4: [ResNetBasicBlock]
 
-    override init() {
-        self.layer1 = Self.makeLayer(inChannels: 64, outChannels: 64, stride: 1)
-        self.layer2 = Self.makeLayer(inChannels: 64, outChannels: 128, stride: 2)
-        self.layer3 = Self.makeLayer(inChannels: 128, outChannels: 256, stride: 2)
-        self.layer4 = Self.makeLayer(inChannels: 256, outChannels: 512, stride: 2)
+    init(swish: Bool = false) {
+        self.layer1 = Self.makeLayer(inChannels: 64, outChannels: 64, stride: 1, swish: swish)
+        self.layer2 = Self.makeLayer(inChannels: 64, outChannels: 128, stride: 2, swish: swish)
+        self.layer3 = Self.makeLayer(inChannels: 128, outChannels: 256, stride: 2, swish: swish)
+        self.layer4 = Self.makeLayer(inChannels: 256, outChannels: 512, stride: 2, swish: swish)
     }
 
-    private static func makeLayer(inChannels: Int, outChannels: Int, stride: Int) -> [ResNetBasicBlock] {
+    private static func makeLayer(inChannels: Int, outChannels: Int, stride: Int, swish: Bool) -> [ResNetBasicBlock] {
         let ds: ResNetDownsample? = (stride != 1 || inChannels != outChannels)
             ? ResNetDownsample(inChannels: inChannels, outChannels: outChannels, stride: stride)
             : nil
         return [
-            ResNetBasicBlock(inChannels: inChannels, outChannels: outChannels, stride: stride, downsample: ds),
-            ResNetBasicBlock(inChannels: outChannels, outChannels: outChannels, stride: 1, downsample: nil),
+            ResNetBasicBlock(inChannels: inChannels, outChannels: outChannels, stride: stride, downsample: ds, swish: swish),
+            ResNetBasicBlock(inChannels: outChannels, outChannels: outChannels, stride: 1, downsample: nil, swish: swish),
         ]
     }
 
@@ -93,10 +93,10 @@ final class ResNetTrunk: Module, UnaryLayer {
 final class Frontend3D: Module, UnaryLayer {
     @ModuleInfo(key: "0") var conv: Conv3d
     @ModuleInfo(key: "1") var bn: EvalBatchNorm
-    @ModuleInfo(key: "2") var relu: PReLULayer
+    @ModuleInfo(key: "2") var relu: VisualActivation
     private let maxPool = MaxPool3d(kernelSize: [1, 3, 3], stride: [1, 2, 2], padding: [0, 1, 1])
 
-    override init() {
+    init(swish: Bool = false) {
         self._conv.wrappedValue = Conv3d(
             inputChannels: 1,
             outputChannels: 64,
@@ -106,7 +106,7 @@ final class Frontend3D: Module, UnaryLayer {
             bias: false
         )
         self._bn.wrappedValue = EvalBatchNorm(64)
-        self._relu.wrappedValue = PReLULayer(64)
+        self._relu.wrappedValue = VisualActivation(64, swish: swish)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -118,9 +118,9 @@ final class ResEncoder: Module, UnaryLayer {
     let frontend3D: Frontend3D
     let trunk: ResNetTrunk
 
-    override init() {
-        self.frontend3D = Frontend3D()
-        self.trunk = ResNetTrunk()
+    init(swish: Bool = false) {
+        self.frontend3D = Frontend3D(swish: swish)
+        self.trunk = ResNetTrunk(swish: swish)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -142,7 +142,11 @@ final class FeatureExtractorVideo: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        proj(resnet(x))
+        project(resnet(x))
+    }
+
+    func project(_ resnetFeatures: MLXArray) -> MLXArray {
+        proj(resnetFeatures)
     }
 }
 
@@ -247,7 +251,11 @@ final class MAVHuBERTVisualEncoder: Module, UnaryLayer {
     }
 
     func callAsFunction(_ video: MLXArray) -> MLXArray {
-        let featuresVideo = featureExtractorVideo(video)
+        forwardFromResNet(featureExtractorVideo.resnet(video))
+    }
+
+    func forwardFromResNet(_ resnetFeatures: MLXArray) -> MLXArray {
+        let featuresVideo = featureExtractorVideo.project(resnetFeatures)
         let padDim = videoLayerNormDim - featuresVideo.dim(-1)
         var fused = featuresVideo
         if padDim > 0 {

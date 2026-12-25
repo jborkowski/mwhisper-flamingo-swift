@@ -47,7 +47,9 @@ let package = Package(
                 .product(name: "AvsrMouthPipeline", package: "d435-avsr-spike"),
             ],
             resources: [
-                .copy("Resources/multilingual.tiktoken")
+                .copy("Resources/multilingual.tiktoken"),
+                .copy("Resources/usr2-units.txt"),
+                .copy("Resources/usr2-LICENSE.txt")
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5)

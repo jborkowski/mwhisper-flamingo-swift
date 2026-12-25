@@ -4,6 +4,13 @@ import XCTest
 @testable import MWhisperFlamingo
 
 final class ConverterTests: XCTestCase {
+    func testPickleBatchedDictionaryAndListUpdates() throws {
+        var reader = PickleReader(data: Data("}(U\u{1}a]K\u{1}a(K\u{2}K\u{3}eu(U\u{1}bK\u{4}u.".utf8))
+        let dict = try XCTUnwrap(reader.parse().dictValue)
+        XCTAssertEqual(dict["a"]?.listValues?.compactMap(\.intValue), [1, 2, 3])
+        XCTAssertEqual(dict["b"]?.intValue, 4)
+    }
+
     func testFoldWeightNormDim2() throws {
         let g: [Float] = [2, -3, 0.5, 4]
         let v: [Float] = [

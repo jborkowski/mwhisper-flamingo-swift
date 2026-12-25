@@ -45,6 +45,7 @@ public final class LiveD435Capture: RecordingCaptureSource {
 
     private let includePreviewImage: Bool
     private let graph: D435VisionGraphProcessor
+    var trackerTimings: TrackerTimings? { graph.trackerTimings }
     private let mounts = D435MountRegistry()
     private let transport: Transport
     private var workerThread: Thread?

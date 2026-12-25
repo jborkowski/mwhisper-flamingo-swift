@@ -13,6 +13,7 @@ public final class AcceleratedFaceLandmarkDetector: FaceLandmarkDetecting {
     private let landmarker: FaceLandmarker
     private let scores: ([LandmarkPoint], Int, Int) throws -> [BlendshapeScore]
     public let activeDelegate = Delegate.npu
+    fileprivate let timings = TrackerTimings()
 
     public init(modelPath: String) throws {
         guard #available(macOS 27, *), Delegate.isNPUAvailable else {
@@ -41,6 +42,8 @@ public final class AcceleratedFaceLandmarkDetector: FaceLandmarkDetecting {
     }
 
     private func detect(_ image: MPImage, _ width: Int, _ height: Int, _ time: Int) throws -> FaceDetectionOutput {
+        let start = MonotonicClock.nowNs()
+        defer { timings.record(MonotonicClock.nowNs() - start) }
         let result = try landmarker.detect(videoFrame: image, timestampInMilliseconds: time)
         guard let face = result.faceLandmarks.first else { return FaceDetectionOutput(landmarks: []) }
         let points = face.map { LandmarkPoint(x: $0.x, y: $0.y, z: $0.z) }
@@ -573,6 +576,7 @@ public final class D435VisionGraphProcessor {
     public let lipMaskSlotPtr: UnsafeMutablePointer<D435LipMaskSlot>
     public let mouthRoiSlotPtr: UnsafeMutablePointer<D435MouthRoi88Slot>
 
+    var trackerTimings: TrackerTimings? { (detector as? AcceleratedFaceLandmarkDetector)?.timings }
     private let detector: FaceLandmarkDetecting
     private let geometry: MouthGeometryEngine
     private var pacer: FrameRatePacer

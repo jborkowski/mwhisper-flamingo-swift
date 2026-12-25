@@ -57,15 +57,15 @@ public struct LiveSessionConfig: Sendable {
     }
 }
 
-/// Coordinates live camera/mic capture with a persistently loaded `MWhisperFlamingoEngine`,
-/// including single-flight live streaming partial decodes while recording.
 public final class LiveSessionController {
     public static let minimumAudioSamples: Int = 3_200 // 0.2 s at 16 kHz
     public static let minimumStreamingSamples: Int = 8_000 // 0.5 s at 16 kHz
     public static let streamingIntervalSec: Double = 0.8
 
     public private(set) var config: LiveSessionConfig
-    public private(set) var engine: MWhisperFlamingoEngine
+    public private(set) var engine: LiveRecognizer
+    private var flamingoSettings: (language: String, mode: DecodeMode) = ("en", .avsr)
+    private var recordingStartNs: UInt64 = 0
     public let audioCapture: LiveAudioCapture
     public private(set) var videoSource: (any LiveVideoCaptureSource)?
     private var persistentD435Source: LiveD435Capture?
@@ -76,6 +76,7 @@ public final class LiveSessionController {
 
     private let stateLock = NSLock()
     private let decodeQueue = DispatchQueue(label: "mwhisper.live.decode", qos: .userInitiated)
+    private let aneWindowCache = LiveANEResEncoderCache()
     private var _state: LiveSessionState = .idle
     private var recordingGeneration: Int = 0
     private var partialInFlight: Bool = false
@@ -88,16 +89,22 @@ public final class LiveSessionController {
     public var onPartialResult: ((DecodeResult) -> Void)?
     public var onDecodeResult: ((DecodeResult) -> Void)?
     public var onUtteranceResult: ((_ result: DecodeResult, _ audioRmsDb: Float) -> Void)?
-    public var onUtteranceDiagnostics: ((_ result: DecodeResult, _ audio: AudioDiagnostics, _ sync: AVSyncDiagnostics) -> Void)?
+    public var onUtteranceDiagnostics: ((_ result: DecodeResult, _ audio: AudioDiagnostics?, _ sync: AVSyncDiagnostics) -> Void)?
     public var onStatusMessage: ((String) -> Void)?
 
     public var state: LiveSessionState { locked { _state } }
 
-    public init(engine: MWhisperFlamingoEngine, config: LiveSessionConfig) throws {
+    public convenience init(engine: MWhisperFlamingoEngine, config: LiveSessionConfig) throws {
+        try self.init(engine: .flamingo(engine), config: config)
+    }
+
+    public init(engine: LiveRecognizer, config: LiveSessionConfig) throws {
+        guard engine.visualOnly == (config.mode == .vsr) else { throw RecognitionError.requiresUSR }
+        if engine.visualOnly && config.language != "en" { throw RecognitionError.englishOnly }
         self.engine = engine
         self.config = config
         self.audioCapture = LiveAudioCapture()
-        if config.mode == .avsr || config.includePreviewImage {
+        if config.mode != .asr || config.includePreviewImage {
             let makeCamera = {
                 try LiveCameraCapture(
                     cameraQuery: config.cameraQuery,
@@ -133,10 +140,11 @@ public final class LiveSessionController {
             self?.onAudioStats?(level, rmsDb)
         }
         self.videoSource?.onFrame = forwardFrame
+        attachANEPrecomputer(to: self.videoSource)
     }
 
     public func startCapture() throws {
-        try audioCapture.start()
+        if !engine.visualOnly { try audioCapture.start() }
         do {
             try videoSource?.start()
         } catch {
@@ -153,6 +161,10 @@ public final class LiveSessionController {
             parked.stop()
         }
         audioCapture.stop()
+    }
+
+    public func takeTrackerMeanMilliseconds() -> Double? {
+        locked { (videoSource as? LiveD435Capture)?.trackerTimings }?.takeMeanMilliseconds()
     }
 
     public func listVideoDevices() -> [VideoInputDevice] {
@@ -205,6 +217,7 @@ public final class LiveSessionController {
         decodeQueue.async { [weak self] in
             guard let self else { return }
             previousSource?.onFrame = nil
+            (previousSource as? RecordingCaptureSource)?.recorder.onFiveFrameWindow = nil
             if let parkedD435, previousSource === parkedD435 {
                 parkedD435.setPaused(true)
             } else {
@@ -232,6 +245,7 @@ public final class LiveSessionController {
                     newSource = cam
                 }
                 self.locked { self.videoSource = newSource }
+                self.attachANEPrecomputer(to: newSource)
                 self.setState(.idle)
                 completion(.success(newSource.selectedCameraName))
             } catch {
@@ -244,6 +258,7 @@ public final class LiveSessionController {
                     }
                 }
                 self.locked { self.videoSource = previousSource }
+                self.attachANEPrecomputer(to: previousSource)
                 self.setState(.idle)
                 completion(.failure(error))
             }
@@ -253,11 +268,11 @@ public final class LiveSessionController {
     public func setLanguage(_ language: String) {
         let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return }
-        locked { config = config.replacing(language: trimmed) }
+        locked { if !engine.visualOnly { config = config.replacing(language: trimmed) } }
     }
 
     public func setMode(_ mode: DecodeMode) {
-        locked { config = config.replacing(mode: mode) }
+        locked { if !engine.visualOnly && mode != .vsr { config = config.replacing(mode: mode) } }
     }
 
     public func setModelsDir(_ dir: URL?) {
@@ -266,7 +281,8 @@ public final class LiveSessionController {
 
     public func switchModel(
         weightsURL: URL,
-        completion: @escaping (Result<(engine: MWhisperFlamingoEngine, loadSec: Double), Error>) -> Void
+        mode: DecodeMode? = nil,
+        completion: @escaping (Result<(engine: LiveRecognizer, loadSec: Double), Error>) -> Void
     ) {
         stateLock.lock()
         guard _state == .idle else {
@@ -284,12 +300,31 @@ public final class LiveSessionController {
             guard let self else { return }
             do {
                 let t0 = CFAbsoluteTimeGetCurrent()
-                let newEngine = try MWhisperFlamingoEngine(weightsURL: weightsURL)
+                let newEngine = try LiveRecognizer(weightsURL: weightsURL)
+                if let mode, (mode == .vsr) != newEngine.visualOnly { throw RecognitionError.requiresUSR }
+                if newEngine.visualOnly {
+                    guard self.videoSource != nil else { throw RecognitionError.noVideo }
+                    self.audioCapture.stop()
+                } else if self.engine.visualOnly {
+                    do { try self.audioCapture.start() }
+                    catch {
+                        self.audioCapture.stop()
+                        throw error
+                    }
+                }
                 let loadSec = CFAbsoluteTimeGetCurrent() - t0
                 self.locked {
+                    if !self.engine.visualOnly {
+                        self.flamingoSettings = (self.config.language, self.config.mode)
+                    }
                     self.engine = newEngine
-                    self.config = self.config.replacing(weightsURL: weightsURL)
+                    self.config = self.config.replacing(
+                        weightsURL: weightsURL,
+                        language: newEngine.visualOnly ? "en" : self.flamingoSettings.language,
+                        mode: newEngine.visualOnly ? .vsr : (mode ?? self.flamingoSettings.mode)
+                    )
                 }
+                self.aneWindowCache.reset()
                 MLX.Memory.clearCache()
                 self.setState(.idle)
                 completion(.success((newEngine, loadSec)))
@@ -313,7 +348,8 @@ public final class LiveSessionController {
             let gen = recordingGeneration
             partialInFlight = false
             videoSource?.beginUtterance(atNs: fenceNs)
-            audioCapture.beginUtterance(atNs: fenceNs)
+            recordingStartNs = fenceNs
+            if !engine.visualOnly { audioCapture.beginUtterance(atNs: fenceNs) }
             startStreamingTimerLocked(generation: gen)
             stateLock.unlock()
             onStateChange?(.recording(startedAt: started))
@@ -324,11 +360,12 @@ public final class LiveSessionController {
             recordingGeneration += 1
             cancelStreamingTimerLocked()
             let endFenceNs = MonotonicClock.nowNs()
-            let audio = audioCapture.endUtterance(atNs: endFenceNs)
-            let targetFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audio.samples.count)
+            let audio = engine.visualOnly ? nil : audioCapture.endUtterance(atNs: endFenceNs)
+            let targetFrames = audio.map { VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: $0.samples.count) }
+                ?? Self.videoFrameCount(from: recordingStartNs, to: endFenceNs)
             let videoAligned = videoSource?.endUtterance(
-                audioStartNs: audio.startNs,
-                audioEndNs: audio.endNs,
+                audioStartNs: audio?.startNs ?? recordingStartNs,
+                audioEndNs: audio?.endNs ?? endFenceNs,
                 targetFrameCount: targetFrames
             ) ?? (
                 frames: [],
@@ -343,13 +380,18 @@ public final class LiveSessionController {
             let activeEngine = engine
             stateLock.unlock()
 
-            if audio.samples.count < Self.minimumAudioSamples {
+            if activeEngine.visualOnly && videoAligned.frames.isEmpty {
+                setState(.idle)
+                onStatusMessage?(RecognitionError.noVideo.localizedDescription)
+                return false
+            }
+            if (audio.map { $0.samples.count < Self.minimumAudioSamples } ?? (videoAligned.frames.count < 5)) {
                 setState(.idle)
                 onStatusMessage?("Recording too short (<0.2s) — ignored.")
                 return false
             }
 
-            if audio.diagnostics.peak < 0.002 {
+            if let audio, audio.diagnostics.peak < 0.002 {
                 onStatusMessage?(String(
                     format: "Warning: recorded audio is nearly silent (%.0f dB) — check microphone selection.",
                     audio.diagnostics.rmsDb
@@ -361,12 +403,13 @@ public final class LiveSessionController {
                 guard let self else { return }
                 do {
                     let result = try Self.decode(
-                        activeEngine, audio: audio.samples, video: videoAligned.frames,
-                        language: language, mode: mode, beamSize: beamSize
+                        activeEngine, audio: audio?.samples ?? [], video: videoAligned.frames,
+                        language: language, mode: mode, beamSize: beamSize,
+                        aneResCache: self.aneWindowCache
                     )
                     self.setState(.idle)
-                    self.onUtteranceDiagnostics?(result, audio.diagnostics, videoAligned.sync)
-                    self.onUtteranceResult?(result, audio.diagnostics.rmsDb)
+                    self.onUtteranceDiagnostics?(result, audio?.diagnostics, videoAligned.sync)
+                    if let audio { self.onUtteranceResult?(result, audio.diagnostics.rmsDb) }
                     self.onDecodeResult?(result)
                 } catch {
                     self.setState(.idle)
@@ -411,6 +454,11 @@ public final class LiveSessionController {
         }
     }
 
+    static func videoFrameCount(from start: UInt64, to end: UInt64) -> Int {
+        guard end > start else { return 0 }
+        return Int((Double(end - start) * VideoPreprocessor.defaultVideoFPS / 1e9).rounded())
+    }
+
     private func attemptStreamingDecode(generation: Int) {
         stateLock.lock()
         guard case .recording = _state,
@@ -419,13 +467,17 @@ public final class LiveSessionController {
             stateLock.unlock()
             return
         }
-        let audioSnapshot = audioCapture.currentSamplesSnapshot()
-        guard audioSnapshot.count >= Self.minimumStreamingSamples else {
+        let audioSnapshot = engine.visualOnly ? [] : audioCapture.currentSamplesSnapshot()
+        let bounds = engine.visualOnly
+            ? (startNs: recordingStartNs, endNs: MonotonicClock.nowNs())
+            : audioCapture.currentUtteranceBoundsNs()
+        let targetFrames = engine.visualOnly
+            ? Self.videoFrameCount(from: bounds.startNs, to: bounds.endNs)
+            : VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audioSnapshot.count)
+        guard engine.visualOnly ? targetFrames >= 13 : audioSnapshot.count >= Self.minimumStreamingSamples else {
             stateLock.unlock()
             return
         }
-        let bounds = audioCapture.currentUtteranceBoundsNs()
-        let targetFrames = VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: audioSnapshot.count)
         let videoSnapshot = videoSource?.currentRecordedFramesSnapshot(
             audioStartNs: bounds.startNs,
             audioEndNs: bounds.endNs,
@@ -446,30 +498,41 @@ public final class LiveSessionController {
             }
             guard let result = try? Self.decode(
                 activeEngine, audio: audioSnapshot, video: videoSnapshot,
-                language: language, mode: mode, beamSize: 1, shouldCancel: shouldCancel
+                language: language, mode: mode, beamSize: 1,
+                shouldCancel: shouldCancel, aneResCache: self.aneWindowCache
             ), self.isRecording(generation: generation) else { return }
             self.onPartialResult?(result)
         }
     }
 
+    private func attachANEPrecomputer(to source: (any LiveVideoCaptureSource)?) {
+        guard let recording = source as? RecordingCaptureSource else { return }
+        recording.recorder.onFiveFrameWindow = { [weak self] fiveFrames in
+            guard let self, let ane = self.locked({ self.engine.aneResEncoder }) else { return }
+            self.aneWindowCache.enqueueLiveWindow(fiveFrames, encoder: ane)
+        }
+    }
+
     private static func decode(
-        _ engine: MWhisperFlamingoEngine,
+        _ engine: LiveRecognizer,
         audio: [Float],
         video: [[Float]],
         language: String,
         mode: DecodeMode,
         beamSize: Int = 1,
-        shouldCancel: (@Sendable () -> Bool)? = nil
+        shouldCancel: (@Sendable () -> Bool)? = nil,
+        aneResCache: LiveANEResEncoderCache? = nil
     ) throws -> DecodeResult {
         try engine.decode(
-            audioSamples16k: audio,
-            normalizedVideoFrames88x88: mode == .avsr ? video : nil,
+            audio: audio,
+            video: video,
             options: DecodeOptions(
                 language: language,
                 mode: mode,
                 beamSize: beamSize,
                 shouldCancel: shouldCancel
-            )
+            ),
+            aneResCache: aneResCache
         )
     }
 

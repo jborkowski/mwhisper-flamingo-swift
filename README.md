@@ -1,6 +1,6 @@
 # mwhisper-flamingo-swift
 
-Native Swift + MLX Apple Silicon inference engine and live macOS app (`MWhisperLive.app`) for `mWhisper-Flamingo` audio-visual speech recognition (AVSR) and ASR.
+Native Swift + MLX Apple Silicon inference engine and live macOS app (`MWhisperLive.app`) for `mWhisper-Flamingo` audio-visual speech recognition (AVSR), ASR, and USR 2.0 visual-only speech recognition (VSR).
 
 - Auto-detects checkpoint dimensions (`Small`, `Medium`, and `Large-V2`) from tensor shapes — no `--size` flag required.
 - Integrates Intel RealSense D435i RGB-D 3D mouth tracking via [`d435-avsr-spike`](https://github.com/jborkowski/d435-avsr-spike) (`AvsrMouthPipeline`), with automatic fallback to AVFoundation cameras (built-in, external, or Continuity Camera).
@@ -35,7 +35,7 @@ If `face_landmarker.task` is not found in `MWHISPER_MODELS_DIR`, `./models/`, or
 
 ### Downloading Models
 
-Download official MIT CSAIL checkpoints (resumable via `.dl_parts/`) with automatic FP16 `.safetensors` conversion:
+Downloads resume from `.dl_parts/` and convert automatically to FP16 `.safetensors`.
 
 ```bash
 just download                                    # List available models and install status
@@ -63,6 +63,32 @@ Convert a single checkpoint:
 just convert ~/mwhisper-models/whisper-flamingo_multi-all_small.pt ~/mwhisper-models/mwhisper-flamingo-small-fp16.safetensors
 ```
 
+## Silent English lipreading with USR 2.0
+
+```bash
+just download usr2 models
+just live en vsr
+```
+
+Choose **vsr** from the mode dropdown. The app loads **USR 2.0 Base+** first and turns the microphone off. Press Space to start and stop. Switching to **avsr** or **asr** restores Flamingo and its previous language. The app remembers the last model used for each family while the window is open.
+
+Choose **USR 2.0 Huge** from the model picker to try the larger model. Both models are available under **Model → Download Model**. To launch Huge directly, run
+
+```bash
+just download usr2-huge models
+just live en vsr models/usr2-huge-fp16.safetensors
+```
+
+Both sizes use the [fine-tuned high-resource checkpoints](https://github.com/ahaliassos/usr2#pretrained-models) and the same English vocabulary. The Swift converter keeps the visual encoder and attention decoder. MLX runs greedy decoding (beam 1, CTC weight 0). The D435i uses the existing ANE tracker. A recording can be up to 30 seconds.
+
+If Google Drive limits downloads, put the original [Base+](https://drive.google.com/file/d/18vmJjdem5XPOA8bmizybIW5sLJuHMdRR/view) or [Huge](https://drive.google.com/file/d/1LzFOTYu45zCLOHGVLQt7pMGjw6jmmo9Y/view) file in `models/` with its original filename. Rerun the corresponding download command to convert it locally.
+
+For offline VSR, provide a 25 fps mouth crop (96×96 or 88×88). No audio track is needed.
+
+```bash
+./build/Release/mwhisper decode --mode vsr --video mouth.mp4 --models-dir models
+```
+
 ## Running Live
 
 Run `just live` **without** `sudo` (macOS blocks Microphone access for `root`; `just live` authenticates `sudo` only for the D435i USB capture helper):
@@ -80,7 +106,8 @@ just live en avsr "" --headless                  # Terminal-only mode (Space/Ent
 ### Live UI Controls
 
 - **Model selector** — lists all discovered `.safetensors` models across configured search paths, plus **Choose Models Folder…** and **Refresh Models…**.
-- **Language / Mode** — switch language (`en`, `pl`, `de`, `es`, `fr`, `it`, `pt`, `ru`, `ar`, `el`) and mode (`avsr` / `asr`) live.
+- **Language / Mode** — switch language (`en`, `pl`, `de`, `es`, `fr`, `it`, `pt`, `ru`, `ar`, `el`) and mode (`avsr` / `asr` / `vsr`) while idle. VSR fixes the language to English.
+- **Resources** — the live row updates once a second. App CPU uses 100% per core. RAM is the app’s physical footprint and excludes the camera helper. Mac GPU covers the whole machine. MLX shows active allocations in shared memory. ANE tracker reports average D435i detection time including framework and expression processing. A dash means no sample is available.
 - **Cam:** — switch live between Intel RealSense D435i (RGB-D 3D) and any AVFoundation camera (with **Refresh Cameras…**). When switching away from a D435i FIFO stream and back, the stream stays paused/warm for instant switching.
 - **Mic:** — select any CoreAudio input device live (with **Refresh Mics…**); inactive default inputs (such as Corsair `Capture Inactive`) are skipped automatically.
 - **Push-to-talk & streaming** — press `Space` or `Enter` (or click **Start Recording**) to record and stop; partial `LIVE:` captions stream every ~0.8 s alongside video FPS, pose/depth, mic dB, decode timing, RTF, and peak Metal memory metrics.
@@ -100,5 +127,5 @@ just run                                         # Decode demo clip (checks ./mo
 just eval manifest.json ~/mwhisper-models/mwhisper-flamingo-small-fp16.safetensors en 5
 ```
 
-- **No `.vsr` mode on Whisper-Flamingo:** `mWhisper-Flamingo` supports `.asr` and `.avsr` only. Pure `0 dB` VSR hits an 11-viseme homophene ceiling (`17.6%–24.7%` LRS3, `47.0%–73.7%` WildVSR); for soft `30–50 dB SPL` whispered speech, live sessions stratify `voiced` vs `whispered` (HNR dB) and guard against PTT click dynamic-range compression.
+- **Recognition modes** — Flamingo handles ASR and AVSR. USR 2.0 handles English VSR. A 0 dB SNR test still includes speech audio.
 - **D435i macOS Signal Graph:** `mwhisper d435-stream --ctrl-sock <path>` runs minimal `UID 0` capture + `rs2::align` over an unlinked `0600` SHM SPSC ring (`AF_UNIX` `SCM_RIGHTS`), keeping MediaPipe, 3D pose (`/vision/face_pose_3d`), metric 3D lip landmarks (`/vision/landmarks_3d`), semantic depth/lip masks (`/vision/lip_mask`), and `25 fps` `/avsr/mouth_roi_88` unprivileged inside `MWhisperLive.app` with `CLOCK_UPTIME_RAW` alignment (`mHostTime` domain) and lazy mount pause (`0%` capture burn when paused).

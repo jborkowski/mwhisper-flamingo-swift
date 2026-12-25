@@ -44,15 +44,16 @@ final class EvalBatchNorm: Module, UnaryLayer {
     }
 }
 
-final class PReLULayer: Module, UnaryLayer {
-    let weight: MLXArray
+final class VisualActivation: Module, UnaryLayer {
+    let weight: MLXArray?
 
-    init(_ channels: Int) {
-        self.weight = MLXArray.ones([channels]) * Float(0.25)
+    init(_ channels: Int, swish: Bool) {
+        weight = swish ? nil : MLXArray.ones([channels]) * Float(0.25)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        MLXNN.prelu(x, alpha: weight.asType(x.dtype))
+        guard let weight else { return silu(x) }
+        return MLXNN.prelu(x, alpha: weight.asType(x.dtype))
     }
 }
 
@@ -109,10 +110,10 @@ final class WhisperMultiHeadAttention: Module {
     let out: Linear
     let nHead: Int
 
-    init(width: Int, heads: Int) {
+    init(width: Int, heads: Int, keyBias: Bool = false) {
         self.nHead = heads
         self.query = Linear(width, width, bias: true)
-        self.key = Linear(width, width, bias: false)
+        self.key = Linear(width, width, bias: keyBias)
         self.value = Linear(width, width, bias: true)
         self.out = Linear(width, width, bias: true)
     }
