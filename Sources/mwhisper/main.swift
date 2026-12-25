@@ -7,7 +7,7 @@ private func usage() -> Never {
         Usage:
           mwhisper convert --input <ckpt.pt> --output <model.safetensors> [--fp16] [--manifest <path.json>]
           mwhisper decode --weights <model.safetensors> --audio <clip_16k.wav> [--video <mouth_96x96.mp4>] --lang <en|pl|...> --mode <avsr|asr> [--verify-visual]
-          mwhisper live [--weights <model.safetensors>] [--lang <en|pl|...>] [--mode <avsr|asr>] [--camera <substring>] [--headless]
+          mwhisper live [--weights <model.safetensors>] [--models-dir <dir>] [--lang <en|pl|...>] [--mode <avsr|asr>] [--camera <substring>] [--headless]
           mwhisper permissions [--open-settings] [--always-open-settings]
         \n
         """,
@@ -66,10 +66,10 @@ do {
         guard let inputPath = options["input"], let outputPath = options["output"] else {
             usage()
         }
-        let manifestURL = options["manifest"].map { URL(fileURLWithPath: $0) }
+        let manifestURL = options["manifest"].map { URL(fileURLWithPath: ModelPaths.expandTilde($0)) }
         let manifest = try SafetensorsConverter.convert(.init(
-            inputURL: URL(fileURLWithPath: inputPath),
-            outputURL: URL(fileURLWithPath: outputPath),
+            inputURL: URL(fileURLWithPath: ModelPaths.expandTilde(inputPath)),
+            outputURL: URL(fileURLWithPath: ModelPaths.expandTilde(outputPath)),
             manifestURL: manifestURL,
             fp16: flags.contains("fp16")
         ))
@@ -88,12 +88,12 @@ do {
             fputs("Invalid --mode '\(modeStr)' (expected avsr or asr)\n", stderr)
             exit(1)
         }
-        let videoURL = options["video"].map { URL(fileURLWithPath: $0) }
-        let noiseURL = options["noise"].map { URL(fileURLWithPath: $0) }
+        let videoURL = options["video"].map { URL(fileURLWithPath: ModelPaths.expandTilde($0)) }
+        let noiseURL = options["noise"].map { URL(fileURLWithPath: ModelPaths.expandTilde($0)) }
         let snrDb = options["snr"].flatMap { Float($0) }
 
         let tLoad0 = CFAbsoluteTimeGetCurrent()
-        let engine = try MWhisperFlamingoEngine(weightsURL: URL(fileURLWithPath: weightsPath))
+        let engine = try MWhisperFlamingoEngine(weightsURL: URL(fileURLWithPath: ModelPaths.expandTilde(weightsPath)))
         let loadSec = CFAbsoluteTimeGetCurrent() - tLoad0
 
         let r = engine.loadReport
@@ -107,7 +107,7 @@ do {
         }
 
         let result = try engine.decode(
-            audioURL: URL(fileURLWithPath: audioPath),
+            audioURL: URL(fileURLWithPath: ModelPaths.expandTilde(audioPath)),
             videoURL: videoURL,
             noiseURL: noiseURL,
             snrDb: snrDb,

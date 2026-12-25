@@ -1,6 +1,15 @@
 {
-  "originHash" : "ce0623d69ec0131926cb6877bc4ed8faacc50315b71bff07b7bcb9d93d1b4cfc",
+  "originHash" : "57be8684bbce804b73a6e7feea7ec91f6eb3482f249e0bf013627d9448cf3692",
   "pins" : [
+    {
+      "identity" : "d435-avsr-spike",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/jborkowski/d435-avsr-spike.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "7f44d767491e226a6de6fafad618ae45b2331b66"
+      }
+    },
     {
       "identity" : "mlx-swift",
       "kind" : "remoteSourceControl",

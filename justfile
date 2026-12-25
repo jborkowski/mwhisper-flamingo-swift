@@ -42,22 +42,45 @@ build:
           cp -R "$fw" "$dst/$fw_name"
         done
       done
+      chmod -R u+w "$dst"
     }
     stage_frameworks "$out/Frameworks"
     stage_frameworks "$app/Contents/Frameworks"
 
     mkdir -p models
-    if [[ ! -f "models/face_landmarker.task" ]]; then
+    expand_tilde() {
+      local p="$1"
+      if [[ "$p" == "~" ]]; then
+        printf '%s\n' "$HOME"
+      elif [[ "$p" == "~/"* ]]; then
+        printf '%s\n' "$HOME/${p#~/}"
+      else
+        printf '%s\n' "$p"
+      fi
+    }
+    face_task=""
+    if [[ -n "${MWHISPER_MODELS_DIR:-}" ]]; then
+      env_dir="$(expand_tilde "${MWHISPER_MODELS_DIR%%:*}")"
+      [[ -f "$env_dir/face_landmarker.task" ]] && face_task="$env_dir/face_landmarker.task"
+    fi
+    if [[ -z "$face_task" && -f "models/face_landmarker.task" ]]; then
+      face_task="models/face_landmarker.task"
+    fi
+    if [[ -z "$face_task" && -f "$HOME/mwhisper-models/face_landmarker.task" ]]; then
+      face_task="$HOME/mwhisper-models/face_landmarker.task"
+    fi
+    if [[ -z "$face_task" ]]; then
       tmp_task="$(mktemp models/face_landmarker.task.tmp.XXXXXX)"
       if curl -fsSL "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" -o "$tmp_task"; then
         mv "$tmp_task" "models/face_landmarker.task"
+        face_task="models/face_landmarker.task"
       else
         rm -f "$tmp_task"
         echo "Warning: could not download models/face_landmarker.task" >&2
       fi
     fi
-    if [[ -f "models/face_landmarker.task" ]]; then
-      cp "models/face_landmarker.task" "$app/Contents/Resources/face_landmarker.task"
+    if [[ -n "$face_task" && -f "$face_task" ]]; then
+      cp "$face_task" "$app/Contents/Resources/face_landmarker.task"
     fi
 
     cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -97,24 +120,47 @@ build:
 convert input="models/whisper-flamingo_multi-all_small.pt" output="models/mwhisper-flamingo-small-fp16.safetensors":
     ./build/Release/mwhisper convert --input "{{input}}" --output "{{output}}" --fp16
 
-# Convert every complete top-level models/*.pt checkpoint into FP16 safetensors
-convert-all:
+# Convert every complete top-level *.pt checkpoint in a models directory into FP16 safetensors
+convert-all dir="":
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ ! -x ./build/Release/mwhisper ]]; then
       just build
     fi
+    expand_tilde() {
+      local p="$1"
+      if [[ "$p" == "~" ]]; then
+        printf '%s\n' "$HOME"
+      elif [[ "$p" == "~/"* ]]; then
+        printf '%s\n' "$HOME/${p#~/}"
+      else
+        printf '%s\n' "$p"
+      fi
+    }
     shopt -s nullglob
+    target_dir=""
+    if [[ -n "{{dir}}" ]]; then
+      target_dir="$(expand_tilde "{{dir}}")"
+    elif [[ -n "${MWHISPER_MODELS_DIR:-}" ]]; then
+      target_dir="$(expand_tilde "${MWHISPER_MODELS_DIR%%:*}")"
+    else
+      target_dir="models"
+      local_pts=(models/*.pt)
+      home_pts=("$HOME/mwhisper-models"/*.pt)
+      if [[ "${#local_pts[@]}" -eq 0 && "${#home_pts[@]}" -gt 0 ]]; then
+        target_dir="$HOME/mwhisper-models"
+      fi
+    fi
     found=0
-    for pt in models/*.pt; do
+    for pt in "$target_dir"/*.pt; do
       [[ -f "$pt" ]] || continue
       found=1
       base="$(basename "$pt" .pt)"
       if [[ "$base" == whisper-flamingo_multi-all_* ]]; then
         size="${base#whisper-flamingo_multi-all_}"
-        out="models/mwhisper-flamingo-${size}-fp16.safetensors"
+        out="$target_dir/mwhisper-flamingo-${size}-fp16.safetensors"
       else
-        out="models/${base}-fp16.safetensors"
+        out="$target_dir/${base}-fp16.safetensors"
       fi
       if [[ -s "$out" ]]; then
         echo "Skipping already converted: $pt -> $out"
@@ -135,12 +181,36 @@ convert-all:
       rm -f "$err_log"
     done
     if [[ "$found" -eq 0 ]]; then
-      echo "No top-level models/*.pt files found."
+      echo "No top-level *.pt files found in $target_dir."
     fi
 
 # Run audio+video decode on a demo clip
 run audio="models/demo/muavic_en_aoGJP02CtPA_00002.wav" video="models/demo/muavic_en_aoGJP02CtPA_00002.mp4" lang="en" weights="models/mwhisper-flamingo-small-fp16.safetensors":
-    ./build/Release/mwhisper decode --weights "{{weights}}" --audio "{{audio}}" --video "{{video}}" --lang "{{lang}}" --mode avsr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    expand_tilde() {
+      local p="$1"
+      if [[ "$p" == "~" ]]; then
+        printf '%s\n' "$HOME"
+      elif [[ "$p" == "~/"* ]]; then
+        printf '%s\n' "$HOME/${p#~/}"
+      else
+        printf '%s\n' "$p"
+      fi
+    }
+    w="$(expand_tilde "{{weights}}")"
+    if [[ "$w" == "models/mwhisper-flamingo-small-fp16.safetensors" && ! -f "$w" ]]; then
+      if [[ -n "${MWHISPER_MODELS_DIR:-}" ]]; then
+        env_dir="$(expand_tilde "${MWHISPER_MODELS_DIR%%:*}")"
+        if [[ -f "$env_dir/mwhisper-flamingo-small-fp16.safetensors" ]]; then
+          w="$env_dir/mwhisper-flamingo-small-fp16.safetensors"
+        fi
+      fi
+      if [[ ! -f "$w" && -f "$HOME/mwhisper-models/mwhisper-flamingo-small-fp16.safetensors" ]]; then
+        w="$HOME/mwhisper-models/mwhisper-flamingo-small-fp16.safetensors"
+      fi
+    fi
+    ./build/Release/mwhisper decode --weights "$w" --audio "{{audio}}" --video "{{video}}" --lang "{{lang}}" --mode avsr
 
 # Register MWhisperLive.app, request Camera/Mic access, and open Privacy settings if needed
 register:
@@ -165,17 +235,28 @@ open-settings:
     open "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
 
 # Run live D435i (or webcam fallback) + microphone push-to-talk transcription
-live lang="en" mode="avsr" weights="models/mwhisper-flamingo-small-fp16.safetensors" *args:
+live lang="en" mode="avsr" weights="" *args:
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
       echo "Run 'just live' without sudo — macOS blocks Microphone access for root. 'just live' elevates only the D435i USB capture helper." >&2
       exit 1
     fi
+    expand_tilde() {
+      local p="$1"
+      if [[ "$p" == "~" ]]; then
+        printf '%s\n' "$HOME"
+      elif [[ "$p" == "~/"* ]]; then
+        printf '%s\n' "$HOME/${p#~/}"
+      else
+        printf '%s\n' "$p"
+      fi
+    }
     extra=({{args}})
     headless=0
     skip_d435=0
     expect_camera=0
+    has_models_dir_flag=0
     for a in "${extra[@]+"${extra[@]}"}"; do
       if [[ "$expect_camera" -eq 1 ]]; then
         lc="$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')"
@@ -189,6 +270,8 @@ live lang="en" mode="avsr" weights="models/mwhisper-flamingo-small-fp16.safetens
         headless=1
       elif [[ "$a" == "--camera" ]]; then
         expect_camera=1
+      elif [[ "$a" == "--models-dir" ]]; then
+        has_models_dir_flag=1
       fi
     done
 
@@ -196,9 +279,24 @@ live lang="en" mode="avsr" weights="models/mwhisper-flamingo-small-fp16.safetens
     if [[ ! -d "$app" ]]; then
       just build
     fi
+
+    model_args=()
     weights="{{weights}}"
-    if [[ "$weights" != /* ]]; then
-      weights="$(pwd)/$weights"
+    if [[ -n "$weights" ]]; then
+      weights="$(expand_tilde "$weights")"
+      if [[ "$weights" != /* ]]; then
+        weights="$(pwd)/$weights"
+      fi
+      model_args+=(--weights "$weights")
+    fi
+    if [[ "$has_models_dir_flag" -eq 0 && -n "${MWHISPER_MODELS_DIR:-}" ]]; then
+      models_dir="$(expand_tilde "${MWHISPER_MODELS_DIR%%:*}")"
+      if [[ -n "$models_dir" ]]; then
+        if [[ "$models_dir" != /* ]]; then
+          models_dir="$(pwd)/$models_dir"
+        fi
+        model_args+=(--models-dir "$models_dir")
+      fi
     fi
 
     if [[ "$headless" -eq 1 ]]; then
@@ -210,7 +308,7 @@ live lang="en" mode="avsr" weights="models/mwhisper-flamingo-small-fp16.safetens
           fi
         fi
       fi
-      exec ./build/Release/mwhisper live --weights "$weights" --lang "{{lang}}" --mode "{{mode}}" "${extra[@]+"${extra[@]}"}"
+      exec ./build/Release/mwhisper live "${model_args[@]+"${model_args[@]}"}" --lang "{{lang}}" --mode "{{mode}}" "${extra[@]+"${extra[@]}"}"
     fi
 
     tmp_dir="$(mktemp -d)"
@@ -269,7 +367,7 @@ live lang="en" mode="avsr" weights="models/mwhisper-flamingo-small-fp16.safetens
 
     tail -n +1 -f "$tmp_log" &
     tail_pid=$!
-    open -n -W --stdout "$tmp_log" --stderr "$tmp_log" "$app" --args live --weights "$weights" --lang "{{lang}}" --mode "{{mode}}" "${d435_args[@]+"${d435_args[@]}"}" "${extra[@]+"${extra[@]}"}"
+    open -n -W --stdout "$tmp_log" --stderr "$tmp_log" "$app" --args live "${model_args[@]+"${model_args[@]}"}" --lang "{{lang}}" --mode "{{mode}}" "${d435_args[@]+"${d435_args[@]}"}" "${extra[@]+"${extra[@]}"}"
     sleep 0.2
 
 # Run unit and preflight verification tests with Metal support

@@ -1,0 +1,83 @@
+# mwhisper-flamingo-swift
+
+Native Swift + MLX Apple Silicon inference engine and live macOS app (`MWhisperLive.app`) for `mWhisper-Flamingo` audio-visual speech recognition (AVSR) and ASR.
+
+- Auto-detects checkpoint dimensions (`Small`, `Medium`, and `Large-V2`) from tensor shapes — no `--size` flag required.
+- Integrates Intel RealSense D435i RGB-D 3D mouth tracking via [`d435-avsr-spike`](https://github.com/jborkowski/d435-avsr-spike) (`AvsrMouthPipeline`), with automatic fallback to AVFoundation cameras (built-in, external, or Continuity Camera).
+
+## Requirements
+
+- macOS 14+ on Apple Silicon (`arm64`)
+- Xcode / Swift 6.0+
+- [`just`](https://github.com/casey/just)
+- Optional: Intel RealSense D435i (`sudo` is used only for the D435i USB capture helper)
+
+## Build, Permissions & Tests
+
+```bash
+just build      # Build Release binary, stage frameworks/face_landmarker.task, sign MWhisperLive.app
+just register   # Register MWhisperLive.app and prompt for Camera & Microphone access
+just test       # Build and run the XCTest suite
+```
+
+## Model Paths & Conversion
+
+Both `.safetensors` weights and `face_landmarker.task` are discovered in priority order:
+
+1. `--models-dir <dir>` (CLI flag; supports `~`)
+2. `MWHISPER_MODELS_DIR` environment variable (supports `~` and `:`-separated directories)
+3. Folder chosen via **Model → Choose Models Folder…** in `MWhisperLive.app` (persisted in `UserDefaults`)
+4. `./models/` (and up to 4 parent directories from `MWhisperLive.app`)
+5. `~/mwhisper-models/`
+
+If `face_landmarker.task` is not found in `MWHISPER_MODELS_DIR`, `./models/`, or `~/mwhisper-models/`, `just build` downloads it from Google MediaPipe into `models/face_landmarker.task` and bundles it into `MWhisperLive.app/Contents/Resources/`.
+
+### Converting PyTorch Checkpoints
+
+Convert every complete `*.pt` checkpoint in a directory to FP16 `.safetensors` (skips already-converted files and incomplete downloads):
+
+```bash
+just convert-all                                 # Uses ./models (or ~/mwhisper-models if ./models has no .pt)
+just convert-all ~/mwhisper-models               # Convert a specific directory
+MWHISPER_MODELS_DIR=~/mwhisper-models just convert-all
+```
+
+Convert a single checkpoint:
+
+```bash
+just convert ~/mwhisper-models/whisper-flamingo_multi-all_small.pt ~/mwhisper-models/mwhisper-flamingo-small-fp16.safetensors
+```
+
+## Running Live
+
+Run `just live` **without** `sudo` (macOS blocks Microphone access for `root`; `just live` authenticates `sudo` only for the D435i USB capture helper):
+
+```bash
+just live                                        # Auto-picks model and D435i (or system camera fallback)
+MWHISPER_MODELS_DIR=~/mwhisper-models just live  # Point at a custom models directory
+just live pl avsr                                # Start in Polish (pl) with AVSR
+just live en asr                                 # Start in English (en) with ASR
+just live en avsr "" --models-dir ~/mwhisper-models
+just live en avsr "" --camera "FaceTime"         # Skip D435i and pick an AVFoundation camera
+just live en avsr "" --headless                  # Terminal-only mode (Space/Enter to record, q to quit)
+```
+
+### Live UI Controls
+
+- **Model selector** — lists all discovered `.safetensors` models across configured search paths, plus **Choose Models Folder…** and **Refresh Models…**.
+- **Language / Mode** — switch language (`en`, `pl`, `de`, `es`, `fr`, `it`, `pt`, `ru`, `ar`, `el`) and mode (`avsr` / `asr`) live.
+- **Cam:** — switch live between Intel RealSense D435i (RGB-D 3D) and any AVFoundation camera (with **Refresh Cameras…**). When switching away from a D435i FIFO stream and back, the stream stays paused/warm for instant switching.
+- **Mic:** — select any CoreAudio input device live (with **Refresh Mics…**); inactive default inputs (such as Corsair `Capture Inactive`) are skipped automatically.
+- **Push-to-talk & streaming** — press `Space` or `Enter` (or click **Start Recording**) to record and stop; partial `LIVE:` captions stream every ~0.8 s alongside video FPS, pose/depth, mic dB, decode timing, RTF, and peak Metal memory metrics.
+
+## Offline Decoding
+
+```bash
+just run                                         # Decode demo clip (checks ./models, MWHISPER_MODELS_DIR, ~/mwhisper-models)
+./build/Release/mwhisper decode \
+  --weights ~/mwhisper-models/mwhisper-flamingo-small-fp16.safetensors \
+  --audio models/demo/muavic_en_aoGJP02CtPA_00002.wav \
+  --video models/demo/muavic_en_aoGJP02CtPA_00002.mp4 \
+  --lang en \
+  --mode avsr
+```

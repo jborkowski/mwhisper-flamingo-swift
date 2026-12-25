@@ -14,6 +14,7 @@ public struct LiveSessionConfig: Sendable {
     public let mode: DecodeMode
     public let cameraQuery: String?
     public let d435PipePath: String?
+    public let modelsDir: URL?
     public let includePreviewImage: Bool
 
     public init(
@@ -22,6 +23,7 @@ public struct LiveSessionConfig: Sendable {
         mode: DecodeMode = .avsr,
         cameraQuery: String? = nil,
         d435PipePath: String? = nil,
+        modelsDir: URL? = nil,
         includePreviewImage: Bool = true
     ) {
         self.weightsURL = weightsURL
@@ -29,6 +31,7 @@ public struct LiveSessionConfig: Sendable {
         self.mode = mode
         self.cameraQuery = cameraQuery
         self.d435PipePath = d435PipePath
+        self.modelsDir = modelsDir
         self.includePreviewImage = includePreviewImage
     }
 }
@@ -284,6 +287,7 @@ public final class LiveSessionController {
             mode: c.mode,
             cameraQuery: c.cameraQuery,
             d435PipePath: c.d435PipePath,
+            modelsDir: c.modelsDir,
             includePreviewImage: c.includePreviewImage
         )
         stateLock.unlock()
@@ -298,6 +302,22 @@ public final class LiveSessionController {
             mode: mode,
             cameraQuery: c.cameraQuery,
             d435PipePath: c.d435PipePath,
+            modelsDir: c.modelsDir,
+            includePreviewImage: c.includePreviewImage
+        )
+        stateLock.unlock()
+    }
+
+    public func setModelsDir(_ dir: URL?) {
+        stateLock.lock()
+        let c = config
+        config = LiveSessionConfig(
+            weightsURL: c.weightsURL,
+            language: c.language,
+            mode: c.mode,
+            cameraQuery: c.cameraQuery,
+            d435PipePath: c.d435PipePath,
+            modelsDir: dir?.standardizedFileURL,
             includePreviewImage: c.includePreviewImage
         )
         stateLock.unlock()
@@ -339,6 +359,7 @@ public final class LiveSessionController {
                     mode: c.mode,
                     cameraQuery: c.cameraQuery,
                     d435PipePath: c.d435PipePath,
+                    modelsDir: c.modelsDir,
                     includePreviewImage: c.includePreviewImage
                 )
                 self.stateLock.unlock()

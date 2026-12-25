@@ -346,4 +346,45 @@ final class LivePipelineTests: XCTestCase {
         let decoded = try XCTUnwrap(D435StreamProtocol.decodePacket(encoded))
         XCTAssertEqual(decoded, packet)
     }
+
+    func testModelPathsResolutionPriorityAndDeduplication() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("mwhisper-modelpaths-\(UUID().uuidString)")
+        let dirA = tempRoot.appendingPathComponent("a")
+        let dirB = tempRoot.appendingPathComponent("b")
+        try fm.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dirB, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        // Tilde expansion works for home-relative paths.
+        let expanded = ModelPaths.expandTilde("  ~/mwhisper-models  ")
+        XCTAssertEqual(expanded, fm.homeDirectoryForCurrentUser.appendingPathComponent("mwhisper-models").path)
+
+        // explicitDir takes priority and deduplicates against weightsURL parent directory.
+        let modelA = dirA.appendingPathComponent("alpha.safetensors")
+        let modelB = dirB.appendingPathComponent("beta.safetensors")
+        try Data().write(to: modelA)
+        try Data().write(to: modelB)
+
+        let dirs = ModelPaths.searchDirectories(explicitDir: dirA, weightsURL: modelA)
+        XCTAssertEqual(dirs.first, dirA.standardizedFileURL)
+        XCTAssertEqual(dirs.filter { $0 == dirA.standardizedFileURL }.count, 1)
+
+        // Falls back to an existing .safetensors when default small weights are absent.
+        let fallback = ModelPaths.resolveDefaultWeightsURL(explicitDir: dirA)
+        if !fm.fileExists(atPath: dirA.appendingPathComponent(ModelPaths.defaultWeightsFilename).path) {
+            XCTAssertTrue(fm.fileExists(atPath: fallback.path))
+        }
+
+        // Prefers mwhisper-flamingo-small-fp16.safetensors when present in explicitDir.
+        let smallInA = dirA.appendingPathComponent(ModelPaths.defaultWeightsFilename)
+        try Data().write(to: smallInA)
+        XCTAssertEqual(ModelPaths.resolveDefaultWeightsURL(explicitDir: dirA), smallInA.standardizedFileURL)
+
+        let discovered = ModelPaths.discoverSafetensors(explicitDir: dirA, weightsURL: modelB)
+        XCTAssertTrue(discovered.contains(modelA.standardizedFileURL))
+        XCTAssertTrue(discovered.contains(modelB.standardizedFileURL))
+        XCTAssertTrue(discovered.contains(smallInA.standardizedFileURL))
+        XCTAssertEqual(Set(discovered.map(\.path)).count, discovered.count)
+    }
 }

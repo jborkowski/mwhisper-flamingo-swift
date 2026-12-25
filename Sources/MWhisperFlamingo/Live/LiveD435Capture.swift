@@ -693,25 +693,7 @@ public final class LiveD435Capture: LiveVideoCaptureSource {
     }
 
     public static func candidateModelPaths() -> [String] {
-        var paths: [String] = []
-        if let resURL = Bundle.main.resourceURL {
-            paths.append(resURL.appendingPathComponent("face_landmarker.task").path)
-        }
-        paths.append(
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("models/face_landmarker.task")
-                .path
-        )
-        if Bundle.main.bundlePath.hasSuffix(".app") {
-            var dir = Bundle.main.bundleURL.deletingLastPathComponent()
-            for _ in 0..<4 {
-                paths.append(dir.appendingPathComponent("models/face_landmarker.task").path)
-                let parent = dir.deletingLastPathComponent()
-                if parent.path == dir.path { break }
-                dir = parent
-            }
-        }
-        return paths
+        ModelPaths.candidateFaceLandmarkerPaths()
     }
 
     public static func resolveFaceLandmarkerModelPath() -> String? {

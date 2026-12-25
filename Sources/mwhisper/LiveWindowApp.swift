@@ -547,35 +547,81 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
 
     private func reloadModelMenu() {
         let currentURL = controller.config.weightsURL.standardizedFileURL
-        let modelsDir = currentURL.deletingLastPathComponent()
-        var urls = ((try? FileManager.default.contentsOfDirectory(
-            at: modelsDir,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        )) ?? []).filter { $0.pathExtension.lowercased() == "safetensors" }
-        if !urls.contains(where: { $0.standardizedFileURL == currentURL }) {
-            urls.append(currentURL)
+        let urls = ModelPaths.discoverSafetensors(
+            explicitDir: controller.config.modelsDir,
+            weightsURL: currentURL
+        )
+
+        var stemCounts: [String: Int] = [:]
+        for url in urls {
+            let stem = url.deletingPathExtension().lastPathComponent
+            stemCounts[stem, default: 0] += 1
         }
-        urls.sort { $0.lastPathComponent < $1.lastPathComponent }
 
         modelURLs = urls
         modelPopup.removeAllItems()
-        var selectedIdx = 0
+        var selectedItem: NSMenuItem?
         for (idx, url) in urls.enumerated() {
-            modelPopup.addItem(withTitle: url.deletingPathExtension().lastPathComponent)
+            let stem = url.deletingPathExtension().lastPathComponent
+            let title: String
+            if (stemCounts[stem] ?? 0) > 1 {
+                title = "\(stem) (\(url.deletingLastPathComponent().lastPathComponent))"
+            } else {
+                title = stem
+            }
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.tag = idx
+            modelPopup.menu?.addItem(item)
             if url.standardizedFileURL == currentURL {
-                selectedIdx = idx
+                selectedItem = item
             }
         }
-        modelPopup.addItem(withTitle: "Refresh Models…")
-        if !urls.isEmpty {
-            modelPopup.selectItem(at: selectedIdx)
+        modelPopup.menu?.addItem(NSMenuItem.separator())
+        let chooseItem = NSMenuItem(title: "Choose Models Folder…", action: nil, keyEquivalent: "")
+        chooseItem.tag = -1
+        modelPopup.menu?.addItem(chooseItem)
+        let refreshItem = NSMenuItem(title: "Refresh Models…", action: nil, keyEquivalent: "")
+        refreshItem.tag = -2
+        modelPopup.menu?.addItem(refreshItem)
+
+        if let selectedItem {
+            modelPopup.select(selectedItem)
+        } else if let first = modelPopup.itemArray.first(where: { $0.tag >= 0 }) {
+            modelPopup.select(first)
         }
     }
 
     @objc private func handleModelChanged() {
-        let idx = modelPopup.indexOfSelectedItem
-        if idx >= modelURLs.count {
+        guard let selected = modelPopup.selectedItem else { return }
+        if selected.tag == -2 {
+            reloadModelMenu()
+            return
+        }
+        if selected.tag == -1 {
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.allowsMultipleSelection = false
+            panel.prompt = "Use Folder"
+            panel.message = "Select a directory containing .safetensors models"
+            panel.directoryURL = controller.config.modelsDir
+                ?? ModelPaths.savedModelsDir
+                ?? controller.config.weightsURL.deletingLastPathComponent()
+            let response = panel.runModal()
+            if response == .OK, let folderURL = panel.url {
+                ModelPaths.savedModelsDir = folderURL
+                controller.setModelsDir(folderURL)
+                reloadModelMenu()
+                print("Models folder: \(folderURL.path) (\(modelURLs.count) models)")
+                fflush(stdout)
+                statusLabel.stringValue = "Models folder: \(folderURL.path) (\(modelURLs.count) models)"
+            } else {
+                reloadModelMenu()
+            }
+            return
+        }
+        let idx = selected.tag
+        guard modelURLs.indices.contains(idx) else {
             reloadModelMenu()
             return
         }

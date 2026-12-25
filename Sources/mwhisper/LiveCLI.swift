@@ -19,28 +19,6 @@ private func handleSigInt(_ signal: Int32) {
 }
 
 enum LiveCLI {
-    static let defaultWeightsPath = "models/mwhisper-flamingo-small-fp16.safetensors"
-
-    static func resolveDefaultWeightsURL() -> URL {
-        let cwdURL = URL(fileURLWithPath: defaultWeightsPath)
-        if FileManager.default.fileExists(atPath: cwdURL.path) {
-            return cwdURL
-        }
-        if Bundle.main.bundlePath.hasSuffix(".app") {
-            var dir = Bundle.main.bundleURL.deletingLastPathComponent()
-            for _ in 0..<4 {
-                let candidate = dir.appendingPathComponent(defaultWeightsPath)
-                if FileManager.default.fileExists(atPath: candidate.path) {
-                    return candidate
-                }
-                let parent = dir.deletingLastPathComponent()
-                if parent.path == dir.path { break }
-                dir = parent
-            }
-        }
-        return cwdURL
-    }
-
     static func run(flags: Set<String>, options: [String: String]) throws {
         let lang = options["lang"] ?? "en"
         let modeStr = options["mode"] ?? "avsr"
@@ -50,15 +28,20 @@ enum LiveCLI {
         }
         let cameraQuery = options["camera"]
         let headless = flags.contains("headless")
+        let modelsDir: URL? = options["models-dir"].flatMap { raw in
+            let expanded = ModelPaths.expandTilde(raw)
+            return expanded.isEmpty ? nil : URL(fileURLWithPath: expanded).standardizedFileURL
+        }
 
         let weightsURL: URL
         if let explicitWeights = options["weights"] {
-            weightsURL = URL(fileURLWithPath: explicitWeights)
+            weightsURL = URL(fileURLWithPath: ModelPaths.expandTilde(explicitWeights)).standardizedFileURL
         } else {
-            weightsURL = resolveDefaultWeightsURL()
+            weightsURL = ModelPaths.resolveDefaultWeightsURL(explicitDir: modelsDir)
         }
         guard FileManager.default.fileExists(atPath: weightsURL.path) else {
-            let msg = "Weights file not found: \(weightsURL.path)"
+            let searched = ModelPaths.searchDirectories(explicitDir: modelsDir).map(\.path).joined(separator: ", ")
+            let msg = "Weights file not found: \(weightsURL.path)\nSearched model directories: \(searched)\nSet \(ModelPaths.envKey), pass --models-dir <dir>, or place models in ~/mwhisper-models/"
             fputs("\(msg)\n", stderr)
             if !headless {
                 LivePermissions.presentErrorAlert(title: "Weights File Not Found", detail: msg)
@@ -85,6 +68,7 @@ enum LiveCLI {
                 mode: mode,
                 cameraQuery: cameraQuery,
                 d435PipePath: options["d435-pipe"],
+                modelsDir: modelsDir,
                 includePreviewImage: !headless
             )
             controller = try LiveSessionController(engine: engine, config: config)
