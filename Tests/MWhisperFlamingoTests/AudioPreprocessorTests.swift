@@ -1,10 +1,100 @@
 import Accelerate
+import AVFoundation
 import Foundation
 import MLX
-import XCTest
 @testable import MWhisperFlamingo
+import XCTest
 
 final class AudioPreprocessorTests: XCTestCase {
+    func testLiveCaptureReadsMonoFloat32SampleBuffers() throws {
+        let format = try XCTUnwrap(AVAudioFormat(settings: LiveAudioCapture.outputSettings))
+        XCTAssertEqual(format.sampleRate, 16_000)
+        XCTAssertEqual(format.channelCount, 1)
+        XCTAssertEqual(format.commonFormat, .pcmFormatFloat32)
+        let expected = Array(sineWave().prefix(640))
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(expected.count)))
+        pcm.frameLength = pcm.frameCapacity
+        try XCTUnwrap(pcm.floatChannelData)[0].update(from: expected, count: expected.count)
+
+        var buffer: CMSampleBuffer?
+        XCTAssertEqual(CMAudioSampleBufferCreateWithPacketDescriptions(
+            allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
+            formatDescription: format.formatDescription, sampleCount: expected.count,
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            packetDescriptions: nil, sampleBufferOut: &buffer
+        ), noErr)
+        let sample = try XCTUnwrap(buffer)
+        XCTAssertEqual(CMSampleBufferSetDataBufferFromAudioBufferList(
+            sample, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0,
+            bufferList: pcm.audioBufferList
+        ), noErr)
+        XCTAssertEqual(CMSampleBufferSetDataReady(sample), noErr)
+
+        let capture = LiveAudioCapture()
+        capture.beginUtterance()
+        capture.receive(sample)
+        let result = capture.snapshot()
+        XCTAssertEqual(result.samples, expected)
+        XCTAssertEqual(result.endNs - result.startNs, 40_000_000)
+    }
+
+    func testWavReader48kStereoAnd44k1MonoTo16kMono() throws {
+        let configs: [(sampleRate: Double, channels: AVAudioChannelCount, label: String)] = [
+            (48_000, 2, "48kHz stereo"),
+            (44_100, 1, "44.1kHz mono")
+        ]
+
+        for cfg in configs {
+            let format = try XCTUnwrap(AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: cfg.sampleRate,
+                channels: cfg.channels,
+                interleaved: false
+            ))
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let samples = try makeBuffer(format: format, frames: Int(cfg.sampleRate)) { channel, index in
+                let time = Double(index) / cfg.sampleRate
+                let amplitude = cfg.channels == 1 ? 0.5 : Double(channel)
+                return Float(amplitude * sin(2 * .pi * 1000 * time))
+            }
+            try AVAudioFile(forWriting: url, settings: format.settings).write(from: samples)
+            let output = try WavReader.loadMono16k(url: url)
+            XCTAssertTrue(
+                (15_999...16_001).contains(output.count),
+                "\(cfg.label): expected ~16000 samples, got \(output.count)"
+            )
+            XCTAssertTrue(output.allSatisfy(\.isFinite))
+            let rms = (output.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(output.count)).squareRoot()
+            XCTAssertEqual(rms, 0.5 / 2.0.squareRoot(), accuracy: 0.03, "\(cfg.label): unexpected RMS")
+
+            let (mel, nFrames) = AudioPreprocessor.shared.logMelSpectrogramArray(audio: output)
+            XCTAssertGreaterThan(nFrames, 90)
+            let midFrame = nFrames / 2
+            let spectrum = (0..<AudioPreprocessor.nMels).map { mel[$0 * nFrames + midFrame] }
+            let peakBin = try XCTUnwrap(spectrum.indices.max { spectrum[$0] < spectrum[$1] })
+            let maxMel = 15.0 + 27.0 * log(8.0) / log(6.4)
+            let expectedBin = Int((15.0 * 81.0 / maxMel).rounded()) - 1
+            XCTAssertLessThanOrEqual(abs(peakBin - expectedBin), 2, "\(cfg.label): peak bin \(peakBin) != ~\(expectedBin)")
+        }
+    }
+
+    private func makeBuffer(
+        format: AVAudioFormat,
+        frames: Int,
+        sample: (_ channel: Int, _ index: Int) -> Float
+    ) throws -> AVAudioPCMBuffer {
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)))
+        buffer.frameLength = AVAudioFrameCount(frames)
+        for channel in 0..<Int(format.channelCount) {
+            let destination = try XCTUnwrap(buffer.floatChannelData)[channel]
+            for index in 0..<frames {
+                destination[index] = sample(channel, index)
+            }
+        }
+        return buffer
+    }
+
     func testSlaneyFilterbank() throws {
         let filters = AudioPreprocessor.shared.melFilters
         XCTAssertEqual(AudioPreprocessor.nMels, 80)
@@ -61,6 +151,23 @@ final class AudioPreprocessorTests: XCTestCase {
         XCTAssertLessThanOrEqual(abs(peak - expected), 2)
     }
 
+    func testImpulseProjectsToTheCenterFrameOfEachMelBand() {
+        let processor = AudioPreprocessor.shared
+        let hop = AudioPreprocessor.hopLength
+        var audio = [Float](repeating: 0, count: 5 * hop)
+        audio[2 * hop] = 1
+        let (values, frames) = processor.logMelSpectrogramArray(audio: audio)
+        XCTAssertEqual(frames, 5)
+        for band in 0..<AudioPreprocessor.nMels {
+            let start = band * AudioPreprocessor.nFreqs
+            let weights = processor.melFilters[start..<(start + AudioPreprocessor.nFreqs)]
+            // A centered unit impulse has unit power at every frequency.
+            let expected = 1 + log10f(weights.reduce(0, +)) / 4
+            XCTAssertEqual(values[band * frames + 2], expected, accuracy: 1e-6)
+            XCTAssertLessThan(values[band * frames + 1], expected)
+        }
+    }
+
     func testNoiseMixerSNRAndLooping() {
         let signal = sineWave()
         var state: UInt32 = 42
@@ -110,8 +217,9 @@ final class AudioPreprocessorTests: XCTestCase {
         }
         let second = [UInt8](repeating: 128, count: 96 * 96)
         let third = [UInt8](repeating: 0, count: 96 * 96)
+        let frames = [frame, second, third].map { VideoPreprocessor.normalize(VideoPreprocessor.centerCrop($0)) }
         let tensor = try XCTUnwrap(VideoPreprocessor.makeVideoTensor(
-            fromGrayscale96x96Frames: [frame, second, third], targetFrameCount: 2
+            fromNormalizedFrames88x88: frames, targetFrameCount: 2
         ))
         guard tensor.shape == [1, 2, 88, 88, 1] else {
             return XCTFail("Expected cropped shape [1, 2, 88, 88, 1], got \(tensor.shape)")
@@ -132,10 +240,10 @@ final class AudioPreprocessorTests: XCTestCase {
     }
 
     func testVideoTensorWithoutFramesIsNil() {
-        XCTAssertNil(VideoPreprocessor.makeVideoTensor(fromGrayscale96x96Frames: []))
-        let frame = [UInt8](repeating: 0, count: 96 * 96)
+        XCTAssertNil(VideoPreprocessor.makeVideoTensor(fromNormalizedFrames88x88: []))
+        let frame = [Float](repeating: 0, count: VideoPreprocessor.cropPixels)
         XCTAssertNil(VideoPreprocessor.makeVideoTensor(
-            fromGrayscale96x96Frames: [frame], targetFrameCount: 0
+            fromNormalizedFrames88x88: [frame], targetFrameCount: 0
         ))
     }
 }

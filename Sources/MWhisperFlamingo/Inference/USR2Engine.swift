@@ -1,0 +1,173 @@
+import Foundation
+import MLX
+
+public enum RecognitionError: LocalizedError {
+    case requiresUSR
+    case englishOnly
+    case noVideo
+    case tooLong
+
+    public var errorDescription: String? {
+        switch self {
+        case .requiresUSR: return "VSR requires USR 2.0 weights. Run just download usr2."
+        case .englishOnly: return "USR 2.0 supports English only."
+        case .noVideo: return "No usable mouth video. Check for missing or frozen frames."
+        case .tooLong: return "USR 2.0 accepts up to 30 seconds of video per utterance."
+        }
+    }
+}
+
+public final class USR2Engine {
+    public let variant: USR2Variant
+    public let loadReport: WeightLoadReport
+    private let encoders: ANEEncoders
+    public var aneResEncoder: ANEResEncoder? { encoders.visual }
+    private let model: USR2Model
+    private let vocabulary: USR2Vocabulary
+
+    public static func variant(at url: URL) throws -> USR2Variant? {
+        try ModelWeights(url).usr2Variant()
+    }
+
+    public convenience init(weightsURL: URL) throws {
+        try self.init(weights: ModelWeights(weightsURL))
+    }
+
+    package init(weights: ModelWeights, live: Bool = false) throws {
+        guard let variant = try weights.usr2Variant() else {
+            throw RecognitionError.requiresUSR
+        }
+        self.variant = variant
+        model = USR2Model(variant)
+        vocabulary = try USR2Vocabulary()
+        loadReport = try WeightLoader.applyWeights(weights.load().arrays, into: model)
+        encoders = ANEEncoders(for: weights.url, visualOnly: true, live: live)
+    }
+
+    public func decode(videoURL: URL) throws -> DecodeResult {
+        try decode(frames88x88: VideoPreprocessor.loadFrames(url: videoURL, targetFrameCount: LiveCameraCapture.maxFrames + 1))
+    }
+
+    static func hasChangingFrames(_ frames: [[Float]]) -> Bool {
+        guard let first = frames.first else { return false }
+        return frames.dropFirst().contains { $0 != first }
+    }
+
+    public func decode(
+        frames88x88: [[Float]],
+        cache: LiveANEResEncoderCache? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil
+    ) throws -> DecodeResult {
+        guard !frames88x88.isEmpty else { throw RecognitionError.noVideo }
+        let count = frames88x88.count
+        guard count <= LiveCameraCapture.maxFrames else { throw RecognitionError.tooLong }
+        if shouldCancel?() == true { throw CancellationError() }
+        guard Self.hasChangingFrames(frames88x88) else { throw RecognitionError.noVideo }
+        let start = CFAbsoluteTimeGetCurrent()
+        let memory: MLXArray
+        if let aneResEncoder {
+            let frontend = try aneResEncoder.encodeSequence(frames88x88: frames88x88, cache: cache, shouldCancel: shouldCancel)
+            memory = model.encodeFromFrontend(frontend)
+        } else if let video = VideoPreprocessor.makeVideoTensor(fromNormalizedFrames88x88: frames88x88) {
+            memory = model.encode(video)
+        } else {
+            throw RecognitionError.noVideo
+        }
+        eval(memory)
+        let encoded = CFAbsoluteTimeGetCurrent()
+        let tokens = try model.decode(memory, shouldCancel: shouldCancel)
+        let text = vocabulary.text(tokens)
+        let end = CFAbsoluteTimeGetCurrent()
+        return DecodeResult(
+            text: text, promptTokens: [USR2Vocabulary.end], generatedTokens: tokens, language: "en",
+            requestedMode: .vsr, effectiveMode: .vsr, audioDurationSec: 0, audioFrames: 0, videoFrames: count,
+            encodeTimeSec: encoded - start, decodeTimeSec: end - encoded, totalTimeSec: end - start,
+            rtf: (end - start) * VideoPreprocessor.defaultVideoFPS / Double(count),
+            peakMemoryBytes: MLX.Memory.peakMemory, gateTanhValues: [], diagnostics: nil,
+            beamSize: 1, noSpeechProb: .nan, avgLogProb: .nan
+        )
+    }
+}
+
+public enum LiveRecognizer {
+    case flamingo(MWhisperFlamingoEngine)
+    case usr2(USR2Engine)
+
+    public init(weightsURL: URL) throws {
+        try self.init(weights: ModelWeights(weightsURL))
+    }
+
+    package init(weights: ModelWeights) throws {
+        if try weights.usr2Variant() != nil {
+            self = .usr2(try USR2Engine(weights: weights, live: true))
+        } else {
+            self = .flamingo(try MWhisperFlamingoEngine(weights: weights, live: true))
+        }
+    }
+
+    public var visualOnly: Bool {
+        if case .usr2 = self { return true }
+        return false
+    }
+
+    public var aneResEncoder: ANEResEncoder? {
+        switch self {
+        case .flamingo(let engine): return engine.aneResEncoder
+        case .usr2(let engine): return engine.aneResEncoder
+        }
+    }
+
+    public var acceleratorSummary: String {
+        switch self {
+        case .flamingo(let engine):
+            let res = engine.aneResEncoder != nil ? "ResEncoder=ANE" : "ResEncoder=MLX"
+            let aud = engine.aneAudioEncoder.map { "AudioEncoder=ANE(\($0.bucketSizes))" } ?? "AudioEncoder=MLX"
+            return "\(res), \(aud), Transformers/Decoder=MLX"
+        case .usr2(let engine):
+            let res = engine.aneResEncoder != nil ? "ResEncoder=ANE" : "ResEncoder=MLX"
+            return "\(res), RelAttn/Decoder=MLX"
+        }
+    }
+
+    public var name: String {
+        switch self {
+        case .flamingo(let engine): return engine.model.config.presetName
+        case .usr2(let engine): return engine.variant.name
+        }
+    }
+
+    public var summary: String {
+        if case .flamingo(let engine) = self { return engine.model.config.summary }
+        return name + " (English VSR, greedy)"
+    }
+
+    public var loadReport: WeightLoadReport {
+        switch self {
+        case .flamingo(let engine): return engine.loadReport
+        case .usr2(let engine): return engine.loadReport
+        }
+    }
+
+    func decode(
+        audio: [Float],
+        video: [[Float]],
+        options: DecodeOptions,
+        aneResCache: LiveANEResEncoderCache? = nil
+    ) throws -> DecodeResult {
+        switch self {
+        case .flamingo(let engine):
+            return try engine.decode(
+                audioSamples16k: audio,
+                normalizedVideoFrames88x88: video,
+                options: options,
+                aneResCache: aneResCache
+            )
+        case .usr2(let engine):
+            return try engine.decode(
+                frames88x88: video,
+                cache: aneResCache,
+                shouldCancel: options.shouldCancel
+            )
+        }
+    }
+}

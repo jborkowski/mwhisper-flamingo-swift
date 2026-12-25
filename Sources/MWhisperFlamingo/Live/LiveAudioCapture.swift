@@ -1,20 +1,11 @@
-import AudioToolbox
+import Accelerate
 import AVFoundation
-import CoreAudio
-import Foundation
 
-public struct AudioInputDevice: Sendable, Equatable {
-    public let id: AudioDeviceID
+public struct AudioInputDevice: Sendable, Equatable, Identifiable {
+    public let id: String
     public let name: String
     public let channels: Int
     public let isDefault: Bool
-
-    public init(id: AudioDeviceID, name: String, channels: Int, isDefault: Bool) {
-        self.id = id
-        self.name = name
-        self.channels = channels
-        self.isDefault = isDefault
-    }
 }
 
 public enum LiveAudioCaptureError: Error, CustomStringConvertible {
@@ -34,292 +25,165 @@ public enum LiveAudioCaptureError: Error, CustomStringConvertible {
     }
 }
 
-/// Captures live microphone audio via `AVAudioEngine` and converts it cleanly to 16 kHz mono Float32.
-public final class LiveAudioCapture {
-    public static let maxDurationSec: Int = 30
-    public static let maxSamples: Int = maxDurationSec * AudioPreprocessor.sampleRate
+public struct CapturedAudioUtterance: Sendable {
+    public let samples: [Float]
+    public let startNs: UInt64
+    public let endNs: UInt64
+    public let diagnostics: AudioDiagnostics
+}
 
-    private var engine = AVAudioEngine()
+public final class LiveAudioCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+    public static let maxDurationSec = 30
+    public static let maxSamples = maxDurationSec * AudioPreprocessor.sampleRate
+
+    static var outputSettings: [String: Any] {
+        [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: AudioPreprocessor.sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false
+        ]
+    }
+
+    private let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "mwhisper.live.audio", qos: .userInitiated)
     private let lock = NSLock()
-    private var resampler: AudioResampler?
     private var isRecording = false
     private var samples: [Float] = []
-    private var tapInstalled = false
-    private var isRunning = false
-    private var explicitDeviceID: AudioDeviceID?
+    private var startNs: UInt64 = 0
+    private var endNs: UInt64 = 0
+    public private(set) var selectedDeviceID = ""
+    public private(set) var selectedDeviceName = ""
+    public var inputDescription: String { "\(selectedDeviceName) (16000 Hz mono)" }
+    @LockedCallback public var onAudioStats: (@Sendable (_ level: Float, _ rmsDb: Float) -> Void)?
 
-    public private(set) var selectedDeviceID: AudioDeviceID = 0
-    public private(set) var selectedDeviceName: String = ""
-    public private(set) var inputDescription: String = ""
-    public var onLevel: ((Float) -> Void)?
-    public var onAudioStats: ((_ level: Float, _ rmsDb: Float) -> Void)?
-
-    public init() {}
-
-    deinit {
-        stop()
-    }
-
-    public static func ensurePermission() throws {
-        guard isCaptureAccessGranted(for: .audio) else {
-            throw LiveAudioCaptureError.permissionDenied
-        }
-    }
+    deinit { stop() }
 
     public static func listInputDevices() -> [AudioInputDevice] {
-        var defaultID: AudioDeviceID = 0
-        var defaultSize = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var defaultAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        _ = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &defaultAddr,
-            0,
-            nil,
-            &defaultSize,
-            &defaultID
-        )
-
-        var devsAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var devsSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(
-            AudioObjectID(kAudioObjectSystemObject),
-            &devsAddr,
-            0,
-            nil,
-            &devsSize
-        ) == noErr, devsSize > 0 else {
-            return []
-        }
-
-        let devCount = Int(devsSize) / MemoryLayout<AudioDeviceID>.size
-        var deviceIDs = [AudioDeviceID](repeating: 0, count: devCount)
-        guard AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &devsAddr,
-            0,
-            nil,
-            &devsSize,
-            &deviceIDs
-        ) == noErr else {
-            return []
-        }
-
-        var results: [AudioInputDevice] = []
-        for id in deviceIDs {
-            var streamAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyStreamConfiguration,
-                mScope: kAudioDevicePropertyScopeInput,
-                mElement: kAudioObjectPropertyElementMain
+        let defaultID = AVCaptureDevice.default(for: .audio)?.uniqueID
+        let devices = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified
+        ).devices
+        return devices.map { device in
+            let format = device.activeFormat.formatDescription
+            return AudioInputDevice(
+                id: device.uniqueID, name: device.localizedName,
+                channels: Int(format.audioStreamBasicDescription?.mChannelsPerFrame ?? 1),
+                isDefault: device.uniqueID == defaultID
             )
-            var streamSize: UInt32 = 0
-            guard AudioObjectGetPropertyDataSize(id, &streamAddr, 0, nil, &streamSize) == noErr,
-                  streamSize > 0 else {
-                continue
-            }
-            let bufListRaw = UnsafeMutableRawPointer.allocate(
-                byteCount: Int(streamSize),
-                alignment: MemoryLayout<AudioBufferList>.alignment
-            )
-            defer { bufListRaw.deallocate() }
-            guard AudioObjectGetPropertyData(id, &streamAddr, 0, nil, &streamSize, bufListRaw) == noErr else {
-                continue
-            }
-            let bufList = UnsafeMutableAudioBufferListPointer(bufListRaw.assumingMemoryBound(to: AudioBufferList.self))
-            let channels = bufList.reduce(0) { $0 + Int($1.mNumberChannels) }
-            guard channels > 0 else { continue }
-
-            var nameAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioObjectPropertyName,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var cfName: Unmanaged<CFString>?
-            var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-            let name: String
-            if AudioObjectGetPropertyData(id, &nameAddr, 0, nil, &nameSize, &cfName) == noErr,
-               let unwrapped = cfName?.takeRetainedValue() {
-                name = unwrapped as String
-            } else {
-                name = "Input Device \(id)"
-            }
-
-            results.append(AudioInputDevice(
-                id: id,
-                name: name,
-                channels: channels,
-                isDefault: id == defaultID
-            ))
         }
-        return results
     }
 
-    private func pickPreferredDevice() -> AudioInputDevice? {
-        let devices = Self.listInputDevices()
-        guard !devices.isEmpty else { return nil }
-
-        if let explicitID = explicitDeviceID,
-           let match = devices.first(where: { $0.id == explicitID }) {
-            return match
-        }
-
-        let defaultDev = devices.first(where: \.isDefault) ?? devices[0]
-        func isInactive(_ device: AudioInputDevice) -> Bool {
-            device.name.lowercased().contains("inactive")
-        }
-        if isInactive(defaultDev), let activeAlt = devices.first(where: { !isInactive($0) }) {
-            fputs("Audio: skipping inactive default input '\(defaultDev.name)' -> using '\(activeAlt.name)'\n", stderr)
-            return activeAlt
-        }
-        return defaultDev
+    static func preferredDevice(in devices: [AudioInputDevice], selectedID: String) -> AudioInputDevice? {
+        if let selected = devices.first(where: { $0.id == selectedID }) { return selected }
+        let active = devices.filter { !$0.name.localizedCaseInsensitiveContains("inactive") }
+        return active.first(where: \.isDefault) ?? active.first ?? devices.first
     }
 
-    public func start() throws {
-        if isRunning { return }
-        try Self.ensurePermission()
-
-        let inputNode = engine.inputNode
-        if let chosen = pickPreferredDevice() {
-            var devID = chosen.id
-            if let audioUnit = inputNode.audioUnit {
-                let status = AudioUnitSetProperty(
-                    audioUnit,
-                    kAudioOutputUnitProperty_CurrentDevice,
-                    kAudioUnitScope_Global,
-                    0,
-                    &devID,
-                    UInt32(MemoryLayout<AudioDeviceID>.size)
-                )
-                if status != noErr {
-                    fputs("Audio: warning setting input device '\(chosen.name)' failed (OSStatus \(status))\n", stderr)
-                }
-            }
-            selectedDeviceID = chosen.id
-            selectedDeviceName = chosen.name
-        } else {
-            selectedDeviceID = 0
-            selectedDeviceName = "Default Microphone"
+    public func start() async throws {
+        if session.isRunning { return }
+        guard await AVCaptureDevice.requestAccess(for: .audio) else { throw LiveAudioCaptureError.permissionDenied }
+        guard let device = Self.preferredDevice(in: Self.listInputDevices(), selectedID: selectedDeviceID) else {
+            throw LiveAudioCaptureError.invalidInputFormat("No microphone found")
         }
-
-        let inputFormat = inputNode.inputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            throw LiveAudioCaptureError.invalidInputFormat(
-                "\(selectedDeviceName): sampleRate=\(inputFormat.sampleRate) channels=\(inputFormat.channelCount)"
-            )
-        }
-
-        let createdResampler = try AudioResampler(inputFormat: inputFormat)
-        lock.lock()
-        resampler = createdResampler
-        lock.unlock()
-
-        inputDescription = "\(selectedDeviceName) (\(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch -> 16000 Hz mono)"
-
-        if tapInstalled {
-            inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
-
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-            self?.handleTapBuffer(buffer)
-        }
-        tapInstalled = true
-
-        engine.prepare()
-        try engine.start()
-        isRunning = true
+        try selectInputDevice(id: device.id)
+        session.startRunning()
+        guard session.isRunning else { throw LiveAudioCaptureError.deviceSwitchFailed(device.name) }
     }
 
-    public func selectInputDevice(id: AudioDeviceID) throws {
-        let wasRunning = isRunning
-        let prevExplicit = explicitDeviceID
-        stop()
-        engine = AVAudioEngine()
-        explicitDeviceID = id
-        if wasRunning {
-            do {
-                try start()
-            } catch {
-                explicitDeviceID = prevExplicit
-                engine = AVAudioEngine()
-                try? start()
-                throw LiveAudioCaptureError.deviceSwitchFailed("\(error)")
-            }
+    public func selectInputDevice(id: String) throws {
+        guard let device = AVCaptureDevice(uniqueID: id) else {
+            throw LiveAudioCaptureError.deviceSwitchFailed("Microphone disconnected")
         }
+        let input = try AVCaptureDeviceInput(device: device)
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        let previous = session.inputs.first
+        if let previous { session.removeInput(previous) }
+        guard session.canAddInput(input) else {
+            if let previous { session.addInput(previous) }
+            throw LiveAudioCaptureError.deviceSwitchFailed(device.localizedName)
+        }
+        session.addInput(input)
+        if session.outputs.isEmpty {
+            let output = AVCaptureAudioDataOutput()
+            output.audioSettings = Self.outputSettings
+            guard session.canAddOutput(output) else {
+                session.removeInput(input)
+                throw LiveAudioCaptureError.invalidInputFormat(device.localizedName)
+            }
+            output.setSampleBufferDelegate(self, queue: queue)
+            session.addOutput(output)
+        }
+        selectedDeviceID = id
+        selectedDeviceName = device.localizedName
     }
 
     public func stop() {
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
+        if session.isRunning { session.stopRunning() }
+        lock.withLock {
+            isRecording = false
+            samples.removeAll()
         }
-        if isRunning {
-            engine.stop()
-            isRunning = false
-        }
-        lock.lock()
-        isRecording = false
-        samples.removeAll(keepingCapacity: false)
-        resampler = nil
-        lock.unlock()
     }
 
-    public func beginUtterance() {
-        lock.lock()
-        samples.removeAll(keepingCapacity: true)
-        resampler?.reset()
-        isRecording = true
-        lock.unlock()
-    }
-
-    public func endUtterance() -> [Float] {
-        lock.lock()
-        isRecording = false
-        let captured = samples
-        samples.removeAll(keepingCapacity: true)
-        lock.unlock()
-        return captured
-    }
-
-    public func currentSamplesSnapshot() -> [Float] {
-        lock.lock()
-        defer { lock.unlock() }
-        return samples
-    }
-
-    public func currentRecordedSampleCount() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return samples.count
-    }
-
-    private func handleTapBuffer(_ buffer: AVAudioPCMBuffer) {
-        lock.lock()
-        guard let resampler, let converted = try? resampler.convert(buffer) else {
-            lock.unlock()
-            return
+    public func beginUtterance(atNs fence: UInt64 = MonotonicClock.nowNs()) {
+        lock.withLock {
+            samples.removeAll(keepingCapacity: true)
+            startNs = fence
+            endNs = fence
+            isRecording = true
         }
-        if isRecording {
-            samples.append(contentsOf: converted.prefix(max(0, Self.maxSamples - samples.count)))
-        }
-        let levelCallback = onLevel
-        let statsCallback = onAudioStats
-        lock.unlock()
+    }
 
-        if levelCallback != nil || statsCallback != nil, !converted.isEmpty {
-            let sumSq = converted.reduce(0.0) { $0 + Double($1) * Double($1) }
-            let rms = Float((sumSq / Double(converted.count)).squareRoot())
-            let level = min(1.0, rms * 4.5)
-            let rmsDb: Float = rms > 1e-6 ? 20.0 * log10f(rms) : -96.0
-            levelCallback?(level)
-            statsCallback?(level, rmsDb)
+    public func endUtterance(atNs fence: UInt64) -> CapturedAudioUtterance {
+        let (captured, start, end) = lock.withLock {
+            isRecording = false
+            defer { samples = [] }
+            return (samples, startNs, samples.isEmpty ? max(startNs, fence) : endNs)
         }
+        return AudioConditioner.conditionLiveUtterance(samples: captured, startNs: start, endNs: end)
+    }
+
+    func snapshot() -> (samples: [Float], startNs: UInt64, endNs: UInt64) {
+        lock.withLock { (samples, startNs, endNs) }
+    }
+
+    public func captureOutput(
+        _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
+    ) {
+        receive(sampleBuffer)
+    }
+
+    func receive(_ sampleBuffer: CMSampleBuffer) {
+        guard onAudioStats != nil || lock.withLock({ isRecording && samples.count < Self.maxSamples }) else { return }
+        guard let format = sampleBuffer.formatDescription?.audioStreamBasicDescription,
+              format.mSampleRate == Double(AudioPreprocessor.sampleRate), format.mChannelsPerFrame == 1,
+              format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              let buffer = sampleBuffer.dataBuffer, sampleBuffer.numSamples > 0,
+              buffer.dataLength == sampleBuffer.numSamples * MemoryLayout<Float>.size else { return }
+        var values = [Float](repeating: 0, count: sampleBuffer.numSamples)
+        let status = CMBlockBufferCopyDataBytes(buffer, atOffset: 0, dataLength: buffer.dataLength, destination: &values)
+        guard status == noErr else { return }
+        var time = sampleBuffer.presentationTimeStamp
+        if let clock = session.synchronizationClock {
+            time = CMSyncConvertTime(time, from: clock, to: CMClockGetHostTimeClock())
+        }
+        receive(values, at: MonotonicClock.cmTimeToUptimeNs(time))
+    }
+
+    func receive(_ values: [Float], at timestamp: UInt64) {
+        lock.withLock {
+            guard isRecording, samples.count < Self.maxSamples else { return }
+            if samples.isEmpty { startNs = timestamp }
+            let chunk = values.prefix(Self.maxSamples - samples.count)
+            samples.append(contentsOf: chunk)
+            endNs = timestamp + UInt64(chunk.count) * 1_000_000_000 / UInt64(AudioPreprocessor.sampleRate)
+        }
+        guard let onAudioStats else { return }
+        let rms = vDSP.rootMeanSquare(values)
+        onAudioStats(min(1, rms * 4.5), AudioConditioner.toDb(rms))
     }
 }

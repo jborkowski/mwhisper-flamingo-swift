@@ -1,104 +1,101 @@
+import AppKit
+import ArgumentParser
 import Darwin
 import Foundation
 import MWhisperFlamingo
+import os
 
-private var savedTermios = termios()
-private var rawModeActive = false
+struct Live: ParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "Transcribe live camera and microphone input.")
+    @OptionGroup var options: InferenceOptions
+    @Option var mode = DecodeMode.avsr
+    @Option var camera: String?
+    @Option(help: "Read frames from the D435i helper's ring file.") var d435Ring: String?
+    @Flag var headless = false
 
-private func restoreTerminalMode() {
-    if rawModeActive {
-        var copy = savedTermios
-        tcsetattr(STDIN_FILENO, TCSANOW, &copy)
-        rawModeActive = false
-    }
-}
-
-private func handleSigInt(_ signal: Int32) {
-    restoreTerminalMode()
-    Darwin._exit(130)
-}
-
-func parseDecodeMode(_ options: [String: String]) -> DecodeMode {
-    let modeStr = options["mode"] ?? "avsr"
-    guard let mode = DecodeMode(rawValue: modeStr) else {
-        fputs("Invalid --mode '\(modeStr)' (expected avsr or asr)\n", stderr)
-        exit(1)
-    }
-    return mode
-}
-
-func directoryURL(_ raw: String?) -> URL? {
-    let expanded = ModelPaths.expandTilde(raw ?? "")
-    return expanded.isEmpty ? nil : URL(fileURLWithPath: expanded).standardizedFileURL
-}
-
-enum LiveCLI {
-    static func run(flags: Set<String>, options: [String: String]) throws {
-        let lang = options["lang"] ?? "en"
-        let mode = parseDecodeMode(options)
-        let cameraQuery = options["camera"]
-        let headless = flags.contains("headless")
-        let modelsDir = directoryURL(options["models-dir"])
-
-        let weightsURL: URL
-        if let explicitWeights = options["weights"] {
-            weightsURL = URL(fileURLWithPath: ModelPaths.expandTilde(explicitWeights)).standardizedFileURL
-        } else {
-            weightsURL = ModelPaths.resolveDefaultWeightsURL(explicitDir: modelsDir)
+    func validate() throws {
+        if mode == .vsr && options.lang != "en" {
+            throw RecognitionError.englishOnly
         }
-        guard FileManager.default.fileExists(atPath: weightsURL.path) else {
-            let searched = ModelPaths.searchDirectories(explicitDir: modelsDir).map(\.path).joined(separator: ", ")
-            let msg = "Weights file not found: \(weightsURL.path)\nSearched model directories: \(searched)\nSet \(ModelPaths.envKey), pass --models-dir <dir>, or place models in ~/mwhisper-models/"
+    }
+
+    @MainActor
+    private func resolveWeights() throws -> ModelWeights {
+        let weights = options.resolveWeights(for: mode)
+        guard FileManager.default.fileExists(atPath: weights.url.path) else {
+            if mode == .vsr { throw RecognitionError.requiresUSR }
+            let searched = ModelPaths.searchDirectories(explicitDir: options.modelsDir).map(\.path)
+            let msg = """
+            Weights file not found: \(weights.url.path)
+            Searched model directories: \(searched.joined(separator: ", "))
+            Set \(ModelPaths.envKey), pass --models-dir <dir>, or place models in ~/mwhisper-models/
+            """
             fputs("\(msg)\n", stderr)
             if !headless {
-                LivePermissions.presentErrorAlert(title: "Weights File Not Found", detail: msg)
+                NSApplication.shared.setActivationPolicy(.regular)
+                NSApp.activate()
+                let alert = NSAlert()
+                alert.alertStyle = .critical
+                alert.messageText = "Weights File Not Found"
+                alert.informativeText = msg
+                alert.runModal()
             }
-            exit(1)
+            throw ExitCode.failure
         }
+        return weights
+    }
 
-        let controller: LiveSessionController
+    @MainActor
+    private func makeController() throws -> LiveSessionController {
+        let weights = try resolveWeights()
+        let tLoad0 = CFAbsoluteTimeGetCurrent()
+        let engine = try LiveRecognizer(weights: weights)
+        let effectiveMode = engine.visualOnly ? .vsr : mode
+        print(engine.loadReport.summary(seconds: CFAbsoluteTimeGetCurrent() - tLoad0))
+        print("Config: \(engine.summary)")
+        print("Compute: \(engine.acceleratorSummary)")
+        fflush(stdout)
+
+        let config = LiveSessionConfig(
+            weightsURL: weights.url,
+            language: options.lang,
+            mode: effectiveMode,
+            cameraQuery: camera,
+            d435RingPath: d435Ring,
+            modelsDir: options.modelsDir,
+            includePreviewImage: !headless,
+            beamSize: options.beam
+        )
+        return try LiveSessionController(engine: engine, config: config)
+    }
+
+    @MainActor
+    func launch() async throws {
+        let controller = try autoreleasepool(invoking: makeController)
+        if headless {
+            await Self.startCapture(controller)
+            Self.runHeadless(controller: controller)
+        } else {
+            LiveWindowApp.run(controller: controller)
+        }
+    }
+
+    static func startCapture(_ controller: LiveSessionController) async {
         do {
-            let tLoad0 = CFAbsoluteTimeGetCurrent()
-            let engine = try MWhisperFlamingoEngine(weightsURL: weightsURL)
-            let loadSec = CFAbsoluteTimeGetCurrent() - tLoad0
-            let report = engine.loadReport
-            print(String(
-                format: "Loaded %d tensors (%d params) in %.2fs dtypes=%@",
-                report.tensorCount, report.totalParams, loadSec, "\(report.dtypeCounts)"
-            ))
-            print("Config: \(engine.model.config.summary)")
-            fflush(stdout)
-
-            let config = LiveSessionConfig(
-                weightsURL: weightsURL,
-                language: lang,
-                mode: mode,
-                cameraQuery: cameraQuery,
-                d435PipePath: options["d435-pipe"],
-                modelsDir: modelsDir,
-                includePreviewImage: !headless
-            )
-            controller = try LiveSessionController(engine: engine, config: config)
-            try controller.startCapture()
+            try await controller.startCapture()
         } catch {
-            fputs("Error: \(error)\n", stderr)
-            exit(1)
+            controller.stopCapture()
+            exit(withError: error)
         }
-
-        print("Audio: \(controller.audioCapture.inputDescription)")
+        let effectiveMode = controller.config.mode
+        print(effectiveMode == .vsr ? "Microphone off (VSR)" : "Audio: \(controller.audioCapture.inputDescription)")
         if let camera = controller.videoSource {
             print("Camera: \(camera.selectedCameraName)")
         } else {
             print("Camera: disabled (asr headless)")
         }
-        print("Mode: \(mode.rawValue) | Language: \(lang)")
+        print("Mode: \(effectiveMode.rawValue) | Language: \(controller.config.language)")
         fflush(stdout)
-
-        if headless {
-            runHeadless(controller: controller)
-        } else {
-            LiveWindowApp.run(controller: controller)
-        }
     }
 
     private static func printReadyPrompt() {
@@ -106,15 +103,42 @@ enum LiveCLI {
         fflush(stdout)
     }
 
+    private static func enterRawMode() -> (() -> Void)? {
+        var saved = termios()
+        guard tcgetattr(STDIN_FILENO, &saved) == 0 else { return nil }
+        var raw = saved
+        raw.c_lflag &= ~tcflag_t(ICANON | ECHO)
+        raw.c_cc.16 = 1 // VMIN
+        raw.c_cc.17 = 0 // VTIME
+        guard tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0 else { return nil }
+
+        let restore: @Sendable () -> Void = { [saved] in
+            var copy = saved
+            tcsetattr(STDIN_FILENO, TCSANOW, &copy)
+        }
+        let previous = signal(SIGINT, SIG_IGN)
+        let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        interrupt.setEventHandler {
+            restore()
+            Darwin._exit(130)
+        }
+        interrupt.resume()
+        return {
+            restore()
+            interrupt.cancel()
+            signal(SIGINT, previous)
+        }
+    }
+
     private static func runHeadless(controller: LiveSessionController) {
-        var utteranceIndex = 0
+        let utteranceIndex = OSAllocatedUnfairLock(initialState: 0)
         controller.onStateChange = { state in
             switch state {
             case .recording:
                 print("\n[REC] Recording… press Space or Enter to stop.")
             case .decoding:
                 print("[DEC] Decoding…")
-            case .loading(let name):
+            case let .loading(name):
                 print("[LOAD] Loading \(name)…")
             case .idle:
                 break
@@ -127,42 +151,26 @@ enum LiveCLI {
         controller.onPartialResult = { result in
             print(String(
                 format: "[LIVE] (%.1fs, %df, %.2fs) %@",
-                result.audioDurationSec, result.videoFrames, result.totalTimeSec, result.text
+                result.durationSec, result.videoFrames, result.totalTimeSec, result.text
             ))
             fflush(stdout)
         }
-        controller.onUtteranceResult = { result, rmsDb in
-            utteranceIndex += 1
-            let peakMB = Double(result.peakMemoryBytes) / (1024.0 * 1024.0)
-            let dbStr = rmsDb <= -90 ? "silent" : String(format: "%.0f dB", rmsDb)
-            print(String(
-                format: "[#%d] (%@/%@, %.2fs audio [%@], %df vid, enc %.2fs + dec %.2fs = %.2fs, RTF %.2f, %.0f MB Metal) %@",
-                utteranceIndex, result.effectiveMode.rawValue, result.language,
-                result.audioDurationSec, dbStr, result.videoFrames,
-                result.encodeTimeSec, result.decodeTimeSec, result.totalTimeSec,
-                result.rtf, peakMB, result.text
-            ))
+        controller.onUtteranceDiagnostics = { result, audio, sync in
+            let index = utteranceIndex.withLock { count in
+                count += 1
+                return count
+            }
+            print(result.summary(index: index, audio: audio, sync: sync))
             printReadyPrompt()
         }
 
         printReadyPrompt()
 
-        defer {
-            restoreTerminalMode()
-            controller.stopCapture()
-        }
+        defer { controller.stopCapture() }
 
         if isatty(STDIN_FILENO) != 0 {
-            if tcgetattr(STDIN_FILENO, &savedTermios) == 0 {
-                var raw = savedTermios
-                raw.c_lflag &= ~tcflag_t(ICANON | ECHO)
-                raw.c_cc.16 = 1 // VMIN
-                raw.c_cc.17 = 0 // VTIME
-                if tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0 {
-                    rawModeActive = true
-                    signal(SIGINT, handleSigInt)
-                }
-            }
+            let restoreTerminal = enterRawMode()
+            defer { restoreTerminal?() }
 
             var byte: UInt8 = 0
             while read(STDIN_FILENO, &byte, 1) == 1 {
@@ -177,5 +185,20 @@ enum LiveCLI {
                 controller.toggleRecording()
             }
         }
+    }
+}
+
+extension DecodeResult {
+    func summary(index: Int, audio: AudioDiagnostics?, sync: AVSyncDiagnostics) -> String {
+        let source = audio.map {
+            String(format: "audio %.0f dB", $0.rmsDb)
+        } ?? "mic off"
+        return String(
+            format: "[#%d] (%@/%@, %.2fs [%@], %df vid [held %df, skew %+.0fms], "
+                + "enc %.2fs + dec %.2fs = %.2fs, RTF %.2f, %.0f MB Metal) %@",
+            index, effectiveMode.rawValue, language, durationSec, source,
+            videoFrames, sync.heldFrameCount, sync.startSkewMs, encodeTimeSec, decodeTimeSec, totalTimeSec,
+            rtf, Double(peakMemoryBytes) / (1024 * 1024), text
+        )
     }
 }

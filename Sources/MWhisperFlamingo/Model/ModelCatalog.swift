@@ -7,74 +7,63 @@ public struct ModelCatalogEntry: Sendable, Equatable {
     public let sourceFilename: String
     public let safetensorsFilename: String?
     public let expectedBytes: Int64
-
-    public init(
-        id: String,
-        title: String,
-        url: URL,
-        sourceFilename: String,
-        safetensorsFilename: String?,
-        expectedBytes: Int64
-    ) {
-        self.id = id
-        self.title = title
-        self.url = url
-        self.sourceFilename = sourceFilename
-        self.safetensorsFilename = safetensorsFilename
-        self.expectedBytes = expectedBytes
-    }
 }
 
 public enum ModelCatalog {
+    private static let multiBase = "https://data.csail.mit.edu/public-release-sls/mwhisper-flamingo/models/"
+    private static let enBase = "https://data.csail.mit.edu/public-release-sls/whisper-flamingo/models/"
+    private static let driveBase = "https://drive.usercontent.google.com/download?export=download&confirm=t&id="
+    private static let landmarkerURL =
+        "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+
     public static let entries: [ModelCatalogEntry] = [
         ModelCatalogEntry(
-            id: "small",
-            title: "Small (651M, Multilingual AVSR)",
-            url: URL(string: "https://data.csail.mit.edu/public-release-sls/mwhisper-flamingo/models/whisper-flamingo_multi-all_small.pt")!,
+            id: "small", title: "Small (651M, Multilingual AVSR)",
+            url: URL(string: multiBase + "whisper-flamingo_multi-all_small.pt")!,
             sourceFilename: "whisper-flamingo_multi-all_small.pt",
-            safetensorsFilename: "mwhisper-flamingo-small-fp16.safetensors",
-            expectedBytes: 2_611_373_899
+            safetensorsFilename: "mwhisper-flamingo-small-fp16.safetensors", expectedBytes: 2_611_373_899
         ),
         ModelCatalogEntry(
-            id: "medium",
-            title: "Medium (1.39B, Multilingual AVSR)",
-            url: URL(string: "https://data.csail.mit.edu/public-release-sls/mwhisper-flamingo/models/whisper-flamingo_multi-all_medium.pt")!,
+            id: "medium", title: "Medium (1.39B, Multilingual AVSR)",
+            url: URL(string: multiBase + "whisper-flamingo_multi-all_medium.pt")!,
             sourceFilename: "whisper-flamingo_multi-all_medium.pt",
-            safetensorsFilename: "mwhisper-flamingo-medium-fp16.safetensors",
-            expectedBytes: 5_570_138_493
+            safetensorsFilename: "mwhisper-flamingo-medium-fp16.safetensors", expectedBytes: 5_570_138_493
         ),
         ModelCatalogEntry(
-            id: "large-v2",
-            title: "Large-V2 Noisy (2.50B, English AVSR)",
-            url: URL(string: "https://data.csail.mit.edu/public-release-sls/whisper-flamingo/models/whisper-flamingo_en_large_vc2_noisy.pt")!,
+            id: "large-v2", title: "Large-V2 Noisy (2.50B, English AVSR)",
+            url: URL(string: enBase + "whisper-flamingo_en_large_vc2_noisy.pt")!,
             sourceFilename: "whisper-flamingo_en_large_vc2_noisy.pt",
-            safetensorsFilename: "whisper-flamingo_en_large_vc2_noisy-fp16.safetensors",
-            expectedBytes: 9_998_559_599
+            safetensorsFilename: "whisper-flamingo_en_large_vc2_noisy-fp16.safetensors", expectedBytes: 9_998_559_599
         ),
         ModelCatalogEntry(
-            id: "large-v2-clean",
-            title: "Large-V2 Clean (2.50B, English AVSR)",
-            url: URL(string: "https://data.csail.mit.edu/public-release-sls/whisper-flamingo/models/whisper-flamingo_en_large_vc2_clean.pt")!,
+            id: "large-v2-clean", title: "Large-V2 Clean (2.50B, English AVSR)",
+            url: URL(string: enBase + "whisper-flamingo_en_large_vc2_clean.pt")!,
             sourceFilename: "whisper-flamingo_en_large_vc2_clean.pt",
-            safetensorsFilename: "whisper-flamingo_en_large_vc2_clean-fp16.safetensors",
-            expectedBytes: 9_998_559_599
+            safetensorsFilename: "whisper-flamingo_en_large_vc2_clean-fp16.safetensors", expectedBytes: 9_998_559_599
         ),
         ModelCatalogEntry(
-            id: "en-x-large",
-            title: "Large-V2 En-X (2.50B, English/En->X AVSR)",
-            url: URL(string: "https://data.csail.mit.edu/public-release-sls/whisper-flamingo/models/whisper-flamingo_en-x_large.pt")!,
+            id: "en-x-large", title: "Large-V2 En-X (2.50B, English/En->X AVSR)",
+            url: URL(string: enBase + "whisper-flamingo_en-x_large.pt")!,
             sourceFilename: "whisper-flamingo_en-x_large.pt",
-            safetensorsFilename: "whisper-flamingo_en-x_large-fp16.safetensors",
-            expectedBytes: 9_998_540_847
+            safetensorsFilename: "whisper-flamingo_en-x_large-fp16.safetensors", expectedBytes: 9_998_540_847
         ),
         ModelCatalogEntry(
-            id: "face-landmarker",
-            title: "MediaPipe Face Landmarker (D435i)",
-            url: URL(string: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task")!,
-            sourceFilename: "face_landmarker.task",
-            safetensorsFilename: nil,
-            expectedBytes: 3_758_596
+            id: "usr2", title: "USR 2.0 Base+ (English VSR)",
+            url: URL(string: driveBase + "18vmJjdem5XPOA8bmizybIW5sLJuHMdRR")!,
+            sourceFilename: "baseplus_high_resource_lrs3vox2.pth",
+            safetensorsFilename: USR2Variant.basePlus.filename, expectedBytes: 1_389_096_590
         ),
+        ModelCatalogEntry(
+            id: "usr2-huge", title: "USR 2.0 Huge (English VSR)",
+            url: URL(string: driveBase + "1LzFOTYu45zCLOHGVLQt7pMGjw6jmmo9Y")!,
+            sourceFilename: "huge_high_resource_lrs2lrs3vox2avsp.pth",
+            safetensorsFilename: USR2Variant.huge.filename, expectedBytes: 7_597_175_714
+        ),
+        ModelCatalogEntry(
+            id: "face-landmarker", title: "MediaPipe Face Landmarker (D435i)",
+            url: URL(string: landmarkerURL)!,
+            sourceFilename: "face_landmarker.task", safetensorsFilename: nil, expectedBytes: 3_758_596
+        )
     ]
 
     public static let allBundleIDs: [String] = ["small", "medium", "large-v2", "face-landmarker"]
@@ -90,25 +79,17 @@ public enum ModelCatalog {
     }
 
     public static func defaultDownloadDirectory(explicitDir: URL? = nil) -> URL {
-        if let explicitDir {
-            return explicitDir.standardizedFileURL
-        }
-        if let envDir = ModelPaths.environmentDirectories().first {
-            return envDir.standardizedFileURL
-        }
-        if let saved = ModelPaths.savedModelsDir {
-            return saved
+        if let dir = explicitDir ?? ModelPaths.environmentDirectories().first ?? ModelPaths.savedModelsDir {
+            return dir.standardizedFileURL
         }
         let cwdModels = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("models")
-            .standardizedFileURL
+            .appendingPathComponent("models").standardizedFileURL
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: cwdModels.path, isDirectory: &isDir), isDir.boolValue {
             return cwdModels
         }
         return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("mwhisper-models")
-            .standardizedFileURL
+            .appendingPathComponent("mwhisper-models").standardizedFileURL
     }
 }
 
@@ -145,41 +126,29 @@ public enum ModelDownloaderError: Error, CustomStringConvertible {
 
 public enum ModelDownloader {
     public static func installedURL(
-        for entry: ModelCatalogEntry,
-        in directory: URL,
-        preferSafetensors: Bool = true
+        for entry: ModelCatalogEntry, in directory: URL, preferSafetensors: Bool = true
     ) -> URL? {
         let converted = entry.safetensorsFilename.map { directory.appendingPathComponent($0) }
-        let source = directory.appendingPathComponent(entry.sourceFilename)
-
-        func installedConverted() -> URL? {
-            guard let converted, (fileSize(at: converted) ?? 0) > 0 else { return nil }
-            return converted.standardizedFileURL
-        }
-        func installedSource() -> URL? {
-            hasCompleteSource(entry, at: source) ? source.standardizedFileURL : nil
-        }
-        return preferSafetensors ? installedConverted() ?? installedSource() : installedSource() ?? installedConverted()
+            .flatMap { (fileSize(at: $0) ?? 0) > 0 ? $0.standardizedFileURL : nil }
+        let sourceURL = directory.appendingPathComponent(entry.sourceFilename)
+        let source = hasCompleteSource(entry, at: sourceURL) ? sourceURL.standardizedFileURL : nil
+        return preferSafetensors ? (converted ?? source) : (source ?? converted)
     }
 
     public static func progressLine(
-        prefix: String,
-        downloadedBytes: Int64,
-        totalBytes: Int64,
-        bytesPerSecond: Double,
-        fractionDigits: Int
+        prefix: String, downloadedBytes: Int64, totalBytes: Int64, bytesPerSecond: Double, fractionDigits: Int
     ) -> String {
-        let mb = 1024.0 * 1024.0
+        let megabyte = 1024.0 * 1024.0
         let digits = Int32(fractionDigits)
-        let got = Double(downloadedBytes) / mb
-        let speed = bytesPerSecond / mb
+        let got = Double(downloadedBytes) / megabyte
+        let speed = bytesPerSecond / megabyte
         guard totalBytes > 0 else {
             return String(format: "%@ %.*f MB · %.1f MB/s", prefix, digits, got, speed)
         }
         let pct = Double(downloadedBytes) * 100.0 / Double(totalBytes)
         return String(
             format: "%@ %.*f / %.*f MB (%.1f%%) · %.1f MB/s",
-            prefix, digits, got, digits, Double(totalBytes) / mb, pct, speed
+            prefix, digits, got, digits, Double(totalBytes) / megabyte, pct, speed
         )
     }
 
@@ -190,12 +159,12 @@ public enum ModelDownloader {
         convertToFP16: Bool = true,
         removeSourcePt: Bool = false,
         onEvent: ((ModelDownloadEvent) -> Void)? = nil
-    ) throws -> URL {
-        let fm = FileManager.default
+    ) async throws -> URL {
+        let files = FileManager.default
         let destDir = directory.standardizedFileURL
         let partsDir = destDir.appendingPathComponent(".dl_parts")
-        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: partsDir, withIntermediateDirectories: true)
+        try files.createDirectory(at: destDir, withIntermediateDirectories: true)
+        try files.createDirectory(at: partsDir, withIntermediateDirectories: true)
 
         if convertToFP16, let stName = entry.safetensorsFilename {
             let stURL = destDir.appendingPathComponent(stName)
@@ -209,20 +178,16 @@ public enum ModelDownloader {
         let partURL = partsDir.appendingPathComponent("\(entry.sourceFilename).part")
 
         if !hasCompleteSource(entry, at: sourceURL) {
-            if entry.expectedBytes > 0, fileSize(at: partURL) == entry.expectedBytes {
-                try replaceFileAtomically(from: partURL, to: sourceURL, fm: fm)
-            } else {
-                try downloadFileWithResume(entry: entry, partURL: partURL, onEvent: onEvent)
+            if entry.expectedBytes <= 0 || fileSize(at: partURL) != entry.expectedBytes {
+                try await downloadFileWithResume(entry: entry, partURL: partURL, onEvent: onEvent)
                 let finalPartSize = fileSize(at: partURL) ?? 0
                 if finalPartSize <= 0 || (entry.expectedBytes > 0 && finalPartSize != entry.expectedBytes) {
                     throw ModelDownloaderError.incompleteDownload(
-                        expectedBytes: entry.expectedBytes,
-                        actualBytes: finalPartSize,
-                        partURL: partURL
+                        expectedBytes: entry.expectedBytes, actualBytes: finalPartSize, partURL: partURL
                     )
                 }
-                try replaceFileAtomically(from: partURL, to: sourceURL, fm: fm)
             }
+            try installFile(partURL, at: sourceURL)
         } else if entry.safetensorsFilename == nil {
             onEvent?(.alreadyInstalled(entry: entry, url: sourceURL))
             return sourceURL
@@ -231,15 +196,8 @@ public enum ModelDownloader {
         if convertToFP16, let stName = entry.safetensorsFilename {
             let outURL = destDir.appendingPathComponent(stName)
             onEvent?(.converting(entry: entry, inputURL: sourceURL, outputURL: outURL))
-            _ = try SafetensorsConverter.convert(.init(
-                inputURL: sourceURL,
-                outputURL: outURL,
-                manifestURL: nil,
-                fp16: true
-            ))
-            if removeSourcePt {
-                try? fm.removeItem(at: sourceURL)
-            }
+            try SafetensorsConverter.convert(inputURL: sourceURL, outputURL: outURL, fp16: true)
+            if removeSourcePt { try? files.removeItem(at: sourceURL) }
             onEvent?(.finished(entry: entry, url: outURL))
             return outURL
         }
@@ -249,8 +207,7 @@ public enum ModelDownloader {
     }
 
     private static func fileSize(at url: URL) -> Int64? {
-        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-        return (attrs?[.size] as? NSNumber)?.int64Value
+        ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value
     }
 
     private static func hasCompleteSource(_ entry: ModelCatalogEntry, at url: URL) -> Bool {
@@ -258,180 +215,66 @@ public enum ModelDownloader {
         return entry.expectedBytes <= 0 || size == entry.expectedBytes
     }
 
-    private static func replaceFileAtomically(from src: URL, to dst: URL, fm: FileManager) throws {
-        if fm.fileExists(atPath: dst.path) {
-            try fm.removeItem(at: dst)
+    static func installFile(_ file: URL, at destination: URL) throws {
+        if rename(file.path, destination.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        try fm.moveItem(at: src, to: dst)
     }
 
     private static func downloadFileWithResume(
-        entry: ModelCatalogEntry,
-        partURL: URL,
-        onEvent: ((ModelDownloadEvent) -> Void)?
-    ) throws {
-        var resumeOffset = fileSize(at: partURL) ?? 0
-        if entry.expectedBytes > 0 && resumeOffset > entry.expectedBytes {
-            try? FileManager.default.removeItem(at: partURL)
-            resumeOffset = 0
+        entry: ModelCatalogEntry, partURL: URL, onEvent: ((ModelDownloadEvent) -> Void)?
+    ) async throws {
+        let size = fileSize(at: partURL) ?? 0
+        let offset = entry.expectedBytes > 0 && size > entry.expectedBytes ? 0 : size
+        var request = URLRequest(url: entry.url, timeoutInterval: 120)
+        if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard http.statusCode == 200 || http.statusCode == 206 else {
+            throw ModelDownloaderError.httpError(statusCode: http.statusCode, url: entry.url)
         }
-
-        var request = URLRequest(url: entry.url)
-        request.timeoutInterval = 120
-        if resumeOffset > 0 {
-            request.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range")
+        guard http.mimeType != "text/html" else {
+            throw ModelDownloaderError.networkError(
+                "Download unavailable for \(entry.title). Check host quota or add \(entry.sourceFilename) manually."
+            )
         }
-
-        let delegate = ResumableDownloadDelegate(
-            entry: entry,
-            partURL: partURL,
-            resumeOffset: resumeOffset,
-            onEvent: onEvent
-        )
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 120
-        config.timeoutIntervalForResource = 0
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-
-        session.dataTask(with: request).resume()
-        delegate.wait()
-
-        if let error = delegate.failure {
-            throw error
+        let rangeHeader = http.value(forHTTPHeaderField: "Content-Range")
+        if http.statusCode == 206, rangeHeader?.hasPrefix("bytes \(offset)-") != true {
+            throw ModelDownloaderError.networkError("Mismatched Content-Range for \(entry.title)")
         }
-    }
-}
+        let start = http.statusCode == 206 ? offset : 0
+        if start == 0 { try Data().write(to: partURL) }
+        let file = try FileHandle(forWritingTo: partURL)
+        defer { try? file.close() }
+        try file.seek(toOffset: UInt64(start))
 
-private final class ResumableDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let entry: ModelCatalogEntry
-    private let partURL: URL
-    private let initialOffset: Int64
-    private let onEvent: ((ModelDownloadEvent) -> Void)?
-    private let semaphore = DispatchSemaphore(value: 0)
+        let length = http.expectedContentLength
+        let total = length > 0 ? start + length : entry.expectedBytes
+        let began = CFAbsoluteTimeGetCurrent()
+        var lastUpdate = 0.0, written = start
+        var buffer = [UInt8]()
+        let chunkSize = 256 * 1024
+        buffer.reserveCapacity(chunkSize)
 
-    private var fileHandle: FileHandle?
-    private var downloadedBytes: Int64 = 0
-    private var totalBytes: Int64 = 0
-    private var sessionStartBytes: Int64 = 0
-    private var startTime: CFAbsoluteTime = 0
-    private var lastEmitTime: CFAbsoluteTime = 0
-    private var receivedValidResponse = false
-    private var rangeSatisfiedAlready = false
-    var failure: Error?
-
-    init(
-        entry: ModelCatalogEntry,
-        partURL: URL,
-        resumeOffset: Int64,
-        onEvent: ((ModelDownloadEvent) -> Void)?
-    ) {
-        self.entry = entry
-        self.partURL = partURL
-        self.initialOffset = resumeOffset
-        self.totalBytes = entry.expectedBytes
-        self.onEvent = onEvent
-    }
-
-    func wait() {
-        semaphore.wait()
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        guard let http = response as? HTTPURLResponse else {
-            failure = ModelDownloaderError.networkError("Non-HTTP response for \(entry.url.absoluteString)")
-            completionHandler(.cancel)
-            return
-        }
-
-        let fm = FileManager.default
-        let status = http.statusCode
-
-        if status == 416 && entry.expectedBytes > 0 && initialOffset == entry.expectedBytes {
-            rangeSatisfiedAlready = true
-            downloadedBytes = initialOffset
-            totalBytes = entry.expectedBytes
-            completionHandler(.cancel)
-            return
-        }
-
-        guard status == 200 || status == 206 else {
-            failure = ModelDownloaderError.httpError(statusCode: status, url: entry.url)
-            completionHandler(.cancel)
-            return
-        }
-
-        do {
-            let partExists = fm.fileExists(atPath: partURL.path)
-            let resuming = status == 206 && initialOffset > 0 && partExists
-            if !partExists {
-                fm.createFile(atPath: partURL.path, contents: nil)
-            }
-            let handle = try FileHandle(forWritingTo: partURL)
-            if resuming {
-                try handle.seekToEnd()
-            } else {
-                try handle.truncate(atOffset: 0)
-            }
-            fileHandle = handle
-            downloadedBytes = resuming ? initialOffset : 0
-            if http.expectedContentLength > 0 {
-                totalBytes = downloadedBytes + http.expectedContentLength
-            }
-            sessionStartBytes = downloadedBytes
-            startTime = CFAbsoluteTimeGetCurrent()
-            lastEmitTime = 0
-            receivedValidResponse = true
-            completionHandler(.allow)
-        } catch {
-            failure = ModelDownloaderError.ioError(error.localizedDescription)
-            completionHandler(.cancel)
-        }
-    }
-
-    private func emitProgress(now: CFAbsoluteTime) {
-        let elapsed = max(1e-3, now - startTime)
-        let bps = Double(downloadedBytes - sessionStartBytes) / elapsed
-        onEvent?(.downloading(
-            entry: entry,
-            downloadedBytes: downloadedBytes,
-            totalBytes: totalBytes,
-            bytesPerSecond: max(0, bps)
-        ))
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard receivedValidResponse, failure == nil, let handle = fileHandle else { return }
-        do {
-            try handle.write(contentsOf: data)
-            downloadedBytes += Int64(data.count)
+        func flush(final: Bool) throws {
+            try file.write(contentsOf: buffer)
+            written += Int64(buffer.count)
+            buffer.removeAll(keepingCapacity: true)
             let now = CFAbsoluteTimeGetCurrent()
-            if lastEmitTime == 0 || (now - lastEmitTime) >= 0.2 {
-                lastEmitTime = now
-                emitProgress(now: now)
+            if final || now - lastUpdate >= 0.2 {
+                lastUpdate = now
+                onEvent?(.downloading(
+                    entry: entry, downloadedBytes: written, totalBytes: total,
+                    bytesPerSecond: Double(written - start) / max(now - began, 0.001)
+                ))
             }
-        } catch {
-            failure = ModelDownloaderError.ioError(error.localizedDescription)
-            dataTask.cancel()
         }
-    }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        try? fileHandle?.close()
-        fileHandle = nil
-
-        if rangeSatisfiedAlready {
-            failure = nil
-        } else if let error, failure == nil {
-            failure = ModelDownloaderError.networkError(error.localizedDescription)
-        } else if failure == nil && receivedValidResponse {
-            emitProgress(now: CFAbsoluteTimeGetCurrent())
+        for try await byte in bytes {
+            buffer.append(byte)
+            if buffer.count == chunkSize { try flush(final: false) }
         }
-        semaphore.signal()
+        try flush(final: true)
     }
 }

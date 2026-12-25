@@ -1,4 +1,23 @@
 import Foundation
+import MLX
+
+package final class ModelWeights {
+    package let url: URL
+    private var checkpoint: WeightLoader.Checkpoint?
+
+    package init(_ url: URL) { self.url = url }
+
+    func load() throws -> WeightLoader.Checkpoint {
+        if let checkpoint { return checkpoint }
+        let loaded = try MLX.loadArraysAndMetadata(url: url)
+        checkpoint = loaded
+        return loaded
+    }
+
+    func usr2Variant() throws -> USR2Variant? {
+        try load().metadata["architecture"].flatMap(USR2Variant.init(rawValue:))
+    }
+}
 
 /// Centralized discovery and persistence for model directories (`.safetensors` weights and `face_landmarker.task`).
 public enum ModelPaths {
@@ -100,18 +119,37 @@ public enum ModelPaths {
         }
     }
 
-    public static func resolveDefaultWeightsURL(explicitDir: URL? = nil) -> URL {
+    public static func preferredWeights(for mode: DecodeMode, in urls: [URL], previous: URL? = nil) -> URL? {
+        preferredModel(for: mode, in: urls, previous: previous)?.url
+    }
+
+    package static func preferredModel(for mode: DecodeMode, in urls: [URL], previous: URL?) -> ModelWeights? {
+        let filename = mode == .vsr ? USR2Variant.basePlus.filename : defaultWeightsFilename
+        let preferred = urls.filter { $0 == previous } + urls.filter { $0.lastPathComponent == filename }
+        var seen = Set<URL>()
+        for url in preferred + urls where seen.insert(url).inserted {
+            let weights = ModelWeights(url)
+            if (try? weights.usr2Variant() != nil) == (mode == .vsr) { return weights }
+        }
+        return nil
+    }
+
+    public static func resolveDefaultWeightsURL(explicitDir: URL? = nil, mode: DecodeMode = .avsr) -> URL {
+        resolveWeights(explicit: nil, explicitDir: explicitDir, mode: mode).url
+    }
+
+    package static func resolveWeights(explicit: URL?, explicitDir: URL?, mode: DecodeMode) -> ModelWeights {
+        if let explicit { return ModelWeights(explicit) }
         let dirs = searchDirectories(explicitDir: explicitDir)
+        let filename = mode == .vsr ? USR2Variant.basePlus.filename : defaultWeightsFilename
         for dir in dirs {
-            let candidate = dir.appendingPathComponent(defaultWeightsFilename)
+            let candidate = dir.appendingPathComponent(filename)
             if FileManager.default.fileExists(atPath: candidate.path) {
-                return candidate
+                return ModelWeights(candidate)
             }
         }
-        if let first = discoverSafetensors(explicitDir: explicitDir).first {
-            return first
-        }
-        return (dirs.first ?? URL(fileURLWithPath: "models")).appendingPathComponent(defaultWeightsFilename)
+        return preferredModel(for: mode, in: discoverSafetensors(explicitDir: explicitDir), previous: nil)
+            ?? ModelWeights((dirs.first ?? URL(fileURLWithPath: "models")).appendingPathComponent(filename))
     }
 
     public static func candidateFaceLandmarkerPaths(explicitDir: URL? = nil) -> [String] {

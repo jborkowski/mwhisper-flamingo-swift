@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import CoreVideo
 import Foundation
@@ -33,164 +34,93 @@ public enum VideoPreprocessor {
         Int((Double(audioSampleCount) / Double(sampleRate) * videoFPS).rounded())
     }
 
-    private static let inv255: Float = 1.0 / 255.0
-    private static let invStd: Float = 1.0 / imageStd
-
-    private static func resolvedFrameCount(_ available: Int, target: Int?) -> Int? {
-        let count = target.map { min(available, max(0, $0)) } ?? available
-        return count > 0 ? count : nil
-    }
-
-    private static func tensor(_ flat: [Float], frameCount: Int) -> MLXArray {
-        MLXArray(flat, [1, frameCount, cropSize, cropSize, 1])
-    }
-
-    private static func centerOffset(_ size: Int) -> Int {
-        Int((Double(size - cropSize) / 2.0).rounded())
-    }
-
-    private static func normalize(_ gray: Float) -> Float {
-        (gray * inv255 - imageMean) * invStd
-    }
-
-    /// Wraps pre-cropped, pre-normalized `88x88` frames (`(gray/255 - 0.421) / 0.165`) into `[1, T_v, 88, 88, 1]`.
-    /// Returns `nil` when `frames` is empty or trimmed length is `0`.
     public static func makeVideoTensor(
         fromNormalizedFrames88x88 frames: [[Float]],
         targetFrameCount: Int? = nil
     ) -> MLXArray? {
-        guard let count = Self.resolvedFrameCount(frames.count, target: targetFrameCount) else { return nil }
-
-        var flat = [Float]()
-        flat.reserveCapacity(count * cropPixels)
-        for f in frames[..<count] {
-            precondition(f.count == cropPixels, "Expected \(cropPixels) floats per frame, got \(f.count)")
-            flat.append(contentsOf: f)
-        }
-        return tensor(flat, frameCount: count)
+        let count = min(frames.count, targetFrameCount ?? frames.count)
+        guard count > 0 else { return nil }
+        let selected = frames.prefix(count)
+        precondition(selected.allSatisfy { $0.count == cropPixels })
+        return MLXArray(Array(selected.joined()), [1, count, cropSize, cropSize, 1])
     }
 
-    /// Wraps a flat buffer of `frameCount * 88 * 88` pre-normalized floats into `[1, T_v, 88, 88, 1]`.
-    /// Returns `nil` when `frameCount` or trimmed length is `0`.
-    public static func makeVideoTensor(
-        fromFlatNormalized88x88 buffer: [Float],
-        frameCount: Int,
-        targetFrameCount: Int? = nil
-    ) -> MLXArray? {
-        precondition(buffer.count >= frameCount * cropPixels, "Buffer too small for \(frameCount) 88x88 frames")
-        guard let count = Self.resolvedFrameCount(frameCount, target: targetFrameCount) else { return nil }
-
-        let totalFloats = count * cropPixels
-        return tensor(buffer.count == totalFloats ? buffer : Array(buffer[..<totalFloats]), frameCount: count)
+    static func centerCrop(_ frame: [UInt8]) -> [UInt8] {
+        precondition(frame.count == 96 * 96)
+        var crop = [UInt8](repeating: 0, count: cropPixels)
+        for row in 0..<cropSize {
+            let start = (4 + row) * 96 + 4
+            crop.replaceSubrange((row * cropSize)..<((row + 1) * cropSize), with: frame[start..<(start + cropSize)])
+        }
+        return crop
     }
 
-    /// Center-crops `width x height` (default `96x96`) UInt8 grayscale frames to `88x88`,
-    /// normalizes via `(gray / 255.0 - 0.421) / 0.165`, and returns `[1, T_v, 88, 88, 1]`.
-    public static func makeVideoTensor(
-        fromGrayscale96x96Frames frames: [[UInt8]],
-        width: Int = 96,
-        height: Int = 96,
-        targetFrameCount: Int? = nil
-    ) -> MLXArray? {
-        guard width >= cropSize && height >= cropSize else { return nil }
-        guard let count = Self.resolvedFrameCount(frames.count, target: targetFrameCount) else { return nil }
-
-        let deltaW = centerOffset(width)
-        let deltaH = centerOffset(height)
-
-        var flat = [Float](repeating: 0, count: count * cropPixels)
-        for t in 0..<count {
-            let src = frames[t]
-            precondition(src.count == width * height, "Expected \(width * height) bytes per frame, got \(src.count)")
-            let frameOutOffset = t * cropPixels
-            for y in 0..<cropSize {
-                let srcRow = (deltaH + y) * width + deltaW
-                let dstRow = frameOutOffset + y * cropSize
-                for x in 0..<cropSize {
-                    flat[dstRow + x] = normalize(Float(src[srcRow + x]))
-                }
-            }
-        }
-        return tensor(flat, frameCount: count)
+    static func normalize(_ gray: [UInt8]) -> [Float] {
+        var values = vDSP.integerToFloatingPoint(gray, floatingPointType: Float.self)
+        vDSP.multiply(1 / 255, values, result: &values)
+        vDSP.add(-imageMean, values, result: &values)
+        vDSP.multiply(1 / imageStd, values, result: &values)
+        return values
     }
 
     /// Reads a 25 fps MP4 mouth clip via AVFoundation, converts to grayscale, center-crops `88x88`,
     /// normalizes `(gray / 255.0 - 0.421) / 0.165`, trims to `targetFrameCount`, and returns `[1, T_v, 88, 88, 1]`.
     public static func loadVideoMP4(url: URL, targetFrameCount: Int? = nil) throws -> MLXArray? {
+        try makeVideoTensor(fromNormalizedFrames88x88: loadFrames(url: url, targetFrameCount: targetFrameCount))
+    }
+
+    static func loadFrames(url: URL, targetFrameCount: Int?) throws -> [[Float]] {
+        try waitForResult { try await readFrames(url: url, targetFrameCount: targetFrameCount) }
+    }
+
+    private static func readFrames(url: URL, targetFrameCount: Int?) async throws -> [[Float]] {
         let asset = AVURLAsset(url: url)
-        let semaphore = DispatchSemaphore(value: 0)
-        var loadedTracks: [AVAssetTrack] = []
-        var loadError: Error?
-
-        Task {
-            do {
-                loadedTracks = try await asset.loadTracks(withMediaType: .video)
-            } catch {
-                loadError = error
-            }
-            semaphore.signal()
-        }
-        semaphore.wait()
-
-        if let loadError { throw loadError }
-        guard let track = loadedTracks.first else {
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw VideoPreprocessorError.noVideoTrack(url)
         }
-
         let reader = try AVAssetReader(asset: asset)
-        let outputSettings: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
-        ]
-        let trackOutput = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
+        let settings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)]
+        let trackOutput = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
         trackOutput.alwaysCopiesSampleData = false
         reader.add(trackOutput)
-
         guard reader.startReading() else {
             throw VideoPreprocessorError.readerFailed(reader.error?.localizedDescription ?? "Unknown start error")
         }
 
         var frames: [[Float]] = []
-
-        while reader.status == .reading {
-            if let target = targetFrameCount, frames.count >= target { break }
+        let bt601: [Int16] = [114, 587, 299, 0]
+        while reader.status == .reading, frames.count < (targetFrameCount ?? .max) {
             guard let sampleBuffer = trackOutput.copyNextSampleBuffer() else { break }
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { continue }
-
             CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
-            let width = CVPixelBufferGetWidth(pixelBuffer)
-            let height = CVPixelBufferGetHeight(pixelBuffer)
+            let width = CVPixelBufferGetWidth(pixelBuffer), height = CVPixelBufferGetHeight(pixelBuffer)
             let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-            guard let basePtr = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else { continue }
+            guard let basePtr = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else {
+                continue
+            }
             guard width >= cropSize && height >= cropSize else {
-                throw VideoPreprocessorError.invalidFrameDimensions("Frame \(width)x\(height) smaller than \(cropSize)x\(cropSize)")
+                let message = "Frame \(width)x\(height) smaller than \(cropSize)x\(cropSize)"
+                throw VideoPreprocessorError.invalidFrameDimensions(message)
             }
-
-            let deltaW = centerOffset(width)
-            let deltaH = centerOffset(height)
-            var frame = [Float](repeating: 0, count: cropPixels)
-
-            for y in 0..<cropSize {
-                let rowPtr = basePtr.advanced(by: (deltaH + y) * bytesPerRow)
-                let dstRow = y * cropSize
-                for x in 0..<cropSize {
-                    let px = rowPtr.advanced(by: (deltaW + x) * 4)
-                    // 32BGRA -> BT.601 grayscale matching cv2.cvtColor(BGR2GRAY)
-                    let b = Float(px[0])
-                    let g = Float(px[1])
-                    let r = Float(px[2])
-                    let gray = (0.114 * b + 0.587 * g + 0.299 * r).rounded()
-                    frame[dstRow + x] = normalize(gray)
-                }
+            let offsetX = (width - cropSize + 1) / 2, offsetY = (height - cropSize + 1) / 2
+            var bgra = vImage_Buffer(
+                data: basePtr.advanced(by: offsetY * bytesPerRow + offsetX * 4),
+                height: vImagePixelCount(cropSize), width: vImagePixelCount(cropSize), rowBytes: bytesPerRow
+            )
+            var gray = [UInt8](repeating: 0, count: cropPixels)
+            gray.withUnsafeMutableBytes { bytes in
+                var output = vImage_Buffer(
+                    data: bytes.baseAddress, height: bgra.height, width: bgra.width, rowBytes: cropSize
+                )
+                _ = vImageMatrixMultiply_ARGB8888ToPlanar8(&bgra, &output, bt601, 1000, nil, 0, 0)
             }
-            frames.append(frame)
+            frames.append(normalize(gray))
         }
-
         if reader.status == .failed {
             throw VideoPreprocessorError.readerFailed(reader.error?.localizedDescription ?? "Unknown read error")
         }
-
-        return makeVideoTensor(fromNormalizedFrames88x88: frames, targetFrameCount: targetFrameCount)
+        return frames
     }
 }

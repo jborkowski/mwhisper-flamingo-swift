@@ -1,136 +1,63 @@
 import Foundation
 import MLX
-import XCTest
 @testable import MWhisperFlamingo
+import XCTest
 
 final class ConverterTests: XCTestCase {
-    func testFoldWeightNormDim2() throws {
-        let g: [Float] = [2, -3, 0.5, 4]
-        let v: [Float] = [
-             1,  3,  1e-14, 0,
-            -2,  0, -2e-14, 0,
-             3,  4,      0, 0,
-             4, -5,      0, 0,
-             5,  0,      0, 0,
-            -6, 12,      0, 0,
-        ]
-        let folded = try WeightTransforms.foldWeightNormDim2(
-            name: "pos_conv", weightG: g, shapeG: [1, 1, 4],
-            weightV: v, shapeV: [2, 3, 4]
-        )
-        guard folded.count == v.count else {
-            return XCTFail("Expected \(v.count) folded weights, got \(folded.count)")
-        }
+    private let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent("Fixtures/flamingo.zip")
 
-        // Column norms span regular, sub-epsilon, and zero inputs.
-        let norms: [Double] = [sqrt(91.0), sqrt(194.0), sqrt(5.0) * 1e-14, 0]
-        for index in v.indices {
-            let k = index % 4
-            let expected = Double(g[k]) * Double(v[index]) / max(norms[k], 1e-12)
-            XCTAssertEqual(Double(folded[index]), expected, accuracy: 1e-6, "Element \(index)")
-        }
-    }
-
-    func testConvolutionTransposesMoveInputChannelsLast() {
-        checkTranspose(kernel: [4], transform: WeightTransforms.transposeConv1d)
-        checkTranspose(kernel: [4, 5], transform: WeightTransforms.transposeConv2d)
-        checkTranspose(kernel: [4, 5, 6], transform: WeightTransforms.transposeConv3d)
-    }
-
-    private func checkTranspose(
-        kernel: [Int],
-        transform: ([Float], [Int]) -> ([Float], [Int]),
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) {
-        let spatialCount = kernel.reduce(1, *)
-        let source = (0..<(2 * 3 * spatialCount)).map { Float($0) }
-        let (values, shape) = transform(source, [2, 3] + kernel)
-        XCTAssertEqual(shape, [2] + kernel + [3], file: file, line: line)
-
-        var expected: [Float] = []
-        for output in 0..<2 {
-            for position in 0..<spatialCount {
-                for input in 0..<3 {
-                    expected.append(source[(output * 3 + input) * spatialCount + position])
-                }
+    func testConvertsStridedTorchViewsAndBothWeightNormFormats() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("weights.safetensors")
+        for fp16 in [false, true] {
+            try SafetensorsConverter.convert(inputURL: fixture, outputURL: url, fp16: fp16)
+            let (weights, metadata) = try MLX.loadArraysAndMetadata(url: url)
+            XCTAssertEqual(metadata["format"], "mlx")
+            XCTAssertEqual(metadata["n_audio_head"], "2")
+            XCTAssertEqual(metadata["layer_norm_first"], "true")
+            let conv = try XCTUnwrap(weights["encoder.conv1.weight"])
+            XCTAssertEqual(conv.dtype, fp16 ? .float16 : .float32)
+            XCTAssertEqual(conv.shape, [64, 3, 2])
+            XCTAssertEqual(conv.asArray(Float.self), (3..<387).map(Float.init))
+            let fp32Keys = [
+                "encoder.video_projection_scalar",
+                "decoder.blocks.0.ff_gate",
+                "encoder.video_model.bn1.running_mean"
+            ]
+            for key in fp32Keys {
+                XCTAssertEqual(weights[key]?.dtype, .float32)
+            }
+            let prefix = "encoder.video_model."
+            XCTAssertEqual(weights[prefix + "conv2d.weight"]?.shape, [1, 2, 3, 2])
+            XCTAssertEqual(weights[prefix + "conv3d.weight"]?.shape, [1, 2, 2, 3, 2])
+            XCTAssertFalse(weights.keys.contains { $0.contains("w2v_model") || $0.contains("num_batches") })
+            for key in ["feature_extractor_audio.weight", "mask_emb", "final_proj.weight"] {
+                XCTAssertNil(weights[prefix + key])
+            }
+            for name in ["legacy", "new"] {
+                let folded = try XCTUnwrap(weights[prefix + name + ".weight"])
+                XCTAssertEqual(folded.shape, [1, 4, 2])
+                let expected: [Float] = [1.2, 1.6, -15.0 / 13, -36.0 / 13, 0.005, 0, 0, 0]
+                let values = folded.asArray(Float.self)
+                XCTAssertEqual(values, fp16 ? expected.map { Float(Float16($0)) } : expected)
             }
         }
-        XCTAssertEqual(values, expected, file: file, line: line)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [url.lastPathComponent])
     }
 
-    func testSafetensorsRoundTripWithMLX() throws {
+    func testBadCheckpointLeavesExistingWeightsIntact() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-
         let url = directory.appendingPathComponent("weights.safetensors")
-        let full: [Float] = [1.0001, -3.25, 0, 42]
-        let half: [Float] = [-2.5, 0.125, 1, 0.1, 8, 1024]
-        let records = [
-            SafetensorsWriter.TensorRecord(
-                name: "weights", dtype: "F16", shape: [2, 3],
-                data: WeightTransforms.float32ToRawBytes(half, dtype: .f16)
-            ),
-            SafetensorsWriter.TensorRecord(
-                name: "bias", dtype: "F32", shape: [4],
-                data: WeightTransforms.float32ToRawBytes(full, dtype: .f32)
-            ),
-        ]
-        try SafetensorsWriter.write(tensors: records, metadata: ["format": "mlx"], to: url)
-
-        let arrays = try MLX.loadArrays(url: url)
-        XCTAssertEqual(arrays.count, 2)
-        let bias = try XCTUnwrap(arrays["bias"])
-        XCTAssertEqual(bias.dtype, .float32)
-        XCTAssertEqual(bias.shape, [4])
-        XCTAssertEqual(bias.asArray(Float.self), full)
-        let weights = try XCTUnwrap(arrays["weights"])
-        XCTAssertEqual(weights.dtype, .float16)
-        XCTAssertEqual(weights.shape, [2, 3])
-        XCTAssertEqual(weights.asArray(Float.self), half.map { Float(Float16($0)) })
-    }
-
-    func testSkippedCheckpointKeys() {
-        for key in [
-            "encoder.video_model.bn1.num_batches_tracked",
-            "encoder.video_model.feature_extractor_audio.proj.weight",
-            "encoder.video_model.final_proj.bias",
-            "encoder.video_model.label_embs_concat",
-            "encoder.video_model.mask_emb",
-        ] {
-            XCTAssertTrue(SafetensorsConverter.shouldSkipKey(key), key)
-        }
-        for key in [
-            "encoder.video_model.feature_extractor_video.proj.weight",
-            "encoder.video_model.bn1.running_mean",
-            "encoder.conv1.weight",
-        ] {
-            XCTAssertFalse(SafetensorsConverter.shouldSkipKey(key), key)
-        }
-    }
-
-    func testFloat32CheckpointKeys() {
-        for key in [
-            "encoder.norm.running_mean",
-            "encoder.norm.running_var",
-            "encoder.video_model.frontend3D.1.weight",
-            "encoder.video_model.bn1.bias",
-            "encoder.video_model.bn2.weight",
-            "encoder.video_model.downsample.1.weight",
-            "decoder.blocks.0.attn_gate",
-            "decoder.blocks.0.ff_gate",
-            "encoder.video_projection_scalar",
-        ] {
-            XCTAssertTrue(SafetensorsConverter.shouldKeepFloat32(key), key)
-        }
-        for key in [
-            "encoder.video_model.frontend3D.0.weight",
-            "decoder.blocks.0.attn.query.weight",
-            "encoder.conv1.bias",
-        ] {
-            XCTAssertFalse(SafetensorsConverter.shouldKeepFloat32(key), key)
-        }
+        let input = directory.appendingPathComponent("truncated.pt")
+        let original = Data([1, 2, 3])
+        try original.write(to: url)
+        try Data().write(to: input)
+        XCTAssertThrowsError(try SafetensorsConverter.convert(inputURL: input, outputURL: url, fp16: true))
+        XCTAssertEqual(try Data(contentsOf: url), original)
     }
 
     func testConfigInferenceAcrossSmallMediumLargeAndVideoOnly() throws {
@@ -144,44 +71,32 @@ final class ConverterTests: XCTestCase {
                     videoLayerNormDim: 768, layerNormFirst: false
                 ),
                 "video-only-base-postln"
-            ),
+            )
         ]
 
         for (expected, label) in cases {
-            let pyShapes = makeMinimalShapes(for: expected, isPyTorchLayout: true)
-            let inferredPy = try WhisperFlamingoConfig.infer(
-                fromTensorShapes: pyShapes,
-                isPyTorchLayout: true
+            let shapes = makeMinimalShapes(for: expected)
+            XCTAssertEqual(
+                try WhisperFlamingoConfig.infer(fromTensorShapes: shapes, metadata: expected.metadataDictionary()),
+                expected, "Metadata layout mismatch for \(label)"
             )
-            XCTAssertEqual(inferredPy, expected, "PyTorch layout mismatch for \(label)")
-
-            let mlxShapes = makeMinimalShapes(for: expected, isPyTorchLayout: false)
-            let inferredMlx = try WhisperFlamingoConfig.infer(
-                fromTensorShapes: mlxShapes,
-                metadata: expected.metadataDictionary(),
-                isPyTorchLayout: false
+            XCTAssertEqual(
+                try WhisperFlamingoConfig.infer(fromTensorShapes: shapes),
+                expected, "Default head inference mismatch for \(label)"
             )
-            XCTAssertEqual(inferredMlx, expected, "MLX layout mismatch for \(label)")
         }
 
-        // Verify metadata override works for non-standard layerNormFirst.
-        let smallShapes = makeMinimalShapes(for: .small, isPyTorchLayout: true)
+        let smallShapes = makeMinimalShapes(for: .small)
         let overrideCfg = try WhisperFlamingoConfig.infer(
             fromTensorShapes: smallShapes,
-            metadata: ["hp.layer_norm_first": "false"],
-            isPyTorchLayout: true
+            metadata: ["layer_norm_first": "false"]
         )
         XCTAssertFalse(overrideCfg.layerNormFirst)
     }
 
-    private func makeMinimalShapes(
-        for cfg: WhisperFlamingoConfig,
-        isPyTorchLayout: Bool
-    ) -> [String: [Int]] {
+    private func makeMinimalShapes(for cfg: WhisperFlamingoConfig) -> [String: [Int]] {
         var shapes: [String: [Int]] = [
-            "encoder.conv1.weight": isPyTorchLayout
-                ? [cfg.nAudioState, cfg.nMels, 3]
-                : [cfg.nAudioState, 3, cfg.nMels],
+            "encoder.conv1.weight": [cfg.nAudioState, 3, cfg.nMels],
             "encoder.positional_embedding": [cfg.nAudioCtx, cfg.nAudioState],
             "decoder.token_embedding.weight": [cfg.nVocab, cfg.nTextState],
             "decoder.positional_embedding": [cfg.nTextCtx, cfg.nTextState],
@@ -189,16 +104,17 @@ final class ConverterTests: XCTestCase {
             "encoder.video_model.layer_norm.weight": [cfg.videoLayerNormDim],
             "encoder.video_model.post_extract_proj.weight": [cfg.nVideoState, cfg.videoLayerNormDim],
             "encoder.video_model.encoder.layer_norm.weight": [cfg.nVideoState],
-            "encoder.video_projection.weight": [cfg.nAudioState, cfg.nVideoState],
+            "encoder.video_projection.weight": [cfg.nAudioState, cfg.nVideoState]
         ]
-        for i in 0..<cfg.nAudioLayer {
-            shapes["encoder.blocks.\(i).attn.query.weight"] = [cfg.nAudioState, cfg.nAudioState]
+        for layer in 0..<cfg.nAudioLayer {
+            shapes["encoder.blocks.\(layer).attn.query.weight"] = [cfg.nAudioState, cfg.nAudioState]
         }
-        for i in 0..<cfg.nTextLayer {
-            shapes["decoder.blocks.\(i).attn.query.weight"] = [cfg.nTextState, cfg.nTextState]
+        for layer in 0..<cfg.nTextLayer {
+            shapes["decoder.blocks.\(layer).attn.query.weight"] = [cfg.nTextState, cfg.nTextState]
         }
-        for i in 0..<cfg.nVideoLayer {
-            shapes["encoder.video_model.encoder.layers.\(i).self_attn.q_proj.weight"] = [cfg.nVideoState, cfg.nVideoState]
+        for layer in 0..<cfg.nVideoLayer {
+            let key = "encoder.video_model.encoder.layers.\(layer).self_attn.q_proj.weight"
+            shapes[key] = [cfg.nVideoState, cfg.nVideoState]
         }
         return shapes
     }

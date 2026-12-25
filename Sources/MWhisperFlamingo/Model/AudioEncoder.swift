@@ -3,15 +3,15 @@ import MLXNN
 
 final class WhisperEncoderBlock: Module, UnaryLayer {
     let attn: WhisperMultiHeadAttention
-    @ModuleInfo(key: "attn_ln") var attnLn: Float32LayerNorm
+    @ModuleInfo(key: "attn_ln") var attnLn: LayerNorm
     let mlp: WhisperMLP
-    @ModuleInfo(key: "mlp_ln") var mlpLn: Float32LayerNorm
+    @ModuleInfo(key: "mlp_ln") var mlpLn: LayerNorm
 
     init(width: Int, heads: Int) {
         self.attn = WhisperMultiHeadAttention(width: width, heads: heads)
-        self._attnLn.wrappedValue = Float32LayerNorm(width)
+        self._attnLn.wrappedValue = LayerNorm(dimensions: width)
         self.mlp = WhisperMLP(width: width)
-        self._mlpLn.wrappedValue = Float32LayerNorm(width)
+        self._mlpLn.wrappedValue = LayerNorm(dimensions: width)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -25,7 +25,7 @@ final class AudioEncoder: Module {
     let conv2: Conv1d
     @ParameterInfo(key: "positional_embedding") var positionalEmbedding: MLXArray
     let blocks: [WhisperEncoderBlock]
-    @ModuleInfo(key: "ln_post") var lnPost: Float32LayerNorm
+    @ModuleInfo(key: "ln_post") var lnPost: LayerNorm
     @ModuleInfo(key: "video_model") var videoModel: MAVHuBERTVisualEncoder
     @ModuleInfo(key: "video_projection") var videoProjection: Linear
     @ParameterInfo(key: "video_projection_scalar") var videoProjectionScalar: MLXArray
@@ -40,7 +40,7 @@ final class AudioEncoder: Module {
         self.blocks = (0..<config.nAudioLayer).map { _ in
             WhisperEncoderBlock(width: d, heads: config.nAudioHead)
         }
-        self._lnPost.wrappedValue = Float32LayerNorm(d)
+        self._lnPost.wrappedValue = LayerNorm(dimensions: d)
         self._videoModel.wrappedValue = MAVHuBERTVisualEncoder(config: config)
         self._videoProjection.wrappedValue = Linear(config.nVideoState, d, bias: true)
         self._videoProjectionScalar.wrappedValue = MLXArray(Float(1.0))
@@ -64,6 +64,12 @@ final class AudioEncoder: Module {
     /// Expects video NDHWC shaped `[B, T_v, 88, 88, 1]`, returns `xv` shaped `[B, T_v, nAudioState]`.
     func forwardVideo(_ video: MLXArray) -> MLXArray {
         let projected = videoProjection(videoModel(video.asType(computeDType)))
+        return projected * videoProjectionScalar.asType(projected.dtype)
+    }
+
+    /// Expects precomputed ResEncoder features `[B, T_v, 512]`, returns `xv` shaped `[B, T_v, nAudioState]`.
+    func forwardVideoFromResNet(_ resnetFeatures: MLXArray) -> MLXArray {
+        let projected = videoProjection(videoModel.forwardFromResNet(resnetFeatures.asType(computeDType)))
         return projected * videoProjectionScalar.asType(projected.dtype)
     }
 }
