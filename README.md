@@ -146,12 +146,12 @@ The wizard checks for at least one second of changing video, 80% valid depth and
 
 ### Next steps for lip depth and mobile use
 
-The [BIWI 3D Audiovisual Corpus of Affective Communication](https://tsapps.nist.gov/BDbC/Search/Details/492) from ETH Zurich inspired our MediaPipe Z experiment. BIWI recorded speech alongside 3D face scans at 25 fps. Can a single RGB camera capture enough of that lip motion to improve recognition? We estimate protrusion from the difference between cheek and lip [landmark Z values](https://developers.google.com/edge/api/mediapipe/swift/vision/Classes/NormalizedLandmark), scaled by the distance between iris centers. This signal is relative. We use BIWI as a research reference and train on reviewed local recordings.
+- [ ] **Intel D435i** — Fine-tune locally and compare word error rates with and without the adapter on unseen sentences from a second session.
+- [ ] **iPhone RGB** — Test MediaPipe Z through [Continuity Camera](https://support.apple.com/en-us/102546) on the Mac.
+- [ ] **iPhone TrueDepth** — Record [synchronized front-camera video and depth](https://developer.apple.com/documentation/avfoundation/streaming-depth-data-from-the-truedepth-camera) in a native iOS recorder.
+- [ ] **Pocket use** — Test whether an exposed chest-pocket camera can track the mouth and recognize speech while walking.
 
-1. **Establish the Intel D435i baseline.** Use `just record-depth`. Check that rounding the lips changes both signals more than moving the head with relaxed lips. The five default prompts leave only eight words for scoring. Collect varied phrases and reserve a second session with unseen sentences. Compare word errors for all four conditions on identical clips before choosing an adapter.
-2. **Try the iPhone as a webcam today.** In the Mac app, select the iPhone under **Cam**, enable **MediaPipe Z**, then choose **Fine-tune…**. [Continuity Camera](https://support.apple.com/en-us/102546) uses the rear cameras. This tests RGB video and estimated Z. Compare against the same crops with the adapter off.
-3. **Test front TrueDepth on iOS next.** Build a small [synchronized video and depth recorder](https://developer.apple.com/documentation/avfoundation/streaming-depth-data-from-the-truedepth-camera). Measure noise, missing depth and head-motion sensitivity on the actual phone. Keep iPhone recordings and adapters separate from D435i data. Train on the Mac first.
-4. **Test pocket placement.** Compare an eye-level mount with the phone clipped above a chest pocket, camera angled toward the face. Keep the eyes, cheeks and lips visible. Measure tracking coverage, word errors, latency and heat while standing and walking. A covered camera cannot support lipreading. On-device recognition is a future step.
+MediaPipe Z estimates relative lip motion from [facial landmarks](https://developers.google.com/edge/api/mediapipe/swift/vision/Classes/NormalizedLandmark). ETH Zurich’s [BIWI 3D Audiovisual Corpus](https://tsapps.nist.gov/BDbC/Search/Details/492) inspired the experiment.
 
 ### Replay D435i recordings
 
