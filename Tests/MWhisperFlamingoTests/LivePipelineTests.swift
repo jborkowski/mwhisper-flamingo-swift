@@ -709,10 +709,10 @@ final class LivePipelineTests: XCTestCase {
     }
 
     func testUSR2RejectsFrozenVideo() {
-        let frozen = MLXArray([Float(0), 1, 0, 1]).reshaped(1, 2, 1, 2, 1)
-        let changing = MLXArray([Float(0), 1, 1, 0]).reshaped(1, 2, 1, 2, 1)
-        XCTAssertFalse(USR2Engine.hasChangingFrames(frozen))
-        XCTAssertTrue(USR2Engine.hasChangingFrames(changing))
+        XCTAssertFalse(USR2Engine.hasChangingFrames([]))
+        XCTAssertFalse(USR2Engine.hasChangingFrames([[0, 1]]))
+        XCTAssertFalse(USR2Engine.hasChangingFrames([[0, 1], [0, 1]]))
+        XCTAssertTrue(USR2Engine.hasChangingFrames([[0, 1], [0, 1], [1, 0]]))
     }
 
     func testUSR2RelativePositionShift() {

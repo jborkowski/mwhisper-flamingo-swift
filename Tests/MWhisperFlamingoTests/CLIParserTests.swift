@@ -19,6 +19,7 @@ final class CLIParserTests: XCTestCase {
         XCTAssertThrowsError(try Decode.parse(["--mode", "vsr"]))
         XCTAssertThrowsError(try Decode.parse(["--mode", "invalid", "--video", "clip.mp4"]))
         XCTAssertThrowsError(try Live.parse(["--beam", "many"]))
+        XCTAssertThrowsError(try Live.parse(["--mode", "vsr", "--lang", "pl"]))
     }
 
     func testLiveHelperArguments() throws {

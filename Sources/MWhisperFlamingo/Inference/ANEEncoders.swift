@@ -241,6 +241,8 @@ enum ANECompilerBridge {
         let proc = Process()
         proc.executableURL = executable
         proc.arguments = arguments
+        proc.environment = ProcessInfo.processInfo.environment
+            .merging(["PYTHONDONTWRITEBYTECODE": "1"]) { _, new in new }
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice

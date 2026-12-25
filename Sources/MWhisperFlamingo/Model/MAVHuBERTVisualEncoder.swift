@@ -79,8 +79,12 @@ final class ResNetTrunk: Module, UnaryLayer {
             ? ResNetDownsample(inChannels: inChannels, outChannels: outChannels, stride: stride)
             : nil
         return [
-            ResNetBasicBlock(inChannels: inChannels, outChannels: outChannels, stride: stride, downsample: ds, swish: swish),
-            ResNetBasicBlock(inChannels: outChannels, outChannels: outChannels, stride: 1, downsample: nil, swish: swish)
+            ResNetBasicBlock(
+                inChannels: inChannels, outChannels: outChannels, stride: stride, downsample: ds, swish: swish
+            ),
+            ResNetBasicBlock(
+                inChannels: outChannels, outChannels: outChannels, stride: 1, downsample: nil, swish: swish
+            )
         ]
     }
 
@@ -259,8 +263,7 @@ final class MAVHuBERTVisualEncoder: Module, UnaryLayer {
         let padDim = videoLayerNormDim - featuresVideo.dim(-1)
         var fused = featuresVideo
         if padDim > 0 {
-            let zeros = MLXArray.zeros([featuresVideo.dim(0), featuresVideo.dim(1), padDim], dtype: featuresVideo.dtype)
-            fused = concatenated([zeros, featuresVideo], axis: -1)
+            fused = padded(featuresVideo, widths: [IntOrPair(0), IntOrPair(0), IntOrPair((padDim, 0))])
         }
         return encoder(postExtractProj(layerNorm(fused)))
     }

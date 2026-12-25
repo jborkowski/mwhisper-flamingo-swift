@@ -43,21 +43,22 @@ struct KVCacheEntry {
     let values: MLXArray
 }
 
+private func splitHeads(_ tensor: MLXArray, heads: Int) -> MLXArray {
+    let headDim = tensor.dim(2) / heads
+    return tensor.reshaped(tensor.dim(0), tensor.dim(1), heads, headDim).transposed(0, 2, 1, 3)
+}
+
 private func scaledDotProductAttention(
-    query: MLXArray,
-    key: MLXArray,
-    value: MLXArray,
-    nHead: Int,
+    queries: MLXArray,
+    keys: MLXArray,
+    values: MLXArray,
     mask: MLXFast.ScaledDotProductAttentionMaskMode = .none
 ) -> MLXArray {
-    let headDim = query.dim(2) / nHead
-    func heads(_ x: MLXArray) -> MLXArray {
-        x.reshaped(x.dim(0), x.dim(1), nHead, headDim).transposed(0, 2, 1, 3)
-    }
+    let headDim = queries.dim(3)
     return MLXFast.scaledDotProductAttention(
-        queries: heads(query), keys: heads(key), values: heads(value),
+        queries: queries, keys: keys, values: values,
         scale: 1 / Float(headDim).squareRoot(), mask: mask
-    ).transposed(0, 2, 1, 3).reshaped(query.shape)
+    ).transposed(0, 2, 1, 3).reshaped(queries.dim(0), queries.dim(2), queries.dim(1) * headDim)
 }
 
 final class WhisperMultiHeadAttention: Module {
@@ -76,7 +77,11 @@ final class WhisperMultiHeadAttention: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        out(scaledDotProductAttention(query: query(x), key: key(x), value: value(x), nHead: nHead))
+        out(scaledDotProductAttention(
+            queries: splitHeads(query(x), heads: nHead),
+            keys: splitHeads(key(x), heads: nHead),
+            values: splitHeads(value(x), heads: nHead)
+        ))
     }
 
     func callAsFunction(
@@ -85,19 +90,21 @@ final class WhisperMultiHeadAttention: Module {
         kvCache: inout KVCacheEntry?
     ) -> MLXArray {
         let kv: KVCacheEntry
-        if let xa {
-            kv = kvCache ?? KVCacheEntry(keys: key(xa), values: value(xa))
+        if let crossInput = xa {
+            kv = kvCache ?? KVCacheEntry(
+                keys: splitHeads(key(crossInput), heads: nHead), values: splitHeads(value(crossInput), heads: nHead)
+            )
         } else if let cached = kvCache {
             kv = KVCacheEntry(
-                keys: concatenated([cached.keys, key(x)], axis: 1),
-                values: concatenated([cached.values, value(x)], axis: 1)
+                keys: concatenated([cached.keys, splitHeads(key(x), heads: nHead)], axis: 2),
+                values: concatenated([cached.values, splitHeads(value(x), heads: nHead)], axis: 2)
             )
         } else {
-            kv = KVCacheEntry(keys: key(x), values: value(x))
+            kv = KVCacheEntry(keys: splitHeads(key(x), heads: nHead), values: splitHeads(value(x), heads: nHead))
         }
         kvCache = kv
         return out(scaledDotProductAttention(
-            query: query(x), key: kv.keys, value: kv.values, nHead: nHead,
+            queries: splitHeads(query(x), heads: nHead), keys: kv.keys, values: kv.values,
             mask: xa == nil && x.dim(1) > 1 ? .causal : .none
         ))
     }
@@ -119,6 +126,9 @@ final class FairseqMultiHeadAttention: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        outProj(scaledDotProductAttention(query: qProj(x), key: kProj(x), value: vProj(x), nHead: nHead))
+        outProj(scaledDotProductAttention(
+            queries: splitHeads(qProj(x), heads: nHead), keys: splitHeads(kProj(x), heads: nHead),
+            values: splitHeads(vProj(x), heads: nHead)
+        ))
     }
 }

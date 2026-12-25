@@ -86,13 +86,11 @@ public protocol LiveVideoCaptureSource: AnyObject {
     func stop()
     func beginUtterance()
     func beginUtterance(atNs fenceNs: UInt64)
-    func endUtterance() -> [[Float]]
     func endUtterance(
         audioStartNs: UInt64,
         audioEndNs: UInt64,
         targetFrameCount: Int
     ) -> (frames: [[Float]], sync: AVSyncDiagnostics)
-    func currentRecordedFramesSnapshot() -> [[Float]]
     func currentRecordedFramesSnapshot(
         audioStartNs: UInt64,
         audioEndNs: UInt64,
@@ -102,31 +100,6 @@ public protocol LiveVideoCaptureSource: AnyObject {
 
 extension LiveVideoCaptureSource {
     public func beginUtterance(atNs fenceNs: UInt64) { beginUtterance() }
-    public func endUtterance(
-        audioStartNs: UInt64,
-        audioEndNs: UInt64,
-        targetFrameCount: Int
-    ) -> (frames: [[Float]], sync: AVSyncDiagnostics) {
-        let frames = endUtterance()
-        let sync = AVSyncDiagnostics(
-            startSkewMs: 0,
-            rawFrameCount: frames.count,
-            resampledFrameCount: frames.count,
-            heldFrameCount: 0,
-            maxInterFrameGapMs: 0,
-            poseOkRatio: 1,
-            warp3DRatio: 0,
-            blurOkRatio: 1
-        )
-        return (frames, sync)
-    }
-    public func currentRecordedFramesSnapshot(
-        audioStartNs: UInt64,
-        audioEndNs: UInt64,
-        targetFrameCount: Int
-    ) -> [[Float]] {
-        currentRecordedFramesSnapshot()
-    }
 }
 
 public struct LiveVideoFrame: Sendable {
@@ -168,7 +141,6 @@ public protocol RecordingCaptureSource: LiveVideoCaptureSource {
 extension RecordingCaptureSource {
     public func beginUtterance() { recorder.begin() }
     public func beginUtterance(atNs fenceNs: UInt64) { recorder.begin(atNs: fenceNs) }
-    public func endUtterance() -> [[Float]] { recorder.end() }
     public func endUtterance(
         audioStartNs: UInt64,
         audioEndNs: UInt64,
@@ -176,7 +148,6 @@ extension RecordingCaptureSource {
     ) -> (frames: [[Float]], sync: AVSyncDiagnostics) {
         recorder.end(audioStartNs: audioStartNs, audioEndNs: audioEndNs, targetFrameCount: targetFrameCount)
     }
-    public func currentRecordedFramesSnapshot() -> [[Float]] { recorder.snapshot() }
     public func currentRecordedFramesSnapshot(
         audioStartNs: UInt64,
         audioEndNs: UInt64,

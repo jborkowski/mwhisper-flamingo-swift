@@ -76,6 +76,7 @@ build:
       uv run --script scripts/compile_ane.py "$face_task" models
       cp -R models/face_landmarker_ane.task "$app/Contents/Resources/"
     fi
+    cp scripts/compile_ane.py "$app/Contents/Resources/compile_ane.py"
 
     cat > "$app/Contents/Info.plist" <<'PLIST'
     <?xml version="1.0" encoding="UTF-8"?>

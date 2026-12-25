@@ -13,6 +13,12 @@ struct Live: ParsableCommand {
     @Option(name: [.customLong("d435-sock"), .customLong("d435-pipe")]) var d435Sock: String?
     @Flag var headless = false
 
+    func validate() throws {
+        if mode == .vsr && options.lang != "en" {
+            throw RecognitionError.englishOnly
+        }
+    }
+
     @MainActor
     private func resolveWeights() throws -> URL {
         let weightsURL = options.weightsURL(for: mode)

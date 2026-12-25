@@ -49,19 +49,12 @@ public final class USR2Engine {
     }
 
     public func decode(videoURL: URL) throws -> DecodeResult {
-        try decode(VideoPreprocessor.loadVideoMP4(url: videoURL, targetFrameCount: LiveCameraCapture.maxFrames + 1))
+        try decode(frames88x88: VideoPreprocessor.loadFrames(url: videoURL, targetFrameCount: LiveCameraCapture.maxFrames + 1))
     }
 
-    static func hasChangingFrames(_ video: MLXArray) -> Bool {
-        guard video.dim(1) > 1 else { return false }
-        let first = video[0..., 0..<1, 0..., 0..., 0...]
-        return abs(video - first).max().item(Float.self) > 0
-    }
-
-    private static func hasChangingFrames(_ frames: [[Float]]) -> Bool {
-        guard let first = frames.first, frames.count > 1 else { return false }
-        for frame in frames.dropFirst() where frame != first { return true }
-        return false
+    static func hasChangingFrames(_ frames: [[Float]]) -> Bool {
+        guard let first = frames.first else { return false }
+        return frames.dropFirst().contains { $0 != first }
     }
 
     public func decode(
@@ -74,50 +67,26 @@ public final class USR2Engine {
         guard count <= LiveCameraCapture.maxFrames else { throw RecognitionError.tooLong }
         if shouldCancel?() == true { throw CancellationError() }
         guard Self.hasChangingFrames(frames88x88) else { throw RecognitionError.noVideo }
-        if let aneResEncoder {
-            let start = CFAbsoluteTimeGetCurrent()
-            let frontend = try aneResEncoder.encodeSequence(frames88x88: frames88x88, cache: cache, shouldCancel: shouldCancel)
-            let memory = model.encodeFromFrontend(frontend)
-            eval(memory)
-            return try finishDecode(memory: memory, frameCount: count, start: start, shouldCancel: shouldCancel)
-        }
-        return try decode(VideoPreprocessor.makeVideoTensor(fromNormalizedFrames88x88: frames88x88), shouldCancel: shouldCancel)
-    }
-
-    func decode(_ video: MLXArray?, shouldCancel: (@Sendable () -> Bool)? = nil) throws -> DecodeResult {
-        guard let video else { throw RecognitionError.noVideo }
-        let count = video.dim(1)
-        guard count <= LiveCameraCapture.maxFrames else { throw RecognitionError.tooLong }
-        if shouldCancel?() == true { throw CancellationError() }
-        guard Self.hasChangingFrames(video) else { throw RecognitionError.noVideo }
         let start = CFAbsoluteTimeGetCurrent()
         let memory: MLXArray
         if let aneResEncoder {
-            let frames = ANEResEncoder.extractFrames(from: video)
-            let frontend = try aneResEncoder.encodeSequence(frames88x88: frames, shouldCancel: shouldCancel)
+            let frontend = try aneResEncoder.encodeSequence(frames88x88: frames88x88, cache: cache, shouldCancel: shouldCancel)
             memory = model.encodeFromFrontend(frontend)
-        } else {
+        } else if let video = VideoPreprocessor.makeVideoTensor(fromNormalizedFrames88x88: frames88x88) {
             memory = model.encode(video)
+        } else {
+            throw RecognitionError.noVideo
         }
         eval(memory)
-        return try finishDecode(memory: memory, frameCount: count, start: start, shouldCancel: shouldCancel)
-    }
-
-    private func finishDecode(
-        memory: MLXArray,
-        frameCount: Int,
-        start: CFAbsoluteTime,
-        shouldCancel: (@Sendable () -> Bool)?
-    ) throws -> DecodeResult {
         let encoded = CFAbsoluteTimeGetCurrent()
         let tokens = try model.decode(memory, shouldCancel: shouldCancel)
         let text = vocabulary.text(tokens)
         let end = CFAbsoluteTimeGetCurrent()
         return DecodeResult(
             text: text, promptTokens: [USR2Vocabulary.end], generatedTokens: tokens, language: "en",
-            requestedMode: .vsr, effectiveMode: .vsr, audioDurationSec: 0, audioFrames: 0, videoFrames: frameCount,
+            requestedMode: .vsr, effectiveMode: .vsr, audioDurationSec: 0, audioFrames: 0, videoFrames: count,
             encodeTimeSec: encoded - start, decodeTimeSec: end - encoded, totalTimeSec: end - start,
-            rtf: (end - start) * VideoPreprocessor.defaultVideoFPS / Double(frameCount),
+            rtf: (end - start) * VideoPreprocessor.defaultVideoFPS / Double(count),
             peakMemoryBytes: MLX.Memory.peakMemory, gateTanhValues: [], diagnostics: nil,
             beamSize: 1, noSpeechProb: .nan, avgLogProb: .nan,
             compressionRatio: MWhisperFlamingoEngine.compressionRatio(of: text)

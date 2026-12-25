@@ -1,4 +1,3 @@
-import Foundation
 import MLX
 import MLXNN
 
@@ -48,22 +47,14 @@ final class FlamingoDecoderBlock: Module {
         var h = x
         if let xv {
             let aGate = tanh(attnGate.asType(.float32)).asType(h.dtype)
-            h = h + gatedXAttn(gatedXAttnLn(h), xa: xv, kvCache: &cache.gatedCrossKV) * aGate
+            h += gatedXAttn(gatedXAttnLn(h), xa: xv, kvCache: &cache.gatedCrossKV) * aGate
             let fGate = tanh(ffGate.asType(.float32)).asType(h.dtype)
-            h = h + ff(ffLn(h)) * fGate
+            h += ff(ffLn(h)) * fGate
         }
-        h = h + attn(attnLn(h), kvCache: &cache.selfKV)
-        h = h + crossAttn(crossAttnLn(h), xa: xa, kvCache: &cache.crossKV)
-        h = h + mlp(mlpLn(h))
+        h += attn(attnLn(h), kvCache: &cache.selfKV)
+        h += crossAttn(crossAttnLn(h), xa: xa, kvCache: &cache.crossKV)
+        h += mlp(mlpLn(h))
         return h
-    }
-
-    var attnGateTanh: Float { Self.scalarTanh(attnGate) }
-
-    var ffGateTanh: Float { Self.scalarTanh(ffGate) }
-
-    private static func scalarTanh(_ gate: MLXArray) -> Float {
-        Float(Foundation.tanh(Double(gate.item(Float.self))))
     }
 }
 
@@ -71,7 +62,7 @@ final class FlamingoTextDecoder: Module {
     @ModuleInfo(key: "token_embedding") var tokenEmbedding: Embedding
     @ParameterInfo(key: "positional_embedding") var positionalEmbedding: MLXArray
     let blocks: [FlamingoDecoderBlock]
-    let ln: LayerNorm
+    @ModuleInfo(key: "ln") var finalNorm: LayerNorm
 
     init(config: WhisperFlamingoConfig) {
         let d = config.nTextState
@@ -80,7 +71,7 @@ final class FlamingoTextDecoder: Module {
         self.blocks = (0..<config.nTextLayer).map { _ in
             FlamingoDecoderBlock(width: d, heads: config.nTextHead)
         }
-        self.ln = LayerNorm(dimensions: d)
+        self._finalNorm.wrappedValue = LayerNorm(dimensions: d)
     }
 
     func emptyCache() -> [DecoderBlockCache] {
@@ -93,20 +84,23 @@ final class FlamingoTextDecoder: Module {
         xv: MLXArray?,
         cache: inout [DecoderBlockCache]
     ) -> MLXArray {
-        let offset = cache.first?.selfKV?.keys.dim(1) ?? 0
+        let offset = cache.first?.selfKV?.keys.dim(2) ?? 0
         let seqLen = tokens.dim(1)
         var x = (tokenEmbedding(tokens) + positionalEmbedding[offset..<(offset + seqLen), 0...]).asType(xa.dtype)
 
         for i in blocks.indices {
             x = blocks[i](x, xa: xa, xv: xv, cache: &cache[i])
         }
-        x = ln(x)
-        return matmul(x, tokenEmbedding.weight.transposed()).asType(.float32)
+        return tokenEmbedding.asLinear(finalNorm(x)).asType(.float32)
     }
 
     func gateTanhValues() -> [(layer: Int, attnGateTanh: Float, ffGateTanh: Float)] {
-        blocks.enumerated().map { idx, block in
-            (layer: idx, attnGateTanh: block.attnGateTanh, ffGateTanh: block.ffGateTanh)
+        guard !blocks.isEmpty else { return [] }
+        let flat = tanh(
+            stacked(blocks.flatMap { [$0.attnGate.reshaped(1), $0.ffGate.reshaped(1)] }).asType(.float32)
+        ).asArray(Float.self)
+        return blocks.indices.map { index in
+            (layer: index, attnGateTanh: flat[index * 2], ffGateTanh: flat[index * 2 + 1])
         }
     }
 }

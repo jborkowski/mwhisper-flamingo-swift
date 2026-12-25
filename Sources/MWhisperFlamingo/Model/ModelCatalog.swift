@@ -106,14 +106,8 @@ public enum ModelCatalog {
     }
 
     public static func defaultDownloadDirectory(explicitDir: URL? = nil) -> URL {
-        if let explicitDir {
-            return explicitDir.standardizedFileURL
-        }
-        if let envDir = ModelPaths.environmentDirectories().first {
-            return envDir.standardizedFileURL
-        }
-        if let saved = ModelPaths.savedModelsDir {
-            return saved
+        if let dir = explicitDir ?? ModelPaths.environmentDirectories().first ?? ModelPaths.savedModelsDir {
+            return dir.standardizedFileURL
         }
         let cwdModels = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("models")

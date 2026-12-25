@@ -87,7 +87,6 @@ public final class LiveSessionController: @unchecked Sendable {
     private var currentSource: (any LiveVideoCaptureSource)?
     public var videoSource: (any LiveVideoCaptureSource)? { stateLock.withLock { currentSource } }
     private var persistentD435Source: LiveD435Capture?
-    public var cameraCapture: LiveCameraCapture? { videoSource as? LiveCameraCapture }
 
     public var selectedCameraID: String? { videoSource?.selectedCameraID }
     public var selectedCameraName: String? { videoSource?.selectedCameraName }
@@ -104,8 +103,6 @@ public final class LiveSessionController: @unchecked Sendable {
     @LockedCallback public var onVideoFrame: (@Sendable (LiveVideoFrame) -> Void)?
     @LockedCallback public var onAudioStats: (@Sendable (_ level: Float, _ rmsDb: Float) -> Void)?
     @LockedCallback public var onPartialResult: (@Sendable (DecodeResult) -> Void)?
-    @LockedCallback public var onDecodeResult: (@Sendable (DecodeResult) -> Void)?
-    @LockedCallback public var onUtteranceResult: (@Sendable (_ result: DecodeResult, _ audioRmsDb: Float) -> Void)?
     @LockedCallback public var onUtteranceDiagnostics:
         (@Sendable (DecodeResult, AudioDiagnostics?, AVSyncDiagnostics) -> Void)?
     @LockedCallback public var onStatusMessage: (@Sendable (String) -> Void)?
@@ -130,7 +127,9 @@ public final class LiveSessionController: @unchecked Sendable {
                 )
             }
             if let path = config.d435ControlSocketPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
-                currentSource = try LiveD435Capture(controlSocketPath: path, includePreviewImage: config.includePreviewImage)
+                currentSource = try LiveD435Capture(
+                    controlSocketPath: path, includePreviewImage: config.includePreviewImage
+                )
             } else {
                 let query = config.cameraQuery?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
                 let wantsD435 = query.contains("d435") || query.contains("realsense")
@@ -427,8 +426,6 @@ public final class LiveSessionController: @unchecked Sendable {
                     )
                     self.setState(.idle)
                     self.onUtteranceDiagnostics?(result, audio?.diagnostics, videoAligned.sync)
-                    if let audio { self.onUtteranceResult?(result, audio.diagnostics.rmsDb) }
-                    self.onDecodeResult?(result)
                 } catch {
                     self.setState(.idle)
                     self.onStatusMessage?("Decode error: \(error)")

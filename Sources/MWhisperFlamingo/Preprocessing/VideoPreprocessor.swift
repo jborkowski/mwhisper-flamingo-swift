@@ -76,10 +76,13 @@ public enum VideoPreprocessor {
     /// Reads a 25 fps MP4 mouth clip via AVFoundation, converts to grayscale, center-crops `88x88`,
     /// normalizes `(gray / 255.0 - 0.421) / 0.165`, trims to `targetFrameCount`, and returns `[1, T_v, 88, 88, 1]`.
     public static func loadVideoMP4(url: URL, targetFrameCount: Int? = nil) throws -> MLXArray? {
-        let frames = try waitForResult {
+        try makeVideoTensor(fromNormalizedFrames88x88: loadFrames(url: url, targetFrameCount: targetFrameCount))
+    }
+
+    static func loadFrames(url: URL, targetFrameCount: Int?) throws -> [[Float]] {
+        try waitForResult {
             try await readFrames(url: url, targetFrameCount: targetFrameCount)
         }
-        return makeVideoTensor(fromNormalizedFrames88x88: frames)
     }
 
     private static func readFrames(url: URL, targetFrameCount: Int?) async throws -> [[Float]] {

@@ -62,10 +62,11 @@ final class RelativeAttention: Module {
 
     static func shift(_ scores: MLXArray) -> MLXArray {
         let count = scores.dim(2)
-        let zero = MLXArray.zeros([scores.dim(0), scores.dim(1), count, 1], dtype: scores.dtype)
-        let padded = concatenated([zero, scores], axis: -1)
+        let paddedScores = padded(
+            scores, widths: [IntOrPair(0), IntOrPair(0), IntOrPair(0), IntOrPair((1, 0))]
+        )
         // Row i needs columns T-1-i through 2T-2-i of the relative scores.
-        return padded.reshaped(scores.dim(0), scores.dim(1), 2 * count, count)[0..., 0..., 1..., 0...]
+        return paddedScores.reshaped(scores.dim(0), scores.dim(1), 2 * count, count)[0..., 0..., 1..., 0...]
             .reshaped(scores.shape)[0..., 0..., 0..., 0..<count]
     }
 

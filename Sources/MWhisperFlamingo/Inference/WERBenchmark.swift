@@ -2,18 +2,8 @@ import Foundation
 
 public enum WhisperTextNormalizer {
     public static func normalize(_ text: String) -> [String] {
-        let lowered = text.lowercased()
-        var cleaned = ""
-        cleaned.reserveCapacity(lowered.count)
-        for character in lowered {
-            if character.isLetter || character.isNumber || character == "'" {
-                cleaned.append(character)
-            } else {
-                cleaned.append(" ")
-            }
-        }
-        return cleaned
-            .split(whereSeparator: \.isWhitespace)
+        text.lowercased()
+            .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'")) }
             .filter { !$0.isEmpty }
     }
@@ -158,6 +148,7 @@ public enum WERBenchmarkRunner {
     ) throws -> WERBenchmarkReport {
         var clipResults: [BenchmarkClipResult] = []
         clipResults.reserveCapacity(entries.count)
+        let zeroVideoCache = LiveANEResEncoderCache()
 
         for entry in entries {
             let audioURL = URL(fileURLWithPath: ModelPaths.expandTilde(entry.audioPath))
@@ -183,7 +174,8 @@ public enum WERBenchmarkRunner {
             )
             let zeroVideo = try engine.decode(
                 audio: encoded,
-                options: DecodeOptions(language: language, mode: .avsr, beamSize: beamSize, zeroVideo: true)
+                options: DecodeOptions(language: language, mode: .avsr, beamSize: beamSize, zeroVideo: true),
+                aneResCache: zeroVideoCache
             )
 
             clipResults.append(BenchmarkClipResult(

@@ -56,22 +56,24 @@ public struct TensorStats: Sendable {
     public let maxVal: Float
 
     public static func compute(name: String, array: MLXArray) -> TensorStats {
-        let values = array.asType(.float32).asArray(Float.self)
-        let finiteValues = values.filter(\.isFinite)
-        let sum = finiteValues.reduce(0.0) { $0 + Double($1) }
-        let sumSq = finiteValues.reduce(0.0) { $0 + Double($1) * Double($1) }
-        let count = Double(max(values.count, 1))
-        let mean = sum / count
-        let variance = max(0.0, sumSq / count - mean * mean)
+        let floats = array.asType(.float32)
+        let finite = isFinite(floats)
+        let count = sum(finite).item(Int.self)
+        guard count > 0 else {
+            return TensorStats(
+                name: name, shape: array.shape, dtype: "\(array.dtype)", allFinite: floats.size == 0,
+                mean: 0, std: 0, minVal: .greatestFiniteMagnitude, maxVal: -.greatestFiniteMagnitude
+            )
+        }
+        let meanVal = sum(which(finite, floats, 0)) / Float(count)
+        let variance = sum(which(finite, square(floats - meanVal), 0)) / Float(count)
+        let minVal = min(which(finite, floats, Float.greatestFiniteMagnitude))
+        let maxVal = max(which(finite, floats, -Float.greatestFiniteMagnitude))
+        eval(meanVal, variance, minVal, maxVal)
         return TensorStats(
-            name: name,
-            shape: array.shape,
-            dtype: String(describing: array.dtype),
-            allFinite: finiteValues.count == values.count,
-            mean: Float(mean),
-            std: Float(variance.squareRoot()),
-            minVal: finiteValues.min() ?? .greatestFiniteMagnitude,
-            maxVal: finiteValues.max() ?? -.greatestFiniteMagnitude
+            name: name, shape: array.shape, dtype: "\(array.dtype)", allFinite: count == floats.size,
+            mean: meanVal.item(Float.self), std: variance.item(Float.self).squareRoot(),
+            minVal: minVal.item(Float.self), maxVal: maxVal.item(Float.self)
         )
     }
 }
@@ -193,8 +195,13 @@ public final class MWhisperFlamingoEngine {
         return try decode(audio: encodeAudio(audio), videoURL: videoURL, options: options)
     }
 
-    func decode(audio: EncodedAudio, videoURL: URL? = nil, options: DecodeOptions) throws -> DecodeResult {
-        try runDecode(audio: audio, options: options) { targetFrames in
+    func decode(
+        audio: EncodedAudio,
+        videoURL: URL? = nil,
+        options: DecodeOptions,
+        aneResCache: LiveANEResEncoderCache? = nil
+    ) throws -> DecodeResult {
+        try runDecode(audio: audio, options: options, aneResCache: aneResCache) { targetFrames in
             try videoURL.flatMap { try VideoPreprocessor.loadVideoMP4(url: $0, targetFrameCount: targetFrames) }
         }
     }
@@ -210,9 +217,9 @@ public final class MWhisperFlamingoEngine {
         let start = CFAbsoluteTimeGetCurrent()
         let mel = AudioPreprocessor.shared.logMelSpectrogram(audio: samples)
         let encoded = try? aneAudioEncoder?.encode(mel: mel, nAudioCtx: model.config.nAudioCtx)
-        let xa = encoded?.asType(model.encoder.computeDType) ?? model.encodeAudio(mel)
+        let audioFeatures = encoded?.asType(model.encoder.computeDType) ?? model.encodeAudio(mel)
         return EncodedAudio(
-            features: xa, sampleCount: samples.count, melFrames: mel.dim(2),
+            features: audioFeatures, sampleCount: samples.count, melFrames: mel.dim(2),
             encodeTime: CFAbsoluteTimeGetCurrent() - start
         )
     }
@@ -255,8 +262,8 @@ public final class MWhisperFlamingoEngine {
 
         let tStart = CFAbsoluteTimeGetCurrent() - audio.encodeTime
         let audioDuration = Double(audio.sampleCount) / Double(AudioPreprocessor.sampleRate)
-        let xa = audio.features
-        var xv: MLXArray?
+        let audioFeatures = audio.features
+        var visualFeatures: MLXArray?
         let usedVideoFrames: Int
         if let aneRes = aneResEncoder,
            let frames = rawFrames ?? videoTensor.map(ANEResEncoder.extractFrames(from:)), !frames.isEmpty {
@@ -265,18 +272,18 @@ public final class MWhisperFlamingoEngine {
                 cache: aneResCache,
                 shouldCancel: options.shouldCancel
             )
-            xv = model.encodeVideoFromResNet(resnetFeatures)
+            visualFeatures = model.encodeVideoFromResNet(resnetFeatures)
             usedVideoFrames = frames.count
         } else if let videoTensor {
-            xv = model.encodeVideo(videoTensor)
+            visualFeatures = model.encodeVideo(videoTensor)
             usedVideoFrames = videoTensor.dim(1)
         } else {
             usedVideoFrames = 0
         }
-        if options.visualGateScale != 1.0, let currentXv = xv {
-            xv = currentXv * options.visualGateScale
+        if options.visualGateScale != 1.0, let currentXv = visualFeatures {
+            visualFeatures = currentXv * options.visualGateScale
         }
-        eval([xa, xv].compactMap { $0 })
+        eval([audioFeatures, visualFeatures].compactMap { $0 })
         let tEncode = CFAbsoluteTimeGetCurrent()
 
         if options.shouldCancel?() == true {
@@ -289,12 +296,14 @@ public final class MWhisperFlamingoEngine {
             withoutTimestamps: options.withoutTimestamps
         )
         let promptInput = MLXArray(prompt.map { Int32($0) }, [1, prompt.count])
-        let decoded = try decodeTokens(xa: xa, xv: xv, promptInput: promptInput, options: options)
+        let decoded = try decodeTokens(
+            audioFeatures: audioFeatures, visualFeatures: visualFeatures, promptInput: promptInput, options: options
+        )
         let tDecode = CFAbsoluteTimeGetCurrent()
 
         let diagnostics = decoded.step0Logits.map {
             visualPathDiagnostics(
-                xa: xa, xv: xv, videoTensor: videoTensor, promptInput: promptInput,
+                xa: audioFeatures, xv: visualFeatures, videoTensor: videoTensor, promptInput: promptInput,
                 step0Logits: $0, visualGateScale: options.visualGateScale
             )
         }
@@ -360,24 +369,25 @@ public final class MWhisperFlamingoEngine {
         let step0Logits: MLXArray?
     }
 
+    private static func normalizedScore(_ tokens: [Int], sum: Double, penalty: Float) -> Double {
+        sum / pow(Double(max(tokens.count, 1)), Double(max(0, penalty)))
+    }
+
     private func decodeTokens(
-        xa: MLXArray, xv: MLXArray?, promptInput: MLXArray, options: DecodeOptions
+        audioFeatures: MLXArray, visualFeatures: MLXArray?, promptInput: MLXArray, options: DecodeOptions
     ) throws -> DecodedTokens {
         let steps = max(0, min(options.maxNewTokens, model.config.nTextCtx - promptInput.dim(1)))
         let suppressed = tokenizer.suppressTokens(withoutTimestamps: options.withoutTimestamps)
         func indices(_ ids: [Int]) -> MLXArray {
             MLXArray(ids.filter { $0 < model.config.nVocab }.map(Int32.init))
         }
-        let first = indices(Array(Set(suppressed + tokenizer.encode(" ") + [tokenizer.eot])))
-        let later = indices(suppressed)
+        let firstMask = indices(Array(Set(suppressed + tokenizer.encode(" ") + [tokenizer.eot])))
+        let laterMask = indices(suppressed)
         var active = [BeamHypothesis(tokens: [], sumLogProb: 0, cache: model.decoder.emptyCache())]
         var completed: [(tokens: [Int], sumLogProb: Double, score: Double)] = []
         var step0Logits: MLXArray?
         var noSpeechProb: Float = 0
-
-        func score(_ tokens: [Int], _ sum: Double) -> Double {
-            sum / pow(Double(max(tokens.count, 1)), Double(max(0, options.lengthPenalty)))
-        }
+        let penalty = options.lengthPenalty
 
         for step in 0..<steps {
             var candidates: [BeamHypothesis] = []
@@ -385,39 +395,38 @@ public final class MWhisperFlamingoEngine {
                 if options.shouldCancel?() == true { throw CancellationError() }
                 var cache = hypothesis.cache
                 let input = hypothesis.tokens.last.map { MLXArray([Int32($0)], [1, 1]) } ?? promptInput
-                let logits = model.decode(tokens: input, xa: xa, xv: xv, cache: &cache)[0, input.dim(1) - 1, 0...]
+                let logits = model.decode(tokens: input, xa: audioFeatures, xv: visualFeatures, cache: &cache)[
+                    0, input.dim(1) - 1, 0...
+                ]
                 if step == 0 && options.verifyVisualPath { step0Logits = logits }
                 let selected = Self.topTokens(
-                    logits: logits, suppress: step == 0 ? first : later,
+                    logits: logits, suppress: step == 0 ? firstMask : laterMask,
                     count: options.beamSize, noSpeech: step == 0 ? tokenizer.noSpeech : nil
                 )
                 if let silence = selected.noSpeechProb { noSpeechProb = silence }
                 for (id, logProb) in selected.tokens {
-                    let end = id == tokenizer.eot
-                    let tokens = end ? hypothesis.tokens : hypothesis.tokens + [id]
-                    let sum = hypothesis.sumLogProb + (end && options.beamSize == 1 ? 0 : logProb)
-                    if end || Self.hasRepeated4Gram(tokens) {
-                        completed.append((tokens, sum, score(tokens, sum)))
+                    let isEnd = id == tokenizer.eot
+                    let tokens = isEnd ? hypothesis.tokens : hypothesis.tokens + [id]
+                    let sum = hypothesis.sumLogProb + (isEnd && options.beamSize == 1 ? 0 : logProb)
+                    if isEnd || Self.hasRepeated4Gram(tokens) {
+                        completed.append((tokens, sum, Self.normalizedScore(tokens, sum: sum, penalty: penalty)))
                     } else {
                         candidates.append(BeamHypothesis(tokens: tokens, sumLogProb: sum, cache: cache))
                     }
                 }
             }
-
             // Active hypotheses all have the same length at a given step.
             candidates.sort { $0.sumLogProb > $1.sumLogProb }
             active = Array(candidates.prefix(options.beamSize))
             guard let best = active.first else { break }
             if completed.count >= options.beamSize,
                let bestDone = completed.max(by: { $0.score < $1.score }),
-               bestDone.score >= score(best.tokens, best.sumLogProb) {
+               bestDone.score >= Self.normalizedScore(best.tokens, sum: best.sumLogProb, penalty: penalty) {
                 break
             }
         }
-
-        for hypothesis in active {
-            let normalized = score(hypothesis.tokens, hypothesis.sumLogProb)
-            completed.append((hypothesis.tokens, hypothesis.sumLogProb, normalized))
+        completed += active.map {
+            ($0.tokens, $0.sumLogProb, Self.normalizedScore($0.tokens, sum: $0.sumLogProb, penalty: penalty))
         }
         let winner = completed.max(by: { $0.score < $1.score })
         return DecodedTokens(
