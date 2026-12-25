@@ -288,12 +288,11 @@ public final class LiveD435Capture: RecordingCaptureSource {
         let crop = MouthCropResult(
             normalized88x88: frame?.tensor88x88 ?? MouthCropper.neutralNormalized,
             grayscale88x88: frame.map { VideoPreprocessor.centerCrop($0.roi96x96Gray) } ?? MouthCropper.neutralGrayscale,
-            roi: nil, status: status, frameWidth: raw.width, frameHeight: raw.height
+            quadOverlayPx: quad, status: status, frameWidth: raw.width, frameHeight: raw.height
         )
         onFrame(LiveVideoFrame(
             cameraImage: includePreviewImage ? Self.preview(raw) : nil,
             crop: crop, recordedFrameCount: recordedCount, hostMonotonicNs: raw.hostMonotonicNs,
-            quadOverlayPx: quad,
             poseSummary: Self.formatPoseSummary(frame, blurOk: blurOk, held: held, fps: fpsSnapshot),
             poseOk: poseOk, videoFPS: fpsSnapshot
         ))

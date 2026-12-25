@@ -503,8 +503,7 @@ private extension LiveVideoFrame {
     }
 
     @ViewBuilder func outline(in size: CGSize) -> some View {
-        let corners = quadOverlayPx?.count == 4 ? quadOverlayPx : crop.roi?.corners()
-        if let corners, crop.frameWidth > 0, crop.frameHeight > 0 {
+        if let corners = crop.quadOverlayPx, corners.count == 4, crop.frameWidth > 0, crop.frameHeight > 0 {
             let scaleX = size.width / CGFloat(crop.frameWidth)
             let scaleY = size.height / CGFloat(crop.frameHeight)
             Path { path in

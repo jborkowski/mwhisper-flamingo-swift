@@ -265,15 +265,22 @@ public final class MWhisperFlamingoEngine {
         let audioFeatures = audio.features
         var visualFeatures: MLXArray?
         let usedVideoFrames: Int
-        if let aneRes = aneResEncoder,
-           let frames = rawFrames ?? videoTensor.map(ANEResEncoder.extractFrames(from:)), !frames.isEmpty {
-            let resnetFeatures = try aneRes.encodeSequence(
-                frames88x88: frames,
-                cache: aneResCache,
-                shouldCancel: options.shouldCancel
-            )
-            visualFeatures = model.encodeVideoFromResNet(resnetFeatures)
-            usedVideoFrames = frames.count
+        if let aneRes = aneResEncoder {
+            if let frames = rawFrames, !frames.isEmpty {
+                let resnetFeatures = try aneRes.encodeSequence(
+                    frames88x88: frames, cache: aneResCache, shouldCancel: options.shouldCancel
+                )
+                visualFeatures = model.encodeVideoFromResNet(resnetFeatures)
+                usedVideoFrames = frames.count
+            } else if let videoTensor, videoTensor.dim(1) > 0 {
+                let resnetFeatures = try aneRes.encode(
+                    videoTensor: videoTensor, cache: aneResCache, shouldCancel: options.shouldCancel
+                )
+                visualFeatures = model.encodeVideoFromResNet(resnetFeatures)
+                usedVideoFrames = videoTensor.dim(1)
+            } else {
+                usedVideoFrames = 0
+            }
         } else if let videoTensor {
             visualFeatures = model.encodeVideo(videoTensor)
             usedVideoFrames = videoTensor.dim(1)

@@ -1,41 +1,8 @@
 import Accelerate
+import AvsrMouthPipeline
 import CoreVideo
 import Foundation
 import Vision
-
-/// Square, roll-aligned mouth region of interest in top-down pixel coordinates (`y = 0` at top).
-public struct MouthROI: Sendable, Equatable {
-    public let centerX: Double
-    public let centerY: Double
-    public let sideLength: Double
-    public let rollRadians: Double
-
-    public init(centerX: Double, centerY: Double, sideLength: Double, rollRadians: Double) {
-        self.centerX = centerX
-        self.centerY = centerY
-        self.sideLength = sideLength
-        self.rollRadians = rollRadians
-    }
-
-    /// Returns `[topLeft, topRight, bottomRight, bottomLeft]` in top-down pixel coordinates.
-    public func corners() -> [(x: Double, y: Double)] {
-        let cosR = cos(rollRadians)
-        let sinR = sin(rollRadians)
-        let half = sideLength * 0.5
-        let local: [(Double, Double)] = [
-            (-half, -half),
-            (half, -half),
-            (half, half),
-            (-half, half)
-        ]
-        return local.map { localX, localY in
-            (
-                x: centerX + localX * cosR - localY * sinR,
-                y: centerY + localX * sinR + localY * cosR
-            )
-        }
-    }
-}
 
 public enum MouthTrackingStatus: Sendable, Equatable {
     case tracked
@@ -46,22 +13,23 @@ public enum MouthTrackingStatus: Sendable, Equatable {
 public struct MouthCropResult: Sendable {
     public let normalized88x88: [Float]
     public let grayscale88x88: [UInt8]
-    public let roi: MouthROI?
+    public let quadOverlayPx: [(x: Double, y: Double)]?
     public let status: MouthTrackingStatus
     public let frameWidth: Int
     public let frameHeight: Int
 }
 
-/// Vision face-landmark mouth tracker and roll-aligned `88x88` grayscale cropper.
+/// Vision 3-anchor mouth detector backed by `AvsrMouthPipeline.MouthGeometryEngine`.
 public final class MouthCropper {
-    public let positionAlpha: Double
-    public let sizeAlpha: Double
-    public let rollAlpha: Double
-    public let maxFallbackFrames: Int
-
-    private var smoothedROI: MouthROI?
-    private var missedFrames: Int = 0
-    private let landmarkRequest = VNDetectFaceLandmarksRequest()
+    // Exact lower-face coordinates from 20words_mean_face.npy (256x256 canvas) used by CAvsrMouthMath.
+    private static let meanAnchors: [(x: Double, y: Double)] = [
+        (107.168, 157.196), (152.193, 156.987), (128.870, 137.303)
+    ]
+    private static let meanMouthCenter = (x: 129.313, y: 157.823)
+    private static let meanAnchorCentroid = (
+        x: (107.168 + 152.193 + 128.870) / 3.0,
+        y: (157.196 + 156.987 + 137.303) / 3.0
+    )
 
     static let neutralNormalized = [Float](repeating: 0, count: VideoPreprocessor.cropPixels)
     static let neutralGrayscale = [UInt8](
@@ -69,184 +37,181 @@ public final class MouthCropper {
         count: VideoPreprocessor.cropPixels
     )
 
-    public init(
-        positionAlpha: Double = 0.45,
-        sizeAlpha: Double = 0.35,
-        rollAlpha: Double = 0.35,
-        maxFallbackFrames: Int = 12
-    ) {
-        self.positionAlpha = positionAlpha
-        self.sizeAlpha = sizeAlpha
-        self.rollAlpha = rollAlpha
+    public let maxFallbackFrames: Int
+    private let geometry: MouthGeometryEngine
+    private let landmarkRequest = VNDetectFaceLandmarksRequest()
+    private var lastAnchors: [LandmarkPoint]?
+    private var missedFrames = 0
+    private var rgbBuffer: [UInt8] = []
+
+    public init(anchorEmaTauSec: Float = 0.06, maxFallbackFrames: Int = 12) {
         self.maxFallbackFrames = maxFallbackFrames
+        var config = AvsrPipelineConfig()
+        config.anchorEmaTauSec = anchorEmaTauSec
+        self.geometry = MouthGeometryEngine(config: config)
     }
 
     public func reset() {
-        smoothedROI = nil
+        lastAnchors = nil
         missedFrames = 0
+        geometry.reset()
     }
 
-    /// Updates temporal smoothing and short-drop fallback state with an optional new detection.
-    public func updateState(detectedROI: MouthROI?) -> (roi: MouthROI?, status: MouthTrackingStatus) {
-        if let detected = detectedROI {
-            missedFrames = 0
-            if let prev = smoothedROI,
-               hypot(detected.centerX - prev.centerX, detected.centerY - prev.centerY) <= 0.75 * prev.sideLength {
-                let cx = prev.centerX + positionAlpha * (detected.centerX - prev.centerX)
-                let cy = prev.centerY + positionAlpha * (detected.centerY - prev.centerY)
-                let side = prev.sideLength + sizeAlpha * (detected.sideLength - prev.sideLength)
-                let deltaRoll = atan2(
-                    sin(detected.rollRadians - prev.rollRadians),
-                    cos(detected.rollRadians - prev.rollRadians)
-                )
-                let roll = prev.rollRadians + rollAlpha * deltaRoll
-                smoothedROI = MouthROI(centerX: cx, centerY: cy, sideLength: side, rollRadians: roll)
-            } else {
-                smoothedROI = detected
-            }
-            return (smoothedROI, .tracked)
+    static func canonicalAnchors(
+        centerX: Double, centerY: Double, sideLength: Double = Double(VideoPreprocessor.cropSize),
+        rollRadians: Double = 0, frameWidth: Int, frameHeight: Int
+    ) -> [LandmarkPoint] {
+        let scale = sideLength / Double(VideoPreprocessor.cropSize)
+        let cosR = cos(rollRadians), sinR = sin(rollRadians)
+        let width = Double(max(frameWidth, 1)), height = Double(max(frameHeight, 1))
+        return meanAnchors.map { anchor in
+            let offX = anchor.x - meanMouthCenter.x, offY = anchor.y - meanMouthCenter.y
+            return LandmarkPoint(
+                x: Float((centerX + (offX * cosR - offY * sinR) * scale) / width),
+                y: Float((centerY + (offX * sinR + offY * cosR) * scale) / height)
+            )
         }
+    }
 
+    public func updateAnchors(
+        _ detected: [LandmarkPoint]?
+    ) -> (anchors: [LandmarkPoint]?, status: MouthTrackingStatus) {
+        if let detected, detected.count == 3 {
+            if let prev = lastAnchors, prev.count == 3 {
+                let deltaX = Double(0.5 * (detected[0].x + detected[1].x - prev[0].x - prev[1].x))
+                let deltaY = Double(0.5 * (detected[0].y + detected[1].y - prev[0].y - prev[1].y))
+                if hypot(deltaX, deltaY) > 0.35 { geometry.reset() }
+            }
+            lastAnchors = detected
+            missedFrames = 0
+            return (detected, .tracked)
+        }
         missedFrames += 1
-        if let prev = smoothedROI, missedFrames <= maxFallbackFrames {
+        if let prev = lastAnchors, missedFrames <= maxFallbackFrames {
             return (prev, .fallback(missedFrames: missedFrames))
         }
-        smoothedROI = nil
+        reset()
         return (nil, .lost)
     }
 
-    /// Detects the largest face's mouth ROI using Vision landmarks in top-down pixel coordinates.
-    public func detectMouthROI(in pixelBuffer: CVPixelBuffer) -> MouthROI? {
+    public func detectAnchors(in pixelBuffer: CVPixelBuffer) -> [LandmarkPoint]? {
         let width = Double(CVPixelBufferGetWidth(pixelBuffer))
         let height = Double(CVPixelBufferGetHeight(pixelBuffer))
         guard width > 0, height > 0 else { return nil }
-
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        do {
-            try handler.perform([landmarkRequest])
-        } catch {
-            return nil
-        }
+        guard (try? handler.perform([landmarkRequest])) != nil,
+              let observation = landmarkRequest.results?.max(by: {
+                  $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height
+              }), let landmarks = observation.landmarks else { return nil }
+        return Self.extractAnchors(from: landmarks, observation: observation, width: width, height: height)
+    }
 
-        guard let observation = landmarkRequest.results?.max(by: {
-            $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height
-        }), let landmarks = observation.landmarks else {
-            return nil
-        }
-        let box = observation.boundingBox
+    private static func extractAnchors(
+        from landmarks: VNFaceLandmarks2D, observation: VNFaceObservation, width: Double, height: Double
+    ) -> [LandmarkPoint]? {
         let imageSize = CGSize(width: width, height: height)
-
-        func toTopDownPixels(_ region: VNFaceLandmarkRegion2D) -> [(x: Double, y: Double)] {
+        func pixels(_ region: VNFaceLandmarkRegion2D) -> [(x: Double, y: Double)] {
             region.pointsInImage(imageSize: imageSize).map { (x: Double($0.x), y: height - Double($0.y)) }
         }
-
-        func centroid(_ pts: [(x: Double, y: Double)]) -> (x: Double, y: Double)? {
-            guard !pts.isEmpty else { return nil }
-            let inv = 1.0 / Double(pts.count)
-            return (x: pts.reduce(0.0) { $0 + $1.x } * inv, y: pts.reduce(0.0) { $0 + $1.y } * inv)
+        func centroid(_ points: [(x: Double, y: Double)]) -> (x: Double, y: Double)? {
+            guard !points.isEmpty else { return nil }
+            let inv = 1.0 / Double(points.count)
+            return (points.reduce(0.0) { $0 + $1.x } * inv, points.reduce(0.0) { $0 + $1.y } * inv)
         }
-
-        let lipPoints = landmarks.outerLips.map(toTopDownPixels) ?? []
-        let cx: Double
-        let cy: Double
-        var mouthWidth = 0.0
-
-        if let mouthCenter = centroid(lipPoints) {
-            cx = mouthCenter.x
-            cy = mouthCenter.y
-            for first in 0..<lipPoints.count {
-                for second in (first + 1)..<lipPoints.count {
-                    let dist = hypot(
-                        lipPoints[second].x - lipPoints[first].x,
-                        lipPoints[second].y - lipPoints[first].y
-                    )
-                    if dist > mouthWidth { mouthWidth = dist }
-                }
-            }
+        guard let lips = landmarks.outerLips.map(pixels), lips.count >= 2 else { return nil }
+        let roll: Double
+        if let leftEye = landmarks.leftEye.flatMap({ centroid(pixels($0)) }),
+           let rightEye = landmarks.rightEye.flatMap({ centroid(pixels($0)) }),
+           hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y) > 8.0 {
+            let (first, second) = leftEye.x <= rightEye.x ? (leftEye, rightEye) : (rightEye, leftEye)
+            roll = atan2(second.y - first.y, second.x - first.x)
         } else {
-            cx = (Double(box.origin.x) + 0.5 * Double(box.size.width)) * width
-            cy = (1.0 - (Double(box.origin.y) + 0.28 * Double(box.size.height))) * height
-            mouthWidth = 0.35 * Double(box.size.width) * width
+            roll = -(observation.roll?.doubleValue ?? 0.0)
         }
-
-        let maxRoll = Double.pi / 3.0
-        let leftEyeCenter = landmarks.leftEye.flatMap { centroid(toTopDownPixels($0)) }
-        let rightEyeCenter = landmarks.rightEye.flatMap { centroid(toTopDownPixels($0)) }
-
-        let rawRoll: Double
-        let sideLength: Double
-        // Canonical AV-HuBERT 88x88 crop ratio from 20words_mean_face.npy: 88 / 45.025 = 1.9545x mouth width.
-        let canonicalMouthScale = 1.9545
-        if let le = leftEyeCenter, let re = rightEyeCenter,
-           case let eyeDist = hypot(re.x - le.x, re.y - le.y), eyeDist > 8.0 {
-            let (p1, p2) = le.x <= re.x ? (le, re) : (re, le)
-            rawRoll = atan2(p2.y - p1.y, p2.x - p1.x)
-            sideLength = max(1.60 * eyeDist, canonicalMouthScale * mouthWidth, 44.0)
-        } else {
-            rawRoll = -(observation.roll?.doubleValue ?? 0.0)
-            sideLength = max(canonicalMouthScale * mouthWidth, 0.55 * Double(box.size.width) * width, 44.0)
+        let axisX = (x: cos(roll), y: sin(roll)), axisY = (x: -sin(roll), y: cos(roll))
+        let mouthLeft = lips.min { $0.x * axisX.x + $0.y * axisX.y < $1.x * axisX.x + $1.y * axisX.y }!
+        let mouthRight = lips.max { $0.x * axisX.x + $0.y * axisX.y < $1.x * axisX.x + $1.y * axisX.y }!
+        let nosePoints = (landmarks.noseCrest ?? landmarks.nose).map(pixels) ?? []
+        let noseTip = nosePoints.max { $0.x * axisY.x + $0.y * axisY.y < $1.x * axisY.x + $1.y * axisY.y } ?? {
+            let chord = hypot(mouthRight.x - mouthLeft.x, mouthRight.y - mouthLeft.y)
+            return (
+                0.5 * (mouthLeft.x + mouthRight.x) - 0.45 * chord * axisY.x,
+                0.5 * (mouthLeft.y + mouthRight.y) - 0.45 * chord * axisY.y
+            )
+        }()
+        return [mouthLeft, mouthRight, noseTip].map {
+            LandmarkPoint(x: Float($0.x / width), y: Float($0.y / height))
         }
-        let roll = max(-maxRoll, min(maxRoll, rawRoll))
-
-        return MouthROI(centerX: cx, centerY: cy, sideLength: sideLength, rollRadians: roll)
     }
 
-    public static func crop(
+    public func crop(
         pixelBuffer: CVPixelBuffer,
-        roi: MouthROI
-    ) -> (normalized88x88: [Float], grayscale88x88: [UInt8]) {
-        guard roi.sideLength > 0, CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
-              CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
-            return (neutralNormalized, neutralGrayscale)
-        }
+        anchors: [LandmarkPoint],
+        dtSec: Float = 0.04,
+        status: MouthTrackingStatus = .tracked
+    ) -> MouthCropResult {
+        let width = CVPixelBufferGetWidth(pixelBuffer), height = CVPixelBufferGetHeight(pixelBuffer)
+        let neutral = MouthCropResult(
+            normalized88x88: Self.neutralNormalized, grayscale88x88: Self.neutralGrayscale,
+            quadOverlayPx: nil, status: status, frameWidth: width, frameHeight: height
+        )
+        guard anchors.count == 3,
+              CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return neutral }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return (neutralNormalized, neutralGrayscale) }
-        let size = VideoPreprocessor.cropSize
-        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return neutral }
+
+        let rgbStride = width * 3
+        if rgbBuffer.count != rgbStride * height { rgbBuffer = [UInt8](repeating: 0, count: rgbStride * height) }
         var source = vImage_Buffer(
-            data: base, height: vImagePixelCount(height), width: vImagePixelCount(CVPixelBufferGetWidth(pixelBuffer)),
+            data: base, height: vImagePixelCount(height), width: vImagePixelCount(width),
             rowBytes: CVPixelBufferGetBytesPerRow(pixelBuffer)
         )
-
-        // vImage uses a bottom-left origin, with pixel centers at half-integer coordinates.
-        let centerX = roi.centerX + 0.5
-        let centerY = Double(height) - roi.centerY - 0.5
-        let scale = Double(size) / roi.sideLength
-        let cosine = cos(roi.rollRadians) * scale
-        let sine = sin(roi.rollRadians) * scale
-        let mid = Double(size) / 2
-        var transform = vImage_AffineTransform(
-            a: cosine, b: sine, c: -sine, d: cosine,
-            tx: mid - cosine * centerX + sine * centerY, ty: mid - sine * centerX - cosine * centerY
-        )
-        var pixels = [UInt8](repeating: 0, count: size * size * 4)
-        return pixels.withUnsafeMutableBytes { bytes in
-            var crop = vImage_Buffer(
-                data: bytes.baseAddress, height: vImagePixelCount(size), width: vImagePixelCount(size), rowBytes: size * 4
+        let output = rgbBuffer.withUnsafeMutableBytes { rgbBytes -> MouthGeometryOutput? in
+            var dest = vImage_Buffer(
+                data: rgbBytes.baseAddress, height: vImagePixelCount(height), width: vImagePixelCount(width),
+                rowBytes: rgbStride
             )
-            let result = vImageAffineWarp_ARGB8888(&source, &crop, nil, &transform, nil, vImage_Flags(kvImageEdgeExtend))
-            guard result == kvImageNoError else { return (neutralNormalized, neutralGrayscale) }
-            let gray = VideoPreprocessor.grayscale(&crop)
-            return (VideoPreprocessor.normalize(gray), gray)
+            guard vImageConvert_BGRA8888toRGB888(&source, &dest, vImage_Flags(kvImageNoFlags)) == kvImageNoError,
+                  let rgbPtr = rgbBytes.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            return geometry.process(
+                rgb: rgbPtr, width: width, height: height, rgbStride: rgbStride,
+                z16: nil, z16StrideBytes: 0, depthScale: 0, intrinsics: nil, landmarks: anchors, dtSec: dtSec
+            )
+        }
+        guard let output, output.result.has_roi != 0, output.result.scale_2d > 1e-4 else { return neutral }
+        return MouthCropResult(
+            normalized88x88: output.tensor88x88, grayscale88x88: VideoPreprocessor.centerCrop(output.roi96x96Gray),
+            quadOverlayPx: Self.quadCorners(from: output), status: status, frameWidth: width, frameHeight: height
+        )
+    }
+
+    private static func quadCorners(from output: MouthGeometryOutput) -> [(x: Double, y: Double)] {
+        let smoothed = output.result.smoothed_anchors_px
+        let srcMeanX = Double(smoothed.0 + smoothed.2 + smoothed.4) / 3.0
+        let srcMeanY = Double(smoothed.1 + smoothed.3 + smoothed.5) / 3.0
+        let theta = Double(output.result.roll_deg) * .pi / 180.0
+        let cosT = cos(theta), sinT = sin(theta), invScale = 1.0 / Double(output.result.scale_2d)
+        let corners: [(Double, Double)] = [(-44, -44), (44, -44), (44, 44), (-44, 44)]
+        return corners.map { corner in
+            let localX = meanMouthCenter.x + corner.0 - meanAnchorCentroid.x
+            let localY = meanMouthCenter.y + corner.1 - meanAnchorCentroid.y
+            return (
+                x: srcMeanX + (cosT * localX + sinT * localY) * invScale,
+                y: srcMeanY + (-sinT * localX + cosT * localY) * invScale
+            )
         }
     }
 
-    /// Runs landmark detection, temporal smoothing/fallback, and `88x88` normalized mouth cropping.
     public func process(pixelBuffer: CVPixelBuffer) -> MouthCropResult {
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        let detected = detectMouthROI(in: pixelBuffer)
-        let (roi, status) = updateState(detectedROI: detected)
-
-        let (norm, gray) = roi.map { Self.crop(pixelBuffer: pixelBuffer, roi: $0) }
-            ?? (Self.neutralNormalized, Self.neutralGrayscale)
-        return MouthCropResult(
-            normalized88x88: norm,
-            grayscale88x88: gray,
-            roi: roi,
-            status: status,
-            frameWidth: width,
-            frameHeight: height
-        )
+        let (anchors, status) = updateAnchors(detectAnchors(in: pixelBuffer))
+        guard let anchors else {
+            return MouthCropResult(
+                normalized88x88: Self.neutralNormalized, grayscale88x88: Self.neutralGrayscale, quadOverlayPx: nil,
+                status: status, frameWidth: CVPixelBufferGetWidth(pixelBuffer),
+                frameHeight: CVPixelBufferGetHeight(pixelBuffer)
+            )
+        }
+        return crop(pixelBuffer: pixelBuffer, anchors: anchors, dtSec: status == .tracked ? 0.04 : 0, status: status)
     }
 }

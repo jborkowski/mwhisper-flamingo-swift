@@ -329,6 +329,23 @@ public final class ANEResEncoder: Sendable {
         #endif
     }
 
+    public func encode(
+        videoTensor: MLXArray,
+        cache: LiveANEResEncoderCache? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil
+    ) throws -> MLXArray {
+        let count = videoTensor.dim(1)
+        guard count > 0 else {
+            return MLXArray.zeros([1, 0, Self.embeddingDim], dtype: .float16)
+        }
+        let plane = VideoPreprocessor.cropPixels
+        let half = padded(
+            videoTensor.reshaped(count, plane).asType(.float16),
+            widths: [IntOrPair((2, 2)), IntOrPair(0)]
+        ).asArray(Float16.self)
+        return try encodePadded(half, count: count, hashes: nil, cache: cache, shouldCancel: shouldCancel)
+    }
+
     public func encodeSequence(
         frames88x88: [[Float]],
         cache: LiveANEResEncoderCache? = nil,
@@ -342,16 +359,25 @@ public final class ANEResEncoder: Sendable {
         guard frames88x88.allSatisfy({ $0.count == plane }) else {
             throw CocoaError(.coderInvalidValue)
         }
+        let hashes = cache == nil ? nil : frames88x88.map(frameHash)
+        var half = [Float16](repeating: 0, count: 2 * plane)
+        half.reserveCapacity((count + 4) * plane)
+        for frame in frames88x88 {
+            half.append(contentsOf: vDSP.floatToFloat16(frame))
+        }
+        half.append(contentsOf: repeatElement(0, count: 2 * plane))
+        return try encodePadded(half, count: count, hashes: hashes, cache: cache, shouldCancel: shouldCancel)
+    }
 
+    private func encodePadded(
+        _ half: [Float16],
+        count: Int,
+        hashes: [Int]?,
+        cache: LiveANEResEncoderCache?,
+        shouldCancel: (@Sendable () -> Bool)?
+    ) throws -> MLXArray {
+        let plane = VideoPreprocessor.cropPixels
         let values = try waitForResult { [run] in
-            let hashes = cache == nil ? nil : frames88x88.map(frameHash)
-            var padded = [Float16](repeating: 0, count: 2 * plane)
-            padded.reserveCapacity((count + 4) * plane)
-            for frame in frames88x88 {
-                padded.append(contentsOf: vDSP.floatToFloat16(frame))
-            }
-            padded.append(contentsOf: repeatElement(0, count: 2 * plane))
-
             var out = [Float16]()
             out.reserveCapacity(count * Self.embeddingDim)
             for index in 0..<count {
@@ -361,24 +387,13 @@ public final class ANEResEncoder: Sendable {
                     out.append(contentsOf: cached)
                     continue
                 }
-                let embedding = try await run(padded[index * plane..<(index + 5) * plane])
+                let embedding = try await run(half[index * plane..<(index + 5) * plane])
                 if let key { cache?.store(embedding, for: key) }
                 out.append(contentsOf: embedding)
             }
             return out
         }
         return MLXArray(values, [1, count, Self.embeddingDim])
-    }
-
-    /// Extracts `[T, 88*88]` frames from an MLX NDHWC tensor `[1, T, 88, 88, 1]` for offline ANE decode.
-    static func extractFrames(from videoTensor: MLXArray) -> [[Float]] {
-        let tLen = videoTensor.dim(1)
-        let plane = VideoPreprocessor.cropPixels
-        let flat = videoTensor.asType(.float32).asArray(Float.self)
-        guard flat.count == tLen * plane else { return [] }
-        return (0..<tLen).map { index in
-            Array(flat[(index * plane)..<((index + 1) * plane)])
-        }
     }
 }
 

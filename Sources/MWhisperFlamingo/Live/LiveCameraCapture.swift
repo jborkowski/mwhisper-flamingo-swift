@@ -102,7 +102,6 @@ public struct LiveVideoFrame: Sendable {
     public let crop: MouthCropResult
     public let recordedFrameCount: Int
     public let hostMonotonicNs: UInt64
-    public let quadOverlayPx: [(x: Double, y: Double)]?
     public let poseSummary: String?
     public let poseOk: Bool?
     public let videoFPS: Double?
@@ -112,7 +111,6 @@ public struct LiveVideoFrame: Sendable {
         crop: MouthCropResult,
         recordedFrameCount: Int,
         hostMonotonicNs: UInt64 = 0,
-        quadOverlayPx: [(x: Double, y: Double)]? = nil,
         poseSummary: String? = nil,
         poseOk: Bool? = nil,
         videoFPS: Double? = nil
@@ -121,7 +119,6 @@ public struct LiveVideoFrame: Sendable {
         self.crop = crop
         self.recordedFrameCount = recordedFrameCount
         self.hostMonotonicNs = hostMonotonicNs
-        self.quadOverlayPx = quadOverlayPx
         self.poseSummary = poseSummary
         self.poseOk = poseOk
         self.videoFPS = videoFPS

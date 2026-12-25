@@ -99,8 +99,14 @@ final class LivePipelineTests: XCTestCase {
         }
         CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
 
-        let roi = MouthROI(centerX: centerX, centerY: centerY, sideLength: side, rollRadians: roll)
-        let (norm, gray) = MouthCropper.crop(pixelBuffer: pixelBuffer, roi: roi)
+        let cropper = MouthCropper(anchorEmaTauSec: 0)
+        let anchors = MouthCropper.canonicalAnchors(
+            centerX: centerX, centerY: centerY, sideLength: side, rollRadians: roll,
+            frameWidth: width, frameHeight: height
+        )
+        let cropped = cropper.crop(pixelBuffer: pixelBuffer, anchors: anchors, dtSec: 0)
+        let (norm, gray) = (cropped.normalized88x88, cropped.grayscale88x88)
+        XCTAssertEqual(cropped.quadOverlayPx?.count, 4)
         XCTAssertEqual(norm.count, 88 * 88)
         XCTAssertEqual(gray.count, 88 * 88)
         XCTAssertTrue(norm.allSatisfy(\.isFinite))
@@ -133,47 +139,50 @@ final class LivePipelineTests: XCTestCase {
     }
 
     func testMouthCropperSmoothingAndShortFallback() throws {
-        let cropper = MouthCropper(positionAlpha: 0.5, sizeAlpha: 0.5, rollAlpha: 0.5, maxFallbackFrames: 12)
+        let cropper = MouthCropper(anchorEmaTauSec: 0.04 * Float(log(2.0)), maxFallbackFrames: 12)
+        func anchors(_ centerX: Double, _ centerY: Double, side: Double = 80, roll: Double = 0) -> [LandmarkPoint] {
+            MouthCropper.canonicalAnchors(
+                centerX: centerX, centerY: centerY, sideLength: side, rollRadians: roll,
+                frameWidth: 512, frameHeight: 512
+            )
+        }
 
         // Initial acquisition snaps immediately.
-        let r0 = MouthROI(centerX: 100, centerY: 100, sideLength: 80, rollRadians: 0.0)
-        let s0 = cropper.updateState(detectedROI: r0)
-        XCTAssertEqual(s0.status, .tracked)
-        XCTAssertEqual(s0.roi, r0)
+        let initial = anchors(100, 100)
+        let first = cropper.updateAnchors(initial)
+        XCTAssertEqual(first.status, .tracked)
+        XCTAssertEqual(first.anchors, initial)
 
-        // Small jump blends via EMA.
-        let r1 = MouthROI(centerX: 120, centerY: 100, sideLength: 100, rollRadians: 0.2)
-        let s1 = cropper.updateState(detectedROI: r1)
-        XCTAssertEqual(s1.status, .tracked)
-        let smoothed = try XCTUnwrap(s1.roi)
-        XCTAssertEqual(smoothed.centerX, 110, accuracy: 1e-6)
-        XCTAssertEqual(smoothed.sideLength, 90, accuracy: 1e-6)
-        XCTAssertEqual(smoothed.rollRadians, 0.1, accuracy: 1e-6)
+        // Small jump blends via EMA when cropped.
+        let shifted = anchors(120, 100, side: 100, roll: 0.2)
+        let second = cropper.updateAnchors(shifted)
+        XCTAssertEqual(second.status, .tracked)
+        XCTAssertEqual(second.anchors, shifted)
 
-        // Short drop (1...12 frames) stays in .fallback holding the last smoothed ROI.
+        // Short drop (1...12 frames) stays in .fallback holding the last anchors.
         for missed in 1...12 {
-            let sf = cropper.updateState(detectedROI: nil)
-            XCTAssertEqual(sf.status, .fallback(missedFrames: missed))
-            XCTAssertEqual(sf.roi, smoothed)
+            let fallback = cropper.updateAnchors(nil)
+            XCTAssertEqual(fallback.status, .fallback(missedFrames: missed))
+            XCTAssertEqual(fallback.anchors, shifted)
         }
 
         // Recovery before expiry returns to .tracked.
-        let rec = cropper.updateState(detectedROI: smoothed)
-        XCTAssertEqual(rec.status, .tracked)
+        let recovered = cropper.updateAnchors(shifted)
+        XCTAssertEqual(recovered.status, .tracked)
 
         // Extended drop (>12 frames) transitions to .lost.
         for missed in 1...12 {
-            XCTAssertEqual(cropper.updateState(detectedROI: nil).status, .fallback(missedFrames: missed))
+            XCTAssertEqual(cropper.updateAnchors(nil).status, .fallback(missedFrames: missed))
         }
-        let lost = cropper.updateState(detectedROI: nil)
+        let lost = cropper.updateAnchors(nil)
         XCTAssertEqual(lost.status, .lost)
-        XCTAssertNil(lost.roi)
+        XCTAssertNil(lost.anchors)
 
         // Re-acquisition after .lost snaps immediately to the new location.
-        let rFar = MouthROI(centerX: 400, centerY: 300, sideLength: 120, rollRadians: -0.1)
-        let reacquired = cropper.updateState(detectedROI: rFar)
+        let far = anchors(400, 300, side: 120, roll: -0.1)
+        let reacquired = cropper.updateAnchors(far)
         XCTAssertEqual(reacquired.status, .tracked)
-        XCTAssertEqual(reacquired.roi, rFar)
+        XCTAssertEqual(reacquired.anchors, far)
     }
 
     func testLiveBufferPipelineDecodesRealDemoClipInEngine() async throws {
@@ -201,15 +210,19 @@ final class LivePipelineTests: XCTestCase {
         reader.add(out)
         XCTAssertTrue(reader.startReading())
 
+        let cropper = MouthCropper(anchorEmaTauSec: 0)
         var frames88: [[Float]] = []
         while reader.status == .reading && frames88.count < targetFrames {
             guard let sb = out.copyNextSampleBuffer(),
                   let pb = CMSampleBufferGetImageBuffer(sb) else { break }
-            let w = Double(CVPixelBufferGetWidth(pb))
-            let h = Double(CVPixelBufferGetHeight(pb))
-            let centerROI = MouthROI(centerX: w * 0.5, centerY: h * 0.5, sideLength: 88.0, rollRadians: 0.0)
-            let (norm, _) = MouthCropper.crop(pixelBuffer: pb, roi: centerROI)
-            frames88.append(norm)
+            let width = CVPixelBufferGetWidth(pb)
+            let height = CVPixelBufferGetHeight(pb)
+            let anchors = MouthCropper.canonicalAnchors(
+                centerX: Double(width) * 0.5, centerY: Double(height) * 0.5, sideLength: 88, rollRadians: 0,
+                frameWidth: width, frameHeight: height
+            )
+            let cropped = cropper.crop(pixelBuffer: pb, anchors: anchors, dtSec: 0)
+            frames88.append(cropped.normalized88x88)
         }
 
         let loaded = try WeightLoader.loadModel(from: weightsURL)
