@@ -39,12 +39,6 @@ public struct VideoInputDevice: Sendable, Equatable {
     public let id: String
     public let name: String
     public let kind: VideoInputKind
-
-    public init(id: String, name: String, kind: VideoInputKind) {
-        self.id = id
-        self.name = name
-        self.kind = kind
-    }
 }
 
 public struct AVSyncDiagnostics: Sendable, Codable, Equatable {
@@ -57,44 +51,19 @@ public struct AVSyncDiagnostics: Sendable, Codable, Equatable {
     public let warp3DRatio: Float
     public let blurOkRatio: Float
 
-    public init(
-        startSkewMs: Double,
-        rawFrameCount: Int,
-        resampledFrameCount: Int,
-        heldFrameCount: Int,
-        maxInterFrameGapMs: Double,
-        poseOkRatio: Float,
-        warp3DRatio: Float,
-        blurOkRatio: Float
-    ) {
-        self.startSkewMs = startSkewMs
-        self.rawFrameCount = rawFrameCount
-        self.resampledFrameCount = resampledFrameCount
-        self.heldFrameCount = heldFrameCount
-        self.maxInterFrameGapMs = maxInterFrameGapMs
-        self.poseOkRatio = poseOkRatio
-        self.warp3DRatio = warp3DRatio
-        self.blurOkRatio = blurOkRatio
-    }
+    static let zero = AVSyncDiagnostics(
+        startSkewMs: 0, rawFrameCount: 0, resampledFrameCount: 0, heldFrameCount: 0,
+        maxInterFrameGapMs: 0, poseOkRatio: 0, warp3DRatio: 0, blurOkRatio: 0
+    )
 }
 
 public protocol LiveVideoCaptureSource: AnyObject {
     var selectedCameraID: String { get }
     var selectedCameraName: String { get }
+    var recorder: UtteranceFrameRecorder { get }
     var onFrame: (@Sendable (LiveVideoFrame) -> Void)? { get set }
     func start() throws
     func stop()
-    func beginUtterance(atNs fenceNs: UInt64)
-    func endUtterance(
-        audioStartNs: UInt64,
-        audioEndNs: UInt64,
-        targetFrameCount: Int
-    ) -> (frames: [[Float]], sync: AVSyncDiagnostics)
-    func currentRecordedFramesSnapshot(
-        audioStartNs: UInt64,
-        audioEndNs: UInt64,
-        targetFrameCount: Int
-    ) -> [[Float]]
 }
 
 public struct LiveVideoFrame: Sendable {
@@ -105,69 +74,14 @@ public struct LiveVideoFrame: Sendable {
     public let poseSummary: String?
     public let poseOk: Bool?
     public let videoFPS: Double?
-
-    public init(
-        cameraImage: CGImage?,
-        crop: MouthCropResult,
-        recordedFrameCount: Int,
-        hostMonotonicNs: UInt64 = 0,
-        poseSummary: String? = nil,
-        poseOk: Bool? = nil,
-        videoFPS: Double? = nil
-    ) {
-        self.cameraImage = cameraImage
-        self.crop = crop
-        self.recordedFrameCount = recordedFrameCount
-        self.hostMonotonicNs = hostMonotonicNs
-        self.poseSummary = poseSummary
-        self.poseOk = poseOk
-        self.videoFPS = videoFPS
-    }
 }
 
-/// Capture sources that buffer mouth frames per utterance through an `UtteranceFrameRecorder`.
-public protocol RecordingCaptureSource: LiveVideoCaptureSource {
-    var recorder: UtteranceFrameRecorder { get }
-}
-
-extension RecordingCaptureSource {
-    public func beginUtterance(atNs fenceNs: UInt64) { recorder.begin(atNs: fenceNs) }
-    public func endUtterance(
-        audioStartNs: UInt64,
-        audioEndNs: UInt64,
-        targetFrameCount: Int
-    ) -> (frames: [[Float]], sync: AVSyncDiagnostics) {
-        recorder.end(audioStartNs: audioStartNs, audioEndNs: audioEndNs, targetFrameCount: targetFrameCount)
-    }
-    public func currentRecordedFramesSnapshot(
-        audioStartNs: UInt64,
-        audioEndNs: UInt64,
-        targetFrameCount: Int
-    ) -> [[Float]] {
-        recorder.snapshotAligned(audioStartNs: audioStartNs, audioEndNs: audioEndNs, targetFrameCount: targetFrameCount)
-    }
-}
-
-public struct TimedMouthFrame: Sendable {
-    public let timestampNs: UInt64
-    public let normalized88x88: [Float]
-    public let poseOk: Bool
-    public let is3DWarp: Bool
-    public let blurOk: Bool
-
-    public init(
-        timestampNs: UInt64,
-        normalized88x88: [Float],
-        poseOk: Bool = true,
-        is3DWarp: Bool = false,
-        blurOk: Bool = true
-    ) {
-        self.timestampNs = timestampNs
-        self.normalized88x88 = normalized88x88
-        self.poseOk = poseOk
-        self.is3DWarp = is3DWarp
-        self.blurOk = blurOk
-    }
+private struct TimedMouthFrame: Sendable {
+    let timestampNs: UInt64
+    let normalized88x88: [Float]
+    let poseOk: Bool
+    let is3DWarp: Bool
+    let blurOk: Bool
 }
 
 /// Thread-safe timestamped buffer of normalized mouth frames with idle pre-roll and
@@ -200,18 +114,13 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
         targetFrameCount: Int,
         maxHoldSlots: Int = 12
     ) -> (frames: [[Float]], sync: AVSyncDiagnostics) {
-        lock.lock()
-        isRecording = false
-        let captured = frames
-        frames.removeAll(keepingCapacity: true)
-        lock.unlock()
-        return Self.alignToGrid(
-            captured,
-            audioStartNs: audioStartNs,
-            audioEndNs: audioEndNs,
-            targetFrameCount: targetFrameCount,
-            maxHoldSlots: maxHoldSlots
-        )
+        let captured = lock.withLock {
+            isRecording = false
+            defer { frames = [] }
+            return frames
+        }
+        return Self.alignToGrid(captured, startNs: audioStartNs, count: targetFrameCount, maxHoldSlots: maxHoldSlots,
+                                diagnostics: true)
     }
 
     public func snapshotAligned(
@@ -220,16 +129,8 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
         targetFrameCount: Int,
         maxHoldSlots: Int = 12
     ) -> [[Float]] {
-        lock.lock()
-        let captured = frames
-        lock.unlock()
-        return Self.alignToGrid(
-            captured,
-            audioStartNs: audioStartNs,
-            audioEndNs: audioEndNs,
-            targetFrameCount: targetFrameCount,
-            maxHoldSlots: maxHoldSlots
-        ).frames
+        Self.alignToGrid(lock.withLock { frames }, startNs: audioStartNs, count: targetFrameCount,
+                         maxHoldSlots: maxHoldSlots, diagnostics: false).frames
     }
 
     public func reset() {
@@ -266,9 +167,9 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
             }
             if isRecording && frames.count < LiveCameraCapture.maxFrames {
                 frames.append(entry)
-                if frames.count >= 5, let cb = onFiveFrameWindow {
+                if frames.count >= 5, let handler = onFiveFrameWindow {
                     windowToEmit = frames.suffix(5).map(\.normalized88x88)
-                    callback = cb
+                    callback = handler
                 }
             }
         }
@@ -282,59 +183,26 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
 
     private static func alignToGrid(
         _ raw: [TimedMouthFrame],
-        audioStartNs: UInt64,
-        audioEndNs: UInt64,
-        targetFrameCount: Int,
-        maxHoldSlots: Int
+        startNs: UInt64, count: Int, maxHoldSlots: Int, diagnostics: Bool
     ) -> (frames: [[Float]], sync: AVSyncDiagnostics) {
-        let clampedTarget = min(max(0, targetFrameCount), LiveCameraCapture.maxFrames)
+        let clampedTarget = min(max(0, count), LiveCameraCapture.maxFrames)
         let sorted = raw.sorted { $0.timestampNs < $1.timestampNs }
         guard !sorted.isEmpty, clampedTarget > 0 else {
-            return (
-                [],
-                AVSyncDiagnostics(
-                    startSkewMs: 0,
-                    rawFrameCount: sorted.count,
-                    resampledFrameCount: 0,
-                    heldFrameCount: 0,
-                    maxInterFrameGapMs: 0,
-                    poseOkRatio: 0,
-                    warp3DRatio: 0,
-                    blurOkRatio: 0
-                )
-            )
+            return ([], AVSyncDiagnostics(
+                startSkewMs: 0, rawFrameCount: sorted.count, resampledFrameCount: 0, heldFrameCount: 0,
+                maxInterFrameGapMs: 0, poseOkRatio: 0, warp3DRatio: 0, blurOkRatio: 0
+            ))
         }
-
-        var maxGapNs: UInt64 = 0
-        for i in 1..<sorted.count {
-            let gap = sorted[i].timestampNs >= sorted[i - 1].timestampNs
-                ? sorted[i].timestampNs - sorted[i - 1].timestampNs
-                : 0
-            if gap > maxGapNs { maxGapNs = gap }
-        }
-
-        let startSkewMs = (Double(sorted[0].timestampNs) - Double(audioStartNs)) / 1_000_000.0
-        var out: [[Float]] = []
+        var out: [[Float]] = [], lastValid: TimedMouthFrame?, cursor = 0, consecutiveHolds = 0, heldCount = 0
         out.reserveCapacity(clampedTarget)
-        var cursor = 0
-        var lastValid: TimedMouthFrame?
-        var consecutiveHolds = 0
-        var heldCount = 0
 
-        for k in 0..<clampedTarget {
-            let slotNs = audioStartNs &+ UInt64(k) * frameIntervalNs
-            while cursor + 1 < sorted.count && sorted[cursor + 1].timestampNs <= slotNs {
-                cursor += 1
-            }
-            var bestIdx = cursor
-            var bestDiff = absDiff(sorted[cursor].timestampNs, slotNs)
-            if cursor + 1 < sorted.count {
-                let nextDiff = absDiff(sorted[cursor + 1].timestampNs, slotNs)
-                if nextDiff < bestDiff {
-                    bestDiff = nextDiff
-                    bestIdx = cursor + 1
-                }
-            }
+        for slot in 0..<clampedTarget {
+            let slotNs = startNs &+ UInt64(slot) * frameIntervalNs
+            while cursor + 1 < sorted.count && sorted[cursor + 1].timestampNs <= slotNs { cursor += 1 }
+            let curDiff = absDiff(sorted[cursor].timestampNs, slotNs)
+            let nextIsCloser = cursor + 1 < sorted.count && absDiff(sorted[cursor + 1].timestampNs, slotNs) < curDiff
+            let bestIdx = nextIsCloser ? cursor + 1 : cursor
+            let bestDiff = nextIsCloser ? absDiff(sorted[bestIdx].timestampNs, slotNs) : curDiff
 
             if bestDiff <= matchToleranceNs {
                 let chosen = sorted[bestIdx]
@@ -345,7 +213,7 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
                 out.append(held.normalized88x88)
                 consecutiveHolds += 1
                 heldCount += 1
-            } else if let first = sorted.first, k == 0 {
+            } else if let first = sorted.first, slot == 0 {
                 out.append(first.normalized88x88)
                 lastValid = first
                 heldCount += 1
@@ -354,23 +222,24 @@ public final class UtteranceFrameRecorder: @unchecked Sendable {
                 break
             }
         }
-
-        let denom = Float(max(sorted.count, 1))
+        guard diagnostics else { return (out, .zero) }
+        let maxGapNs = zip(sorted, sorted.dropFirst()).reduce(UInt64(0)) { best, pair in
+            max(best, pair.1.timestampNs - pair.0.timestampNs)
+        }
+        let startSkewMs = (Double(sorted[0].timestampNs) - Double(startNs)) / 1_000_000
+        let denom = Float(sorted.count)
         let sync = AVSyncDiagnostics(
-            startSkewMs: startSkewMs,
-            rawFrameCount: sorted.count,
-            resampledFrameCount: out.count,
-            heldFrameCount: heldCount,
-            maxInterFrameGapMs: Double(maxGapNs) / 1_000_000.0,
-            poseOkRatio: Float(sorted.filter(\.poseOk).count) / denom,
-            warp3DRatio: Float(sorted.filter(\.is3DWarp).count) / denom,
-            blurOkRatio: Float(sorted.filter(\.blurOk).count) / denom
+            startSkewMs: startSkewMs, rawFrameCount: sorted.count, resampledFrameCount: out.count,
+            heldFrameCount: heldCount, maxInterFrameGapMs: Double(maxGapNs) / 1_000_000.0,
+            poseOkRatio: Float(sorted.count(where: \.poseOk)) / denom,
+            warp3DRatio: Float(sorted.count(where: \.is3DWarp)) / denom,
+            blurOkRatio: Float(sorted.count(where: \.blurOk)) / denom
         )
         return (out, sync)
     }
 
-    private static func absDiff(_ a: UInt64, _ b: UInt64) -> UInt64 {
-        a >= b ? (a - b) : (b - a)
+    private static func absDiff(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
+        lhs >= rhs ? (lhs - rhs) : (rhs - lhs)
     }
 }
 
@@ -420,7 +289,7 @@ final class RollingFPS: @unchecked Sendable {
 }
 
 /// Captures camera frames paced to 25 fps and produces roll-aligned `88x88` grayscale mouth crops.
-public final class LiveCameraCapture: NSObject, RecordingCaptureSource, AVCaptureVideoDataOutputSampleBufferDelegate {
+public final class LiveCameraCapture: NSObject, LiveVideoCaptureSource, AVCaptureVideoDataOutputSampleBufferDelegate {
     public static let maxDurationSec: Int = 30
     public static let maxFrames: Int = maxDurationSec * 25 // 750 frames at 25 fps
 
@@ -585,7 +454,8 @@ public final class LiveCameraCapture: NSObject, RecordingCaptureSource, AVCaptur
         let hostNs = MonotonicClock.cmTimeToUptimeNs(cmTime)
         guard case .emit = framePacer.step(timestampNs: hostNs),
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let crop = mouthCropper.process(pixelBuffer: pixelBuffer)
+        let onFrame = self.onFrame
+        let crop = mouthCropper.process(pixelBuffer: pixelBuffer, includePreview: includePreviewImage && onFrame != nil)
 
         let recordedCount = recorder.append(
             crop.status == .lost ? nil : crop.normalized88x88,
@@ -602,6 +472,8 @@ public final class LiveCameraCapture: NSObject, RecordingCaptureSource, AVCaptur
             crop: crop,
             recordedFrameCount: recordedCount,
             hostMonotonicNs: hostNs,
+            poseSummary: nil,
+            poseOk: nil,
             videoFPS: fps.tick()
         ))
     }

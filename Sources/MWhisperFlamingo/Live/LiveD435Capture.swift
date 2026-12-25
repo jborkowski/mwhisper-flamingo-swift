@@ -89,7 +89,7 @@ final class TrackedFace: FaceLandmarkDetecting {
     }
 }
 
-public final class LiveD435Capture: RecordingCaptureSource {
+public final class LiveD435Capture: LiveVideoCaptureSource {
     public static let deviceID = "realsense-d435i"
     public let selectedCameraID: String = LiveD435Capture.deviceID
     public let selectedCameraName = "Intel RealSense D435i (RGB-D 3D, 25 fps)"
