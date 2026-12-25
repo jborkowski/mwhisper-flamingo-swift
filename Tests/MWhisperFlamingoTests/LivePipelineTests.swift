@@ -1027,7 +1027,7 @@ final class LivePipelineTests: XCTestCase {
             } else if key.contains("weight") && arr.shape.count >= 4 {
                 // Variance-preserving fan-in scaling keeps FP16 activations in a realistic trained range.
                 let fanIn = arr.shape.dropFirst().reduce(1, *)
-                let scale = 1.0 / Float(max(fanIn, 1)).squareRoot()
+                let scale = (3.0 / Float(max(fanIn, 1))).squareRoot()
                 for i in 0..<count { vals[i] = nextUniform(-scale, scale) }
             } else {
                 let scale: Float = key.contains("weight") ? 0.08 : 0.05
@@ -1051,7 +1051,7 @@ final class LivePipelineTests: XCTestCase {
                 for i in 0..<count { vals[i] = nextUniform(0.8, 1.2) }
             } else if key.contains("weight") && arr.shape.count >= 4 {
                 let fanIn = arr.shape.dropFirst().reduce(1, *)
-                let scale = 1.0 / Float(max(fanIn, 1)).squareRoot()
+                let scale = (3.0 / Float(max(fanIn, 1))).squareRoot()
                 for i in 0..<count { vals[i] = nextUniform(-scale, scale) }
             } else {
                 for i in 0..<count { vals[i] = nextUniform(-0.08, 0.08) }

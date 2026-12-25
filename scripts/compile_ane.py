@@ -315,7 +315,7 @@ class _TFLiteBuilder:
 
 
 def build_resencoder_aimodel(st: _SafetensorsReader, prefix: str, swish: bool, dest: Path, stamp: dict[str, int]):
-    settings = {"swish": swish, "pool_padding": -65504}
+    settings = {"swish": swish, "pool_padding": -65504, "swish_v": 2}
     if _is_up_to_date(dest, stamp, settings):
         print(f"Up to date: {dest.name}")
         return
@@ -355,14 +355,26 @@ def build_resencoder_aimodel(st: _SafetensorsReader, prefix: str, swish: bool, d
         tb.add_op(sg, "CONV_2D", [px, w_t, b_t], [out], s.BuiltinOptions.Conv2DOptions, opt)
         return out, oh, ow
 
+    swish_neg_one = tb.add_const(sg, "swish_neg1", np.array([-1.0], dtype=np.float32)) if swish else None
+    swish_pos_one = tb.add_const(sg, "swish_one", np.array([1.0], dtype=np.float32)) if swish else None
+
     def activation(x_idx: int, shape: list[int], alpha_key: str | None, tag: str) -> int:
+        # x / (1 + exp(-x)) avoids ANE's coarser FP16 LOGISTIC LUT across 17 layers.
         if swish:
-            sig = tb.add_tensor(sg, f"{tag}_sig", shape)
-            tb.add_op(sg, "LOGISTIC", [x_idx], [sig])
-            out = tb.add_tensor(sg, f"{tag}_swish", shape)
+            neg = tb.add_tensor(sg, f"{tag}_neg", shape)
             mopt = s.MulOptionsT()
             mopt.fusedActivationFunction = s.ActivationFunctionType.NONE
-            tb.add_op(sg, "MUL", [x_idx, sig], [out], s.BuiltinOptions.MulOptions, mopt)
+            tb.add_op(sg, "MUL", [x_idx, swish_neg_one], [neg], s.BuiltinOptions.MulOptions, mopt)
+            ex = tb.add_tensor(sg, f"{tag}_exp", shape)
+            tb.add_op(sg, "EXP", [neg], [ex], s.BuiltinOptions.ExpOptions, s.ExpOptionsT())
+            den = tb.add_tensor(sg, f"{tag}_den", shape)
+            aopt = s.AddOptionsT()
+            aopt.fusedActivationFunction = s.ActivationFunctionType.NONE
+            tb.add_op(sg, "ADD", [ex, swish_pos_one], [den], s.BuiltinOptions.AddOptions, aopt)
+            out = tb.add_tensor(sg, f"{tag}_swish", shape)
+            dopt = s.DivOptionsT()
+            dopt.fusedActivationFunction = s.ActivationFunctionType.NONE
+            tb.add_op(sg, "DIV", [x_idx, den], [out], s.BuiltinOptions.DivOptions, dopt)
             return out
         alpha = st.read_f32(alpha_key).reshape(1, 1, 1, shape[-1])
         pos = tb.add_tensor(sg, f"{tag}_pos", shape)
