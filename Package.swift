@@ -23,7 +23,8 @@ let package = Package(
             exact: "0.33.1"
         ),
         .package(
-            path: "/Volumes/T5/repos/d435-avsr-spike"
+            url: "https://github.com/jborkowski/d435-avsr-spike.git",
+            branch: "main"
         ),
     ],
     targets: [

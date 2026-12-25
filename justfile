@@ -2,7 +2,6 @@
 build:
     #!/usr/bin/env bash
     set -euo pipefail
-    d435_repo="/Volumes/T5/repos/d435-avsr-spike"
     xcodebuild \
       -scheme mwhisper \
       -destination 'platform=OS X' \
@@ -47,8 +46,18 @@ build:
     stage_frameworks "$out/Frameworks"
     stage_frameworks "$app/Contents/Frameworks"
 
-    if [[ -f "$d435_repo/models/face_landmarker.task" ]]; then
-      cp "$d435_repo/models/face_landmarker.task" "$app/Contents/Resources/face_landmarker.task"
+    mkdir -p models
+    if [[ ! -f "models/face_landmarker.task" ]]; then
+      tmp_task="$(mktemp models/face_landmarker.task.tmp.XXXXXX)"
+      if curl -fsSL "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" -o "$tmp_task"; then
+        mv "$tmp_task" "models/face_landmarker.task"
+      else
+        rm -f "$tmp_task"
+        echo "Warning: could not download models/face_landmarker.task" >&2
+      fi
+    fi
+    if [[ -f "models/face_landmarker.task" ]]; then
+      cp "models/face_landmarker.task" "$app/Contents/Resources/face_landmarker.task"
     fi
 
     cat > "$app/Contents/Info.plist" <<'PLIST'
