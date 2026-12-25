@@ -35,6 +35,11 @@ private final class CameraPreviewView: NSView {
         needsDisplay = true
     }
 
+    func updateModeLabel(_ label: String) {
+        self.modeLabel = label
+        needsDisplay = true
+    }
+
     private static func makeGrayscaleCGImage(from pixels: [UInt8], size: Int) -> CGImage? {
         guard pixels.count == size * size else { return nil }
         let data = Data(pixels)
@@ -229,6 +234,8 @@ private final class CameraPreviewView: NSView {
             line2 = String(format: "REC  %.1fs  ·  %d frames", elapsed, frames)
         } else if case .decoding = sessionState {
             line2 = "Decoding…"
+        } else if case .loading(let name) = sessionState {
+            line2 = "Loading \(name)…"
         }
 
         let attrs1: [NSAttributedString.Key: Any] = [
@@ -296,6 +303,11 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     private var audioDecodeMetricsLabel: NSTextField!
     private var liveCaptionLabel: NSTextField!
     private var statusLabel: NSTextField!
+    private var modelPopup: NSPopUpButton!
+    private var modelURLs: [URL] = []
+    private var langPopup: NSPopUpButton!
+    private var langOptions: [String] = []
+    private var modePopup: NSPopUpButton!
     private var micPopup: NSPopUpButton!
     private var micDevices: [AudioInputDevice] = []
     private var levelBar: LevelBarView!
@@ -340,10 +352,42 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         metricsBox.translatesAutoresizingMaskIntoConstraints = false
         metricsBox.addSubview(metricsStack)
 
-        statusLabel = NSTextField(labelWithString: "Ready — press Space or Enter to record")
-        statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        modelPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        modelPopup.controlSize = .small
+        modelPopup.font = NSFont.systemFont(ofSize: 11)
+        modelPopup.target = self
+        modelPopup.action = #selector(handleModelChanged)
+        modelPopup.translatesAutoresizingMaskIntoConstraints = false
+        reloadModelMenu()
+
+        langPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        langPopup.controlSize = .small
+        langPopup.font = NSFont.systemFont(ofSize: 11)
+        langPopup.target = self
+        langPopup.action = #selector(handleLangChanged)
+        langPopup.translatesAutoresizingMaskIntoConstraints = false
+        var langs = ["en", "pl", "de", "es", "fr", "it", "pt", "ru", "ar", "el"]
+        let initialLang = controller.config.language.lowercased()
+        if !langs.contains(initialLang) {
+            langs.insert(initialLang, at: 0)
+        }
+        langOptions = langs
+        for lang in langOptions {
+            langPopup.addItem(withTitle: lang)
+        }
+        if let langIdx = langOptions.firstIndex(of: initialLang) {
+            langPopup.selectItem(at: langIdx)
+        }
+
+        modePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        modePopup.controlSize = .small
+        modePopup.font = NSFont.systemFont(ofSize: 11)
+        modePopup.target = self
+        modePopup.action = #selector(handleModeChanged)
+        modePopup.translatesAutoresizingMaskIntoConstraints = false
+        modePopup.addItem(withTitle: "avsr")
+        modePopup.addItem(withTitle: "asr")
+        modePopup.selectItem(at: controller.config.mode == .avsr ? 0 : 1)
 
         micPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         micPopup.controlSize = .small
@@ -352,6 +396,17 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         micPopup.action = #selector(handleMicChanged)
         micPopup.translatesAutoresizingMaskIntoConstraints = false
         reloadMicMenu()
+
+        let selectorsRow = NSStackView(views: [modelPopup, langPopup, modePopup, micPopup])
+        selectorsRow.orientation = .horizontal
+        selectorsRow.alignment = .centerY
+        selectorsRow.spacing = 8
+        selectorsRow.translatesAutoresizingMaskIntoConstraints = false
+
+        statusLabel = NSTextField(labelWithString: "Ready — press Space or Enter to record")
+        statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         levelBar = LevelBarView()
         levelBar.translatesAutoresizingMaskIntoConstraints = false
@@ -383,7 +438,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         transcriptTextView.textContainer?.widthTracksTextView = true
         scrollView.documentView = transcriptTextView
 
-        let controlsRow = NSStackView(views: [statusLabel, micPopup, levelBar, recordButton])
+        let controlsRow = NSStackView(views: [statusLabel, levelBar, recordButton])
         controlsRow.orientation = .horizontal
         controlsRow.alignment = .centerY
         controlsRow.spacing = 10
@@ -392,6 +447,7 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         let contentView = NSView()
         contentView.addSubview(previewView)
         contentView.addSubview(metricsBox)
+        contentView.addSubview(selectorsRow)
         contentView.addSubview(controlsRow)
         contentView.addSubview(liveCaptionLabel)
         contentView.addSubview(scrollView)
@@ -411,11 +467,19 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             metricsStack.leadingAnchor.constraint(equalTo: metricsBox.leadingAnchor, constant: 10),
             metricsStack.trailingAnchor.constraint(equalTo: metricsBox.trailingAnchor, constant: -10),
 
-            controlsRow.topAnchor.constraint(equalTo: metricsBox.bottomAnchor, constant: 8),
+            selectorsRow.topAnchor.constraint(equalTo: metricsBox.bottomAnchor, constant: 8),
+            selectorsRow.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+            selectorsRow.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -14),
+
+            modelPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 300),
+            langPopup.widthAnchor.constraint(equalToConstant: 64),
+            modePopup.widthAnchor.constraint(equalToConstant: 72),
+            micPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 240),
+
+            controlsRow.topAnchor.constraint(equalTo: selectorsRow.bottomAnchor, constant: 6),
             controlsRow.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
             controlsRow.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
 
-            micPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 240),
             levelBar.widthAnchor.constraint(equalToConstant: 100),
             levelBar.heightAnchor.constraint(equalToConstant: 10),
 
@@ -431,13 +495,13 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         ])
 
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 920, height: 700),
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 730),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "mwhisper live"
-        window.minSize = NSSize(width: 680, height: 620)
+        window.title = "mwhisper live · \(controller.engine.model.config.presetName)"
+        window.minSize = NSSize(width: 680, height: 640)
         window.contentView = contentView
         window.delegate = self
         window.center()
@@ -449,6 +513,91 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         window.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
         print("Window ready — press Space or Enter to record (Cmd+Q or close window to quit).")
+        fflush(stdout)
+    }
+
+    private func reloadModelMenu() {
+        let currentURL = controller.config.weightsURL.standardizedFileURL
+        let modelsDir = currentURL.deletingLastPathComponent()
+        var urls = ((try? FileManager.default.contentsOfDirectory(
+            at: modelsDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []).filter { $0.pathExtension.lowercased() == "safetensors" }
+        if !urls.contains(where: { $0.standardizedFileURL == currentURL }) {
+            urls.append(currentURL)
+        }
+        urls.sort { $0.lastPathComponent < $1.lastPathComponent }
+
+        modelURLs = urls
+        modelPopup.removeAllItems()
+        var selectedIdx = 0
+        for (idx, url) in urls.enumerated() {
+            modelPopup.addItem(withTitle: url.deletingPathExtension().lastPathComponent)
+            if url.standardizedFileURL == currentURL {
+                selectedIdx = idx
+            }
+        }
+        modelPopup.addItem(withTitle: "Refresh Models…")
+        if !urls.isEmpty {
+            modelPopup.selectItem(at: selectedIdx)
+        }
+    }
+
+    @objc private func handleModelChanged() {
+        let idx = modelPopup.indexOfSelectedItem
+        if idx >= modelURLs.count {
+            reloadModelMenu()
+            return
+        }
+        let targetURL = modelURLs[idx]
+        if targetURL.standardizedFileURL == controller.config.weightsURL.standardizedFileURL {
+            return
+        }
+        controller.switchModel(weightsURL: targetURL) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let payload):
+                    let r = payload.engine.loadReport
+                    let cfg = payload.engine.model.config
+                    print(String(
+                        format: "Loaded %d tensors (%d params) in %.2fs | Config: %@",
+                        r.tensorCount, r.totalParams, payload.loadSec, cfg.summary
+                    ))
+                    fflush(stdout)
+                    self.window.title = "mwhisper live · \(cfg.presetName)"
+                    self.statusLabel.stringValue = String(format: "Loaded %@ in %.2fs", cfg.presetName, payload.loadSec)
+                    self.reloadModelMenu()
+                case .failure(let error):
+                    self.statusLabel.stringValue = "Model switch failed: \(error.localizedDescription)"
+                    fputs("Model switch failed: \(error.localizedDescription)\n", stderr)
+                    fflush(stderr)
+                    self.reloadModelMenu()
+                }
+            }
+        }
+    }
+
+    @objc private func handleLangChanged() {
+        let idx = langPopup.indexOfSelectedItem
+        guard langOptions.indices.contains(idx) else { return }
+        let lang = langOptions[idx]
+        controller.setLanguage(lang)
+        let mode = controller.config.mode.rawValue
+        previewView.updateModeLabel("\(mode) · \(lang)")
+        statusLabel.stringValue = "Language: \(lang)"
+        print("Language switched: \(lang)")
+        fflush(stdout)
+    }
+
+    @objc private func handleModeChanged() {
+        let mode: DecodeMode = (modePopup.indexOfSelectedItem == 0) ? .avsr : .asr
+        controller.setMode(mode)
+        let lang = controller.config.language
+        previewView.updateModeLabel("\(mode.rawValue) · \(lang)")
+        statusLabel.stringValue = "Mode: \(mode.rawValue)"
+        print("Mode switched: \(mode.rawValue)")
         fflush(stdout)
     }
 
@@ -589,17 +738,26 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             statusLabel.stringValue = "Ready — press Space or Enter to record"
             recordButton.title = "Start Recording"
             recordButton.isEnabled = true
+            modelPopup.isEnabled = true
             liveCaptionLabel.isHidden = true
         case .recording:
             statusLabel.stringValue = "Recording — press Space or Enter to stop"
             recordButton.title = "Stop & Decode"
             recordButton.isEnabled = true
+            modelPopup.isEnabled = false
             liveCaptionLabel.isHidden = false
             liveCaptionLabel.stringValue = "LIVE: listening…"
         case .decoding:
             statusLabel.stringValue = "Decoding…"
             recordButton.title = "Decoding…"
             recordButton.isEnabled = false
+            modelPopup.isEnabled = false
+        case .loading(let name):
+            statusLabel.stringValue = "Loading \(name)…"
+            recordButton.title = "Loading…"
+            recordButton.isEnabled = false
+            modelPopup.isEnabled = false
+            liveCaptionLabel.isHidden = true
         }
     }
 

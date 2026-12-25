@@ -127,6 +127,8 @@ enum LiveCLI {
                 print("\n[REC] Recording… press Space or Enter to stop.")
             case .decoding:
                 print("[DEC] Decoding…")
+            case .loading(let name):
+                print("[LOAD] Loading \(name)…")
             case .idle:
                 break
             }

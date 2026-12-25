@@ -1,9 +1,11 @@
 import Foundation
+import MLX
 
 public enum LiveSessionState: Sendable, Equatable {
     case idle
     case recording(startedAt: Date)
     case decoding
+    case loading(String)
 }
 
 public struct LiveSessionConfig: Sendable {
@@ -38,8 +40,8 @@ public final class LiveSessionController {
     public static let minimumStreamingSamples: Int = 8_000 // 0.5 s at 16 kHz
     public static let streamingIntervalSec: Double = 0.8
 
-    public let config: LiveSessionConfig
-    public let engine: MWhisperFlamingoEngine
+    public private(set) var config: LiveSessionConfig
+    public private(set) var engine: MWhisperFlamingoEngine
     public let audioCapture: LiveAudioCapture
     public let videoSource: (any LiveVideoCaptureSource)?
     public var cameraCapture: LiveCameraCapture? { videoSource as? LiveCameraCapture }
@@ -132,6 +134,85 @@ public final class LiveSessionController {
         audioCapture.stop()
     }
 
+    public func setLanguage(_ language: String) {
+        let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return }
+        stateLock.lock()
+        let c = config
+        config = LiveSessionConfig(
+            weightsURL: c.weightsURL,
+            language: trimmed,
+            mode: c.mode,
+            cameraQuery: c.cameraQuery,
+            d435PipePath: c.d435PipePath,
+            includePreviewImage: c.includePreviewImage
+        )
+        stateLock.unlock()
+    }
+
+    public func setMode(_ mode: DecodeMode) {
+        stateLock.lock()
+        let c = config
+        config = LiveSessionConfig(
+            weightsURL: c.weightsURL,
+            language: c.language,
+            mode: mode,
+            cameraQuery: c.cameraQuery,
+            d435PipePath: c.d435PipePath,
+            includePreviewImage: c.includePreviewImage
+        )
+        stateLock.unlock()
+    }
+
+    public func switchModel(
+        weightsURL: URL,
+        completion: @escaping (Result<(engine: MWhisperFlamingoEngine, loadSec: Double), Error>) -> Void
+    ) {
+        stateLock.lock()
+        guard _state == .idle else {
+            stateLock.unlock()
+            let err = NSError(
+                domain: "MWhisperFlamingo.Live",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Stop recording before switching models."]
+            )
+            completion(.failure(err))
+            return
+        }
+        let label = weightsURL.deletingPathExtension().lastPathComponent
+        _state = .loading(label)
+        recordingGeneration += 1
+        stateLock.unlock()
+        onStateChange?(.loading(label))
+
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let newEngine = try MWhisperFlamingoEngine(weightsURL: weightsURL)
+                let loadSec = CFAbsoluteTimeGetCurrent() - t0
+                self.stateLock.lock()
+                self.engine = newEngine
+                let c = self.config
+                self.config = LiveSessionConfig(
+                    weightsURL: weightsURL,
+                    language: c.language,
+                    mode: c.mode,
+                    cameraQuery: c.cameraQuery,
+                    d435PipePath: c.d435PipePath,
+                    includePreviewImage: c.includePreviewImage
+                )
+                self.stateLock.unlock()
+                MLX.Memory.clearCache()
+                self.setState(.idle)
+                completion(.success((newEngine, loadSec)))
+            } catch {
+                self.setState(.idle)
+                completion(.failure(error))
+            }
+        }
+    }
+
     /// Toggles push-to-talk recording. Returns `true` if recording started, `false` otherwise.
     @discardableResult
     public func toggleRecording() -> Bool {
@@ -157,6 +238,9 @@ public final class LiveSessionController {
             cancelStreamingTimerLocked()
             let videoFrames = videoSource?.endUtterance() ?? []
             let audioSamples = audioCapture.endUtterance()
+            let language = config.language
+            let mode = config.mode
+            let activeEngine = engine
             stateLock.unlock()
 
             if audioSamples.count < Self.minimumAudioSamples {
@@ -174,12 +258,10 @@ public final class LiveSessionController {
             }
 
             onStateChange?(.decoding)
-            let language = config.language
-            let mode = config.mode
             decodeQueue.async { [weak self] in
                 guard let self else { return }
                 do {
-                    let result = try self.engine.decode(
+                    let result = try activeEngine.decode(
                         audioSamples16k: audioSamples,
                         normalizedVideoFrames88x88: mode == .avsr ? videoFrames : nil,
                         options: DecodeOptions(language: language, mode: mode)
@@ -194,7 +276,7 @@ public final class LiveSessionController {
             }
             return false
 
-        case .decoding:
+        case .decoding, .loading:
             stateLock.unlock()
             return false
         }
@@ -237,11 +319,12 @@ public final class LiveSessionController {
             return
         }
         let videoSnapshot = videoSource?.currentRecordedFramesSnapshot() ?? []
+        let language = config.language
+        let mode = config.mode
+        let activeEngine = engine
         partialInFlight = true
         stateLock.unlock()
 
-        let language = config.language
-        let mode = config.mode
         decodeQueue.async { [weak self] in
             guard let self else { return }
             defer {
@@ -250,7 +333,7 @@ public final class LiveSessionController {
                 self.stateLock.unlock()
             }
             do {
-                let result = try self.engine.decode(
+                let result = try activeEngine.decode(
                     audioSamples16k: audioSnapshot,
                     normalizedVideoFrames88x88: mode == .avsr ? videoSnapshot : nil,
                     options: DecodeOptions(language: language, mode: mode)
