@@ -1,0 +1,62 @@
+// swift-tools-version: 6.0
+
+import PackageDescription
+
+let package = Package(
+    name: "mwhisper-flamingo-swift",
+    platforms: [
+        .macOS(.v14)
+    ],
+    products: [
+        .library(
+            name: "MWhisperFlamingo",
+            targets: ["MWhisperFlamingo"]
+        ),
+        .executable(
+            name: "mwhisper",
+            targets: ["mwhisper"]
+        ),
+    ],
+    dependencies: [
+        .package(
+            url: "https://github.com/ml-explore/mlx-swift.git",
+            exact: "0.33.1"
+        )
+    ],
+    targets: [
+        .target(
+            name: "MWhisperFlamingo",
+            dependencies: [
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+            ],
+            resources: [
+                .copy("Resources/multilingual.tiktoken")
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
+        ),
+        .executableTarget(
+            name: "mwhisper",
+            dependencies: [
+                "MWhisperFlamingo",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
+        ),
+        .testTarget(
+            name: "MWhisperFlamingoTests",
+            dependencies: [
+                "MWhisperFlamingo",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
+        ),
+    ]
+)

@@ -13,3 +13,18 @@ __pycache__/
 *.swp
 *.swo
 *~
+
+# Build & Package Manager
+.build/
+build/
+.swiftpm/
+DerivedData/
+*.profraw
+
+# Models & Media Assets
+models/
+*.pt
+*.safetensors
+*.wav
+*.mp4
+*.tar.gz

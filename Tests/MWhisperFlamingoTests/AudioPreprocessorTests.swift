@@ -1,0 +1,141 @@
+import Accelerate
+import Foundation
+import MLX
+import XCTest
+@testable import MWhisperFlamingo
+
+final class AudioPreprocessorTests: XCTestCase {
+    func testSlaneyFilterbank() throws {
+        let filters = AudioPreprocessor.shared.melFilters
+        XCTAssertEqual(AudioPreprocessor.nMels, 80)
+        XCTAssertEqual(AudioPreprocessor.nFreqs, 201)
+        guard filters.count == 80 * 201 else {
+            return XCTFail("Expected 80 × 201 filter values, got \(filters.count)")
+        }
+        XCTAssertTrue(filters.allSatisfy { $0.isFinite && $0 >= 0 })
+
+        var peaks: [Int] = []
+        for band in 0..<80 {
+            let start = band * 201
+            let row = filters[start..<(start + 201)]
+            XCTAssertGreaterThan(row.reduce(0, +), 0, "Empty mel band \(band)")
+            let peak = try XCTUnwrap(row.indices.max { row[$0] < row[$1] })
+            peaks.append(peak - start)
+        }
+        XCTAssertEqual(peaks, peaks.sorted())
+        XCTAssertEqual(peaks.first, 1)
+        XCTAssertEqual(peaks.last, 192)
+
+        // Slaney's linear scale below 1 kHz and logarithmic scale above it.
+        let melStep: Double = (15 + 27 * log(8.0) / log(6.4)) / 81
+        let spacing = melStep * 200 / 3
+        let falling = (2 * spacing - 40) / spacing
+        XCTAssertEqual(Double(filters[1]), falling / spacing, accuracy: 1e-8)
+
+        func logEdge(_ index: Int) -> Double {
+            1000 * pow(6.4, (Double(index) * melStep - 15) / 27)
+        }
+        let lower = logEdge(50)
+        let center = logEdge(51)
+        let upper = logEdge(52)
+        let rising = (2520.0 - lower) / (center - lower)
+        XCTAssertEqual(Double(filters[50 * 201 + 63]), rising * 2 / (upper - lower), accuracy: 1e-8)
+    }
+
+    func testUnpaddedLogMelSpectrogramOfOneKilohertzTone() throws {
+        let mel = AudioPreprocessor.shared.logMelSpectrogram(audio: sineWave())
+        guard mel.shape == [1, 80, 100] else {
+            return XCTFail("Expected unpadded shape [1, 80, 100], got \(mel.shape)")
+        }
+        let values = mel.asArray(Float.self)
+        XCTAssertTrue(values.allSatisfy { $0.isFinite })
+        let low = try XCTUnwrap(values.min())
+        let high = try XCTUnwrap(values.max())
+        XCTAssertLessThanOrEqual(high - low, 2.0 + 1e-4)
+
+        // The center frame avoids reflected samples at the ends of the signal.
+        let middle = (0..<80).map { values[$0 * 100 + 50] }
+        let peak = try XCTUnwrap(middle.indices.max { middle[$0] < middle[$1] })
+        let maxMel: Double = 15 + 27 * log(8.0) / log(6.4)
+        let expected = Int((15 * 81 / maxMel).rounded()) - 1
+        XCTAssertLessThanOrEqual(abs(peak - expected), 2)
+    }
+
+    func testNoiseMixerSNRAndLooping() {
+        let signal = sineWave()
+        var state: UInt32 = 42
+        let noise: [Float] = signal.indices.map { _ in
+            state = state &* 1_664_525 &+ 1_013_904_223
+            return 2 * Float(state) / Float(UInt32.max) - 1
+        }
+        let signalPower = meanSquare(signal)
+        for samples in [noise, Array(noise.prefix(257))] {
+            for target in [Float(5), 0] {
+                let mixed = AudioNoiseMixer.mix(signal: signal, noise: samples, snrDb: target)
+                XCTAssertEqual(mixed.count, signal.count)
+                let residual = zip(mixed, signal).map { $0.0 - $0.1 }
+                let measured = 10 * log10(signalPower / meanSquare(residual))
+                XCTAssertEqual(measured, Double(target), accuracy: 0.05)
+
+                if samples.count < signal.count {
+                    let repeated = zip(residual.dropFirst(samples.count), residual)
+                    XCTAssertTrue(repeated.allSatisfy { abs($0.0 - $0.1) < 1e-6 })
+                }
+            }
+        }
+    }
+
+    private func sineWave() -> [Float] {
+        let step = 2 * Double.pi * 1000 / 16_000
+        return (0..<16_000).map { Float(sin(Double($0) * step)) }
+    }
+
+    private func meanSquare(_ samples: [Float]) -> Double {
+        let energy = samples.reduce(0.0) { $0 + Double($1) * Double($1) }
+        return energy / Double(samples.count)
+    }
+
+    func testVideoFrameCountRoundsHalfFramesUp() {
+        XCTAssertEqual(VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: 16_000), 25)
+        XCTAssertEqual(VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: 32_000), 50)
+        XCTAssertEqual(VideoPreprocessor.expectedVideoFrameCount(audioSampleCount: 24_000), 38)
+    }
+
+    func testVideoCenterCropNormalizationAndTrimming() throws {
+        var frame = [UInt8](repeating: 255, count: 96 * 96)
+        for y in 4..<92 {
+            for x in 4..<92 {
+                frame[y * 96 + x] = UInt8(y + x + x / 2)
+            }
+        }
+        let second = [UInt8](repeating: 128, count: 96 * 96)
+        let third = [UInt8](repeating: 0, count: 96 * 96)
+        let tensor = try XCTUnwrap(VideoPreprocessor.makeVideoTensor(
+            fromGrayscale96x96Frames: [frame, second, third], targetFrameCount: 2
+        ))
+        guard tensor.shape == [1, 2, 88, 88, 1] else {
+            return XCTFail("Expected cropped shape [1, 2, 88, 88, 1], got \(tensor.shape)")
+        }
+        let values = tensor.asArray(Float.self)
+        for y in 0..<88 {
+            for x in 0..<88 {
+                let gray = Float(frame[(y + 4) * 96 + x + 4])
+                let expected = (gray / 255 - 0.421) / 0.165
+                let actual = values[y * 88 + x]
+                guard abs(actual - expected) < 1e-6 else {
+                    return XCTFail("Crop at (\(x), \(y)) expected \(expected), got \(actual)")
+                }
+            }
+        }
+        let expectedSecond = (Float(128) / 255 - 0.421) / 0.165
+        XCTAssertTrue(values.suffix(88 * 88).allSatisfy { abs($0 - expectedSecond) < 1e-6 })
+    }
+
+    func testVideoTensorWithoutFramesIsNil() {
+        XCTAssertNil(VideoPreprocessor.makeVideoTensor(fromGrayscale96x96Frames: []))
+        let frame = [UInt8](repeating: 0, count: 96 * 96)
+        XCTAssertNil(VideoPreprocessor.makeVideoTensor(
+            fromGrayscale96x96Frames: [frame], targetFrameCount: 0
+        ))
+    }
+}
