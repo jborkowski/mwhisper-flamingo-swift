@@ -301,4 +301,49 @@ final class LivePipelineTests: XCTestCase {
         XCTAssertEqual(result.effectiveMode, .avsr)
         XCTAssertEqual(result.text, "if any child is found violating these rules he is severely reprimanded")
     }
+
+    func testD435StreamProtocolRoundTrip() throws {
+        let ready = D435StreamProtocol.encodeReadyPacket(status: 0)
+        XCTAssertEqual(ready.count, D435StreamProtocol.readyPacketBytes)
+        XCTAssertEqual(D435StreamProtocol.decodeReadyPacket(ready), 0)
+        XCTAssertNil(D435StreamProtocol.decodeReadyPacket([UInt8](repeating: 0, count: 8)))
+
+        let tensor = (0..<VideoPreprocessor.cropPixels).map { Float($0) * 0.001 - 1.5 }
+        let roi96 = (0..<(96 * 96)).map { UInt8($0 & 0xFF) }
+        let prevW = 16
+        let prevH = 12
+        let preview = (0..<(prevW * prevH * 3)).map { UInt8(($0 * 7) & 0xFF) }
+        let quad: [Float] = [100.5, 200.25, 300.0, 201.5, 299.5, 350.0, 101.25, 349.75]
+        let flags = D435StreamProtocol.flagHasEmitted
+            | D435StreamProtocol.flagHasRoi
+            | D435StreamProtocol.flagPoseOk
+            | D435StreamProtocol.flagHasQuad3d
+            | D435StreamProtocol.flagHasPreviewRGB
+            | D435StreamProtocol.flagHasRoi96
+
+        let packet = D435StreamProtocol.Packet(
+            flags: flags,
+            hostMonotonicNs: 123_456_789_012_345,
+            warpMode: 1,
+            frameWidth: 1280,
+            frameHeight: 720,
+            previewWidth: prevW,
+            previewHeight: prevH,
+            yawDeg: -3.25,
+            pitchDeg: 4.5,
+            noseDepthM: 0.46,
+            quad3dPx: quad,
+            tensor88x88: tensor,
+            roi96x96Gray: roi96,
+            previewRGB: preview
+        )
+
+        let encoded = D435StreamProtocol.encodePacket(packet)
+        XCTAssertEqual(
+            encoded.count,
+            D435StreamProtocol.frameHeaderBytes + tensor.count * 4 + roi96.count + preview.count
+        )
+        let decoded = try XCTUnwrap(D435StreamProtocol.decodePacket(encoded))
+        XCTAssertEqual(decoded, packet)
+    }
 }

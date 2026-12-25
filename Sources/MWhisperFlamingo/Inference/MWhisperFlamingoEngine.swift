@@ -108,12 +108,13 @@ public final class MWhisperFlamingoEngine {
 
     public init(
         weightsURL: URL,
-        config: WhisperFlamingoConfig = .small,
+        config: WhisperFlamingoConfig? = nil,
         tokenizer: WhisperTokenizer? = nil
     ) throws {
-        self.model = MWhisperFlamingoModel(config: config)
+        let loaded = try WeightLoader.loadModel(from: weightsURL, config: config)
+        self.model = loaded.model
         self.tokenizer = try tokenizer ?? WhisperTokenizer()
-        self.loadReport = try WeightLoader.load(into: self.model, from: weightsURL)
+        self.loadReport = loaded.report
     }
 
     public func decode(

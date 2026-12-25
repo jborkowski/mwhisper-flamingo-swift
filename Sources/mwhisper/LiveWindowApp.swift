@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import CoreGraphics
 import Foundation
 import MWhisperFlamingo
@@ -73,10 +74,16 @@ private final class CameraPreviewView: NSView {
             let nsImage = NSImage(cgImage: cgImage, size: drawRect.size)
             nsImage.draw(in: drawRect)
 
-            if let roi = frame.crop.roi, frame.crop.frameWidth > 0, frame.crop.frameHeight > 0 {
+            let overlayCorners: [(x: Double, y: Double)]?
+            if let quad = frame.quadOverlayPx, quad.count == 4 {
+                overlayCorners = quad
+            } else {
+                overlayCorners = frame.crop.roi?.corners()
+            }
+
+            if let corners = overlayCorners, frame.crop.frameWidth > 0, frame.crop.frameHeight > 0 {
                 let sx = drawRect.width / CGFloat(frame.crop.frameWidth)
                 let sy = drawRect.height / CGFloat(frame.crop.frameHeight)
-                let corners = roi.corners()
                 let path = NSBezierPath()
                 for (i, c) in corners.enumerated() {
                     let pt = NSPoint(
@@ -92,7 +99,7 @@ private final class CameraPreviewView: NSView {
                 path.close()
                 path.lineWidth = 2.5
                 switch frame.crop.status {
-                case .tracked:
+                case .tracked where frame.poseOk != false:
                     NSColor.systemGreen.setStroke()
                 case .fallback:
                     NSColor.systemOrange.setStroke()
@@ -100,6 +107,10 @@ private final class CameraPreviewView: NSView {
                     path.setLineDash(pattern, count: 2, phase: 0)
                 case .lost:
                     NSColor.systemRed.setStroke()
+                default:
+                    NSColor.systemOrange.setStroke()
+                    let pattern: [CGFloat] = [6, 4]
+                    path.setLineDash(pattern, count: 2, phase: 0)
                 }
                 path.stroke()
             }
@@ -149,9 +160,10 @@ private final class CameraPreviewView: NSView {
 
         let borderColor: NSColor
         switch currentFrame?.crop.status {
-        case .tracked: borderColor = .systemGreen
+        case .tracked where currentFrame?.poseOk != false: borderColor = .systemGreen
         case .fallback: borderColor = .systemOrange
         case .lost, .none: borderColor = NSColor(calibratedWhite: 0.55, alpha: 1.0)
+        default: borderColor = .systemOrange
         }
         let border = NSBezierPath(rect: imageRect)
         border.lineWidth = 2
@@ -176,19 +188,34 @@ private final class CameraPreviewView: NSView {
     private func drawHUD() {
         let trackingText: String
         let trackingColor: NSColor
-        switch currentFrame?.crop.status {
-        case .tracked:
-            trackingText = "Mouth: tracked"
-            trackingColor = .systemGreen
-        case .fallback(let missed):
-            trackingText = "Mouth: fallback (\(missed))"
-            trackingColor = .systemOrange
-        case .lost:
-            trackingText = "Mouth: lost"
-            trackingColor = .systemRed
-        case .none:
-            trackingText = "Mouth: waiting"
-            trackingColor = NSColor(calibratedWhite: 0.75, alpha: 1.0)
+        if let poseSummary = currentFrame?.poseSummary {
+            trackingText = poseSummary
+            switch currentFrame?.crop.status {
+            case .tracked where currentFrame?.poseOk != false:
+                trackingColor = .systemGreen
+            case .fallback:
+                trackingColor = .systemOrange
+            case .lost:
+                trackingColor = .systemRed
+            default:
+                trackingColor = .systemOrange
+            }
+        } else {
+            let fpsPart = currentFrame?.videoFPS.map { String(format: " · %.1f fps", $0) } ?? ""
+            switch currentFrame?.crop.status {
+            case .tracked:
+                trackingText = "Mouth: tracked\(fpsPart)"
+                trackingColor = .systemGreen
+            case .fallback(let missed):
+                trackingText = "Mouth: fallback (\(missed))\(fpsPart)"
+                trackingColor = .systemOrange
+            case .lost:
+                trackingText = "Mouth: lost\(fpsPart)"
+                trackingColor = .systemRed
+            case .none:
+                trackingText = "Mouth: waiting"
+                trackingColor = NSColor(calibratedWhite: 0.75, alpha: 1.0)
+            }
         }
 
         let margin: CGFloat = 16
@@ -265,13 +292,20 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     private let controller: LiveSessionController
     private var window: NSWindow!
     private var previewView: CameraPreviewView!
+    private var videoMetricsLabel: NSTextField!
+    private var audioDecodeMetricsLabel: NSTextField!
+    private var liveCaptionLabel: NSTextField!
     private var statusLabel: NSTextField!
-    private var recordButton: NSButton!
+    private var micPopup: NSPopUpButton!
+    private var micDevices: [AudioInputDevice] = []
     private var levelBar: LevelBarView!
+    private var recordButton: NSButton!
     private var transcriptTextView: NSTextView!
     private var keyMonitor: Any?
     private var utteranceIndex = 0
     private var shuttingDown = false
+    private var lastMicDb: Float = -96.0
+    private var lastDecodeSummary: String = "—"
 
     init(controller: LiveSessionController) {
         self.controller = controller
@@ -283,10 +317,41 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         previewView = CameraPreviewView(modeLabel: modeLabel)
         previewView.translatesAutoresizingMaskIntoConstraints = false
 
+        videoMetricsLabel = NSTextField(labelWithString: "Video: waiting for frames…")
+        videoMetricsLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
+        videoMetricsLabel.textColor = .secondaryLabelColor
+        videoMetricsLabel.lineBreakMode = .byTruncatingTail
+
+        audioDecodeMetricsLabel = NSTextField(labelWithString: "Mic: —  |  Last: —")
+        audioDecodeMetricsLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
+        audioDecodeMetricsLabel.textColor = .secondaryLabelColor
+        audioDecodeMetricsLabel.lineBreakMode = .byTruncatingTail
+
+        let metricsStack = NSStackView(views: [videoMetricsLabel, audioDecodeMetricsLabel])
+        metricsStack.orientation = .vertical
+        metricsStack.alignment = .leading
+        metricsStack.spacing = 2
+        metricsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let metricsBox = NSView()
+        metricsBox.wantsLayer = true
+        metricsBox.layer?.backgroundColor = NSColor(calibratedWhite: 0.14, alpha: 1.0).cgColor
+        metricsBox.layer?.cornerRadius = 6
+        metricsBox.translatesAutoresizingMaskIntoConstraints = false
+        metricsBox.addSubview(metricsStack)
+
         statusLabel = NSTextField(labelWithString: "Ready — press Space or Enter to record")
         statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        micPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        micPopup.controlSize = .small
+        micPopup.font = NSFont.systemFont(ofSize: 11)
+        micPopup.target = self
+        micPopup.action = #selector(handleMicChanged)
+        micPopup.translatesAutoresizingMaskIntoConstraints = false
+        reloadMicMenu()
 
         levelBar = LevelBarView()
         levelBar.translatesAutoresizingMaskIntoConstraints = false
@@ -294,6 +359,13 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         recordButton = NSButton(title: "Start Recording", target: self, action: #selector(handleToggleButton))
         recordButton.bezelStyle = .rounded
         recordButton.translatesAutoresizingMaskIntoConstraints = false
+
+        liveCaptionLabel = NSTextField(labelWithString: "")
+        liveCaptionLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+        liveCaptionLabel.textColor = .systemYellow
+        liveCaptionLabel.lineBreakMode = .byTruncatingHead
+        liveCaptionLabel.isHidden = true
+        liveCaptionLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
@@ -311,15 +383,17 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         transcriptTextView.textContainer?.widthTracksTextView = true
         scrollView.documentView = transcriptTextView
 
-        let controlsRow = NSStackView(views: [statusLabel, levelBar, recordButton])
+        let controlsRow = NSStackView(views: [statusLabel, micPopup, levelBar, recordButton])
         controlsRow.orientation = .horizontal
         controlsRow.alignment = .centerY
-        controlsRow.spacing = 12
+        controlsRow.spacing = 10
         controlsRow.translatesAutoresizingMaskIntoConstraints = false
 
         let contentView = NSView()
         contentView.addSubview(previewView)
+        contentView.addSubview(metricsBox)
         contentView.addSubview(controlsRow)
+        contentView.addSubview(liveCaptionLabel)
         contentView.addSubview(scrollView)
 
         NSLayoutConstraint.activate([
@@ -328,33 +402,48 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             previewView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             previewView.heightAnchor.constraint(greaterThanOrEqualToConstant: 360),
 
-            controlsRow.topAnchor.constraint(equalTo: previewView.bottomAnchor, constant: 10),
+            metricsBox.topAnchor.constraint(equalTo: previewView.bottomAnchor, constant: 8),
+            metricsBox.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+            metricsBox.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
+
+            metricsStack.topAnchor.constraint(equalTo: metricsBox.topAnchor, constant: 6),
+            metricsStack.bottomAnchor.constraint(equalTo: metricsBox.bottomAnchor, constant: -6),
+            metricsStack.leadingAnchor.constraint(equalTo: metricsBox.leadingAnchor, constant: 10),
+            metricsStack.trailingAnchor.constraint(equalTo: metricsBox.trailingAnchor, constant: -10),
+
+            controlsRow.topAnchor.constraint(equalTo: metricsBox.bottomAnchor, constant: 8),
             controlsRow.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
             controlsRow.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
 
-            levelBar.widthAnchor.constraint(equalToConstant: 120),
+            micPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 240),
+            levelBar.widthAnchor.constraint(equalToConstant: 100),
             levelBar.heightAnchor.constraint(equalToConstant: 10),
 
-            scrollView.topAnchor.constraint(equalTo: controlsRow.bottomAnchor, constant: 10),
+            liveCaptionLabel.topAnchor.constraint(equalTo: controlsRow.bottomAnchor, constant: 6),
+            liveCaptionLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+            liveCaptionLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
+
+            scrollView.topAnchor.constraint(equalTo: liveCaptionLabel.bottomAnchor, constant: 6),
             scrollView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
             scrollView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
             scrollView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -14),
-            scrollView.heightAnchor.constraint(equalToConstant: 140),
+            scrollView.heightAnchor.constraint(equalToConstant: 150),
         ])
 
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 880, height: 660),
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 700),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = "mwhisper live"
-        window.minSize = NSSize(width: 640, height: 580)
+        window.minSize = NSSize(width: 680, height: 620)
         window.contentView = contentView
         window.delegate = self
         window.center()
 
         bindCallbacks()
+        updateAudioDecodeMetricsLabel()
         installKeyboardMonitor()
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
@@ -363,16 +452,82 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         fflush(stdout)
     }
 
+    private func reloadMicMenu() {
+        micDevices = LiveAudioCapture.listInputDevices()
+        micPopup.removeAllItems()
+        var selectedIdx = 0
+        for (idx, dev) in micDevices.enumerated() {
+            let suffix = dev.channels == 1 ? "1ch" : "\(dev.channels)ch"
+            micPopup.addItem(withTitle: "\(dev.name) (\(suffix))")
+            if dev.id == controller.audioCapture.selectedDeviceID {
+                selectedIdx = idx
+            }
+        }
+        micPopup.addItem(withTitle: "Refresh Mics…")
+        if !micDevices.isEmpty {
+            micPopup.selectItem(at: selectedIdx)
+        }
+    }
+
+    @objc private func handleMicChanged() {
+        let idx = micPopup.indexOfSelectedItem
+        if idx >= micDevices.count {
+            reloadMicMenu()
+            return
+        }
+        let chosen = micDevices[idx]
+        do {
+            try controller.audioCapture.selectInputDevice(id: chosen.id)
+            statusLabel.stringValue = "Mic: \(chosen.name)"
+            print("Audio switched: \(controller.audioCapture.inputDescription)")
+            fflush(stdout)
+            updateAudioDecodeMetricsLabel()
+        } catch {
+            statusLabel.stringValue = "Mic switch failed: \(error)"
+            fputs("Mic switch failed: \(error)\n", stderr)
+            fflush(stderr)
+            reloadMicMenu()
+        }
+    }
+
+    private func updateVideoMetricsLabel(frame: LiveVideoFrame) {
+        let src = frame.warpModeLabel.map { "D435i (\($0))" } ?? "Camera"
+        let fpsStr = frame.videoFPS.map { String(format: "%.1f fps", $0) } ?? "—"
+        let poseStr: String
+        if let yaw = frame.yawDeg, let pitch = frame.pitchDeg {
+            let tag = (frame.poseOk != false) ? "pose OK" : "off-axis"
+            let depthStr = frame.noseDepthM.flatMap { $0 > 0.01 ? String(format: " · %.0f cm", $0 * 100.0) : nil } ?? ""
+            poseStr = String(format: "%@ (yaw %+.0f° pitch %+.0f°%@)", tag, yaw, pitch, depthStr)
+        } else {
+            switch frame.crop.status {
+            case .tracked: poseStr = "mouth tracked"
+            case .fallback(let m): poseStr = "fallback (\(m))"
+            case .lost: poseStr = "no face"
+            }
+        }
+        videoMetricsLabel.stringValue = "Video: \(src) · \(fpsStr) · \(poseStr) · rec \(frame.recordedFrameCount)f"
+    }
+
+    private func updateAudioDecodeMetricsLabel() {
+        let micName = controller.audioCapture.selectedDeviceName
+        let dbStr = lastMicDb <= -90 ? "silent" : String(format: "%.0f dB", lastMicDb)
+        audioDecodeMetricsLabel.stringValue = "Mic: \(micName) (\(dbStr))  |  Last: \(lastDecodeSummary)"
+    }
+
     private func bindCallbacks() {
         controller.onVideoFrame = { [weak self] frame in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.previewView.update(frame: frame, state: self.controller.state)
+                self.updateVideoMetricsLabel(frame: frame)
             }
         }
-        controller.onAudioLevel = { [weak self] level in
+        controller.onAudioStats = { [weak self] level, rmsDb in
             DispatchQueue.main.async {
-                self?.levelBar.level = level
+                guard let self else { return }
+                self.levelBar.level = level
+                self.lastMicDb = rmsDb
+                self.updateAudioDecodeMetricsLabel()
             }
         }
         controller.onStateChange = { [weak self] state in
@@ -387,19 +542,41 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                 self?.statusLabel.stringValue = msg
             }
         }
-        controller.onDecodeResult = { [weak self] result in
+        controller.onPartialResult = { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard case .recording = self.controller.state else { return }
+                self.liveCaptionLabel.isHidden = false
+                self.liveCaptionLabel.stringValue = String(
+                    format: "LIVE (%.1fs, %df, %.2fs): %@",
+                    result.audioDurationSec, result.videoFrames, result.totalTimeSec, result.text
+                )
+            }
+        }
+        controller.onUtteranceResult = { [weak self] result, rmsDb in
             guard let self else { return }
             self.utteranceIndex += 1
             let idx = self.utteranceIndex
+            let peakMB = Double(result.peakMemoryBytes) / (1024.0 * 1024.0)
+            let dbStr = rmsDb <= -90 ? "silent" : String(format: "%.0f dB", rmsDb)
             let summary = String(
-                format: "[#%d] (%@/%@, %.2fs audio, %d vid frames, %.2fs total, RTF %.2f)\n%@\n",
+                format: "[#%d] (%@/%@, %.2fs audio [%@], %df vid, enc %.2fs + dec %.2fs = %.2fs, RTF %.2f, %.0f MB Metal)\n%@\n",
                 idx, result.effectiveMode.rawValue, result.language,
-                result.audioDurationSec, result.videoFrames,
-                result.totalTimeSec, result.rtf, result.text
+                result.audioDurationSec, dbStr, result.videoFrames,
+                result.encodeTimeSec, result.decodeTimeSec, result.totalTimeSec,
+                result.rtf, peakMB, result.text
             )
             print(summary, terminator: "")
             fflush(stdout)
             DispatchQueue.main.async {
+                self.liveCaptionLabel.isHidden = true
+                self.liveCaptionLabel.stringValue = ""
+                self.lastDecodeSummary = String(
+                    format: "%.2fs [%@] · %df · enc %.2fs · dec %.2fs · RTF %.2f · %.0f MB",
+                    result.audioDurationSec, dbStr, result.videoFrames,
+                    result.encodeTimeSec, result.decodeTimeSec, result.rtf, peakMB
+                )
+                self.updateAudioDecodeMetricsLabel()
                 self.appendTranscript(summary + "\n")
             }
         }
@@ -412,10 +589,13 @@ private final class LiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             statusLabel.stringValue = "Ready — press Space or Enter to record"
             recordButton.title = "Start Recording"
             recordButton.isEnabled = true
+            liveCaptionLabel.isHidden = true
         case .recording:
             statusLabel.stringValue = "Recording — press Space or Enter to stop"
             recordButton.title = "Stop & Decode"
             recordButton.isEnabled = true
+            liveCaptionLabel.isHidden = false
+            liveCaptionLabel.stringValue = "LIVE: listening…"
         case .decoding:
             statusLabel.stringValue = "Decoding…"
             recordButton.title = "Decoding…"

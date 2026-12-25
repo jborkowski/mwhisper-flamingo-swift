@@ -76,6 +76,7 @@ enum LiveCLI {
                 format: "Loaded %d tensors (%d params) in %.2fs dtypes=%@",
                 report.tensorCount, report.totalParams, loadSec, "\(report.dtypeCounts)"
             ))
+            print("Config: \(engine.model.config.summary)")
             fflush(stdout)
 
             let config = LiveSessionConfig(
@@ -83,6 +84,7 @@ enum LiveCLI {
                 language: lang,
                 mode: mode,
                 cameraQuery: cameraQuery,
+                d435PipePath: options["d435-pipe"],
                 includePreviewImage: !headless
             )
             controller = try LiveSessionController(engine: engine, config: config)
@@ -90,33 +92,20 @@ enum LiveCLI {
         } catch let error as LiveCameraCaptureError {
             fputs("Error: \(error)\n", stderr)
             fflush(stderr)
-            if case .permissionDenied = error, !headless {
-                LivePermissions.presentPermissionDeniedAlert(mediaType: .video, detail: error.description)
-            } else if !headless {
-                LivePermissions.presentErrorAlert(title: "MWhisper Live Failed to Start", detail: "\(error)")
-            }
             exit(1)
         } catch let error as LiveAudioCaptureError {
             fputs("Error: \(error)\n", stderr)
             fflush(stderr)
-            if case .permissionDenied = error, !headless {
-                LivePermissions.presentPermissionDeniedAlert(mediaType: .audio, detail: error.description)
-            } else if !headless {
-                LivePermissions.presentErrorAlert(title: "MWhisper Live Failed to Start", detail: "\(error)")
-            }
             exit(1)
         } catch {
             fputs("Error: \(error)\n", stderr)
             fflush(stderr)
-            if !headless {
-                LivePermissions.presentErrorAlert(title: "MWhisper Live Failed to Start", detail: "\(error)")
-            }
             exit(1)
         }
 
         print("Audio: \(controller.audioCapture.inputDescription)")
-        if let camera = controller.cameraCapture {
-            print("Camera: \(camera.selectedCameraName) (paced to 25 fps)")
+        if let camera = controller.videoSource {
+            print("Camera: \(camera.selectedCameraName)")
         } else {
             print("Camera: disabled (asr headless)")
         }
@@ -147,13 +136,23 @@ enum LiveCLI {
             fputs("\(msg)\n", stderr)
             fflush(stderr)
         }
-        controller.onDecodeResult = { result in
-            utteranceIndex += 1
+        controller.onPartialResult = { result in
             print(String(
-                format: "[#%d] (%@/%@, %.2fs audio, %d vid frames, %.2fs total, RTF %.2f) %@",
+                format: "[LIVE] (%.1fs, %df, %.2fs) %@",
+                result.audioDurationSec, result.videoFrames, result.totalTimeSec, result.text
+            ))
+            fflush(stdout)
+        }
+        controller.onUtteranceResult = { result, rmsDb in
+            utteranceIndex += 1
+            let peakMB = Double(result.peakMemoryBytes) / (1024.0 * 1024.0)
+            let dbStr = rmsDb <= -90 ? "silent" : String(format: "%.0f dB", rmsDb)
+            print(String(
+                format: "[#%d] (%@/%@, %.2fs audio [%@], %df vid, enc %.2fs + dec %.2fs = %.2fs, RTF %.2f, %.0f MB Metal) %@",
                 utteranceIndex, result.effectiveMode.rawValue, result.language,
-                result.audioDurationSec, result.videoFrames,
-                result.totalTimeSec, result.rtf, result.text
+                result.audioDurationSec, dbStr, result.videoFrames,
+                result.encodeTimeSec, result.decodeTimeSec, result.totalTimeSec,
+                result.rtf, peakMB, result.text
             ))
             print("Ready — press Space or Enter to record (q to quit).")
             fflush(stdout)

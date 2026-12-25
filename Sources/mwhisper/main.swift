@@ -101,6 +101,7 @@ do {
             format: "Loaded %d tensors (%d params) in %.2fs dtypes=%@",
             r.tensorCount, r.totalParams, loadSec, "\(r.dtypeCounts)"
         ))
+        print("Config: \(engine.model.config.summary)")
         if !r.skippedKeys.isEmpty {
             print("Skipped checkpoint keys (\(r.skippedKeys.count)): \(r.skippedKeys.joined(separator: ", "))")
         }
@@ -145,6 +146,13 @@ do {
 
     case "live":
         try LiveCLI.run(flags: flags, options: options)
+
+    case "d435-stream":
+        exit(D435StreamHelper.run(
+            includePreview: flags.contains("preview"),
+            outputPath: options["out"],
+            readyFilePath: options["ready"]
+        ))
 
     case "permissions":
         LivePermissions.runPermissionsHelper(flags: flags)

@@ -132,4 +132,88 @@ final class ConverterTests: XCTestCase {
             XCTAssertFalse(SafetensorsConverter.shouldKeepFloat32(key), key)
         }
     }
+
+    func testConfigInferenceAcrossSmallMediumLargeAndVideoOnly() throws {
+        let cases: [(config: WhisperFlamingoConfig, label: String)] = [
+            (.small, "small"),
+            (.medium, "medium"),
+            (.largeV2, "large-v2"),
+            (
+                WhisperFlamingoConfig(
+                    nMels: 80,
+                    nAudioCtx: 1500,
+                    nAudioState: 768,
+                    nAudioHead: 12,
+                    nAudioLayer: 12,
+                    nVocab: 51865,
+                    nTextCtx: 448,
+                    nTextState: 768,
+                    nTextHead: 12,
+                    nTextLayer: 12,
+                    nVideoState: 768,
+                    nVideoHead: 12,
+                    nVideoLayer: 12,
+                    videoFeatureDim: 768,
+                    videoLayerNormDim: 768,
+                    layerNormFirst: false
+                ),
+                "video-only-base-postln"
+            ),
+        ]
+
+        for (expected, label) in cases {
+            let pyShapes = makeMinimalShapes(for: expected, isPyTorchLayout: true)
+            let inferredPy = try WhisperFlamingoConfig.infer(
+                fromTensorShapes: pyShapes,
+                isPyTorchLayout: true
+            )
+            XCTAssertEqual(inferredPy, expected, "PyTorch layout mismatch for \(label)")
+
+            let mlxShapes = makeMinimalShapes(for: expected, isPyTorchLayout: false)
+            let inferredMlx = try WhisperFlamingoConfig.infer(
+                fromTensorShapes: mlxShapes,
+                metadata: expected.metadataDictionary(),
+                isPyTorchLayout: false
+            )
+            XCTAssertEqual(inferredMlx, expected, "MLX layout mismatch for \(label)")
+        }
+
+        // Verify metadata override works for non-standard layerNormFirst.
+        let smallShapes = makeMinimalShapes(for: .small, isPyTorchLayout: true)
+        let overrideCfg = try WhisperFlamingoConfig.infer(
+            fromTensorShapes: smallShapes,
+            metadata: ["hp.layer_norm_first": "false"],
+            isPyTorchLayout: true
+        )
+        XCTAssertFalse(overrideCfg.layerNormFirst)
+    }
+
+    private func makeMinimalShapes(
+        for cfg: WhisperFlamingoConfig,
+        isPyTorchLayout: Bool
+    ) -> [String: [Int]] {
+        var shapes: [String: [Int]] = [
+            "encoder.conv1.weight": isPyTorchLayout
+                ? [cfg.nAudioState, cfg.nMels, 3]
+                : [cfg.nAudioState, 3, cfg.nMels],
+            "encoder.positional_embedding": [cfg.nAudioCtx, cfg.nAudioState],
+            "decoder.token_embedding.weight": [cfg.nVocab, cfg.nTextState],
+            "decoder.positional_embedding": [cfg.nTextCtx, cfg.nTextState],
+            "encoder.video_model.feature_extractor_video.proj.weight": [cfg.videoFeatureDim, 512],
+            "encoder.video_model.layer_norm.weight": [cfg.videoLayerNormDim],
+            "encoder.video_model.post_extract_proj.weight": [cfg.nVideoState, cfg.videoLayerNormDim],
+            "encoder.video_model.encoder.layer_norm.weight": [cfg.nVideoState],
+            "encoder.video_projection.weight": [cfg.nAudioState, cfg.nVideoState],
+        ]
+        for i in 0..<cfg.nAudioLayer {
+            shapes["encoder.blocks.\(i).attn.query.weight"] = [cfg.nAudioState, cfg.nAudioState]
+        }
+        for i in 0..<cfg.nTextLayer {
+            shapes["decoder.blocks.\(i).attn.query.weight"] = [cfg.nTextState, cfg.nTextState]
+        }
+        for i in 0..<cfg.nVideoLayer {
+            shapes["encoder.video_model.encoder.layers.\(i).self_attn.q_proj.weight"] = [cfg.nVideoState, cfg.nVideoState]
+        }
+        return shapes
+    }
 }

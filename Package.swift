@@ -21,7 +21,10 @@ let package = Package(
         .package(
             url: "https://github.com/ml-explore/mlx-swift.git",
             exact: "0.33.1"
-        )
+        ),
+        .package(
+            path: "/Volumes/T5/repos/d435-avsr-spike"
+        ),
     ],
     targets: [
         .target(
@@ -29,6 +32,7 @@ let package = Package(
             dependencies: [
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "AvsrMouthPipeline", package: "d435-avsr-spike"),
             ],
             resources: [
                 .copy("Resources/multilingual.tiktoken")

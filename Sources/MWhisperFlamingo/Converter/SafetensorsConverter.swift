@@ -60,18 +60,31 @@ public struct SafetensorsWriter {
         }
 
         let parent = outputURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: outputURL.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: outputURL)
-        defer { try? handle.close() }
+        let fm = FileManager.default
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let tmpURL = URL(fileURLWithPath: outputURL.path + ".tmp")
+        try? fm.removeItem(at: tmpURL)
+        fm.createFile(atPath: tmpURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: tmpURL)
+        do {
+            var headerLenLE = UInt64(headerJSON.count).littleEndian
+            let lenData = withUnsafeBytes(of: &headerLenLE) { Data($0) }
+            try handle.write(contentsOf: lenData)
+            try handle.write(contentsOf: headerJSON)
 
-        var headerLenLE = UInt64(headerJSON.count).littleEndian
-        let lenData = withUnsafeBytes(of: &headerLenLE) { Data($0) }
-        try handle.write(contentsOf: lenData)
-        try handle.write(contentsOf: headerJSON)
+            for rec in sorted {
+                try handle.write(contentsOf: rec.data)
+            }
+            try handle.close()
 
-        for rec in sorted {
-            try handle.write(contentsOf: rec.data)
+            if fm.fileExists(atPath: outputURL.path) {
+                try fm.removeItem(at: outputURL)
+            }
+            try fm.moveItem(at: tmpURL, to: outputURL)
+        } catch {
+            try? handle.close()
+            try? fm.removeItem(at: tmpURL)
+            throw error
         }
     }
 }
@@ -107,7 +120,7 @@ public struct SafetensorsConverter {
         ) {
             self.inputURL = inputURL
             self.outputURL = outputURL
-            self.manifestURL = manifestURL ?? outputURL.deletingLastPathComponent().appendingPathComponent("manifest.json")
+            self.manifestURL = manifestURL ?? outputURL.deletingPathExtension().appendingPathExtension("manifest.json")
             self.fp16 = fp16
             self.stripModelPrefix = stripModelPrefix
         }
@@ -172,6 +185,18 @@ public struct SafetensorsConverter {
                 key = sourceName
             }
             rawTensors[key] = (sourceName, ref)
+        }
+
+        // Infer architecture config directly from raw PyTorch tensor shapes + checkpoint metadata.
+        let rawShapes = rawTensors.mapValues { $0.ref.shape }
+        let inferredConfig = try WhisperFlamingoConfig.infer(
+            fromTensorShapes: rawShapes,
+            metadata: metadataSummary,
+            isPyTorchLayout: true
+        )
+        print("Detected architecture: \(inferredConfig.summary)")
+        for (k, v) in inferredConfig.metadataDictionary() {
+            metadataSummary[k] = v
         }
 
         // Identify weight_norm pairs (legacy weight_g/weight_v and parametrized original0/original1).
@@ -309,11 +334,14 @@ public struct SafetensorsConverter {
             handledKeys.insert(key)
         }
 
-        let headerMeta: [String: String] = [
+        var headerMeta: [String: String] = [
             "format": "mlx",
             "dtype": options.fp16 ? "float16" : "float32",
             "source": options.inputURL.lastPathComponent,
         ]
+        for (k, v) in inferredConfig.metadataDictionary() {
+            headerMeta[k] = v
+        }
         try SafetensorsWriter.write(tensors: records, metadata: headerMeta, to: options.outputURL)
 
         let manifest = CheckpointManifest(

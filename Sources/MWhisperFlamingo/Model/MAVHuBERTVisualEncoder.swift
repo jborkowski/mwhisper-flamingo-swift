@@ -249,12 +249,14 @@ final class MAVHuBERTVisualEncoder: Module, UnaryLayer {
     @ModuleInfo(key: "layer_norm") var layerNorm: Float32LayerNorm
     @ModuleInfo(key: "post_extract_proj") var postExtractProj: Linear
     let encoder: FairseqTransformerEncoder
+    let videoLayerNormDim: Int
 
     init(config: WhisperFlamingoConfig) {
         let d = config.nVideoState
-        self._featureExtractorVideo.wrappedValue = FeatureExtractorVideo(embedDim: d)
-        self._layerNorm.wrappedValue = Float32LayerNorm(d * 2)
-        self._postExtractProj.wrappedValue = Linear(d * 2, d, bias: true)
+        self.videoLayerNormDim = config.videoLayerNormDim
+        self._featureExtractorVideo.wrappedValue = FeatureExtractorVideo(embedDim: config.videoFeatureDim)
+        self._layerNorm.wrappedValue = Float32LayerNorm(config.videoLayerNormDim)
+        self._postExtractProj.wrappedValue = Linear(config.videoLayerNormDim, d, bias: true)
         self.encoder = FairseqTransformerEncoder(
             embedDim: d,
             ffnDim: d * 4,
@@ -266,8 +268,16 @@ final class MAVHuBERTVisualEncoder: Module, UnaryLayer {
 
     func callAsFunction(_ video: MLXArray) -> MLXArray {
         let featuresVideo = featureExtractorVideo(video)
-        let featuresAudio = MLXArray.zeros(like: featuresVideo)
-        let fused = concatenated([featuresAudio, featuresVideo], axis: -1)
+        let padDim = videoLayerNormDim - featuresVideo.dim(-1)
+        let fused: MLXArray
+        if padDim > 0 {
+            let batch = featuresVideo.dim(0)
+            let tLen = featuresVideo.dim(1)
+            let zeros = MLXArray.zeros([batch, tLen, padDim], dtype: featuresVideo.dtype)
+            fused = concatenated([zeros, featuresVideo], axis: -1)
+        } else {
+            fused = featuresVideo
+        }
         let projected = postExtractProj(layerNorm(fused))
         return encoder(projected)
     }
